@@ -1850,7 +1850,8 @@ _z3_lib_resource_path = _file_manager.enter_context(
 )
 _default_dirs = ['.',
                  os.path.dirname(os.path.abspath(__file__)),
-                 _z3_lib_resource_path,
+#                 _z3_lib_resource_path,
+#                 pkg_resources.resource_filename('z3', 'lib'),
                  os.path.join(sys.prefix, 'lib'),
                  None]
 _all_dirs = []
