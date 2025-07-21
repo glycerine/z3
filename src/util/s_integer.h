@@ -16,13 +16,12 @@ Author:
 Revision History:
 
 --*/
-#ifndef S_INTEGER_H_
-#define S_INTEGER_H_
+#pragma once
 
 #include "util/rational.h"
 
 class s_integer {
-    int m_val;
+    int m_val = 0;
     static s_integer m_zero;
     static s_integer m_one;
     static s_integer m_minus_one;
@@ -35,15 +34,14 @@ public:
     struct hash_proc {  unsigned operator()(s_integer const& r) const { return r.hash(); }  };
     struct eq_proc { bool operator()(s_integer const& r1, s_integer const& r2) const { return r1 == r2; } };
 
-    void swap(s_integer & n) { 
+    void swap(s_integer & n) noexcept {
         std::swap(m_val, n.m_val);
     }
 
     std::string to_string() const;
 
 public:
-    s_integer(): m_val(0) {}
-    s_integer(const s_integer & r):m_val(r.m_val) {}
+    s_integer() = default;
     explicit s_integer(int n):m_val(n) {}
     struct i64 {};
     explicit s_integer(int64_t i, i64):m_val(static_cast<int>(i)) {}
@@ -68,7 +66,6 @@ public:
     s_integer const& get_infinitesimal() const { return zero(); }
     static bool is_rational() { return true; }
     s_integer const& get_rational() const { return *this; } 
-    s_integer & operator=(const s_integer & r) { m_val = r.m_val; return *this; }
     friend inline s_integer numerator(const s_integer & r) { return r; }
     friend inline s_integer denominator(const s_integer & r) { return one(); }
     s_integer & operator+=(const s_integer & r) { m_val += r.m_val; return *this; }
@@ -145,5 +142,4 @@ inline s_integer abs(const s_integer & r) {
     return result;
 }
 
-#endif /* S_INTEGER_H_ */
 

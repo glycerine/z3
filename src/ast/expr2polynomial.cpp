@@ -22,8 +22,8 @@ Notes:
 #include "ast/arith_decl_plugin.h"
 #include "ast/ast_smt2_pp.h"
 #include "util/z3_exception.h"
-#include "util/cooperate.h"
 #include "util/common_msgs.h"
+#include <atomic>
 
 struct expr2polynomial::imp {
     struct frame {
@@ -52,7 +52,7 @@ struct expr2polynomial::imp {
 
     bool                               m_use_var_idxs;
 
-    volatile bool                      m_cancel;
+    std::atomic<bool>                  m_cancel;
 
     imp(expr2polynomial & w, ast_manager & am, polynomial::manager & pm, expr2var * e2v, bool use_var_idxs):
         m_wrapper(w),
@@ -96,7 +96,6 @@ struct expr2polynomial::imp {
     void checkpoint() {
         if (m_cancel)
             throw default_exception(Z3_CANCELED_MSG);
-        cooperate("expr2polynomial");
     }
 
     void throw_not_polynomial() {
@@ -183,7 +182,7 @@ struct expr2polynomial::imp {
         case OP_POWER: {
             rational k;
             SASSERT(t->get_num_args() == 2);
-            if (!m_autil.is_numeral(t->get_arg(1), k) || !k.is_int() || !k.is_unsigned()) {
+            if (!m_autil.is_numeral(t->get_arg(1), k) || !k.is_unsigned() || k.is_zero()) {
                 if (m_use_var_idxs)
                     throw_not_polynomial();
                 else
@@ -237,12 +236,12 @@ struct expr2polynomial::imp {
 
     polynomial::polynomial * const * polynomial_args(unsigned num_args) {
         SASSERT(m_presult_stack.size() >= num_args);
-        return m_presult_stack.c_ptr() + m_presult_stack.size() - num_args;
+        return m_presult_stack.data() + m_presult_stack.size() - num_args;
     }
 
     polynomial::numeral const * denominator_args(unsigned num_args) {
         SASSERT(m_dresult_stack.size() >= num_args);
-        return m_dresult_stack.c_ptr() + m_dresult_stack.size() - num_args;
+        return m_dresult_stack.data() + m_dresult_stack.size() - num_args;
     }
 
     template<bool is_add>
@@ -369,7 +368,7 @@ struct expr2polynomial::imp {
                 checkpoint();
                 frame & fr = m_frame_stack.back();
                 app * a = fr.m_curr;
-                TRACE("expr2polynomial", tout << "processing: " << fr.m_idx << "\n" << mk_ismt2_pp(a, m()) << "\n";);
+                TRACE(expr2polynomial, tout << "processing: " << fr.m_idx << "\n" << mk_ismt2_pp(a, m()) << "\n";);
                 unsigned num_args = a->get_num_args();
                 while (fr.m_idx < num_args) {
                     expr * arg = a->get_arg(fr.m_idx);
@@ -436,25 +435,25 @@ struct expr2polynomial::imp {
                         margs.push_back(t);
                 }
             }
-            if (margs.size() == 0) {
+            if (margs.empty()) {
                 args.push_back(m_autil.mk_numeral(rational(1), is_int));
             }
             else if (margs.size() == 1) {
                 args.push_back(margs[0]);
             }
             else {
-                args.push_back(m_autil.mk_mul(margs.size(), margs.c_ptr()));
+                args.push_back(m_autil.mk_mul(margs.size(), margs.data()));
             }
         }
 
-        if (args.size() == 0) {
+        if (args.empty()) {
             r = m_autil.mk_numeral(rational(0), is_int);
         }
         else if (args.size() == 1) {
             r = args[0];
         }
         else {
-            r = m_autil.mk_add(args.size(), args.c_ptr());
+            r = m_autil.mk_add(args.size(), args.data());
         }
     }
 
@@ -503,9 +502,6 @@ void expr2polynomial::set_cancel(bool f) {
 
 default_expr2polynomial::default_expr2polynomial(ast_manager & am, polynomial::manager & pm):
     expr2polynomial(am, pm, nullptr) {
-}
-
-default_expr2polynomial::~default_expr2polynomial() {
 }
 
 bool default_expr2polynomial::is_int(polynomial::var x) const {

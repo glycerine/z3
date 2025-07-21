@@ -17,30 +17,123 @@ Revision History:
 
 --*/
 #include "ast/ast_pp.h"
-#include "ast/ast_smt2_pp.h"
+#include "ast/ast_ll_pp.h"
+#include "ast/quantifier_stat.h"
 #include "smt/smt_quantifier.h"
 #include "smt/smt_context.h"
-#include "smt/smt_quantifier_stat.h"
 #include "smt/smt_model_finder.h"
 #include "smt/smt_model_checker.h"
 #include "smt/smt_quick_checker.h"
 #include "smt/mam.h"
 #include "smt/qi_queue.h"
+#include "util/obj_hashtable.h"
 
 namespace smt {
 
     quantifier_manager_plugin * mk_default_plugin();
+
+    void log_single_justification(std::ostream & out, enode *en, obj_hashtable<enode> &visited, context &ctx, ast_manager &m);
+
+    /**
+         \brief Ensures that all relevant proof steps to explain why the enode is equal to the root of its
+        equivalence class are in the log and up-to-date.
+    */
+    void quantifier_manager::log_justification_to_root(std::ostream & out, enode *en, obj_hashtable<enode> &visited, context &ctx, ast_manager &m) {
+        enode *root = en->get_root();
+        for (enode *it = en; it != root; it = it->get_trans_justification().m_target) {
+            if (visited.find(it) == visited.end()) visited.insert(it);
+            else break;
+
+            if (!it->m_proof_is_logged) {
+                log_single_justification(out, it, visited, ctx, m);
+                it->m_proof_is_logged = true;
+            } else if (it->get_trans_justification().m_justification.get_kind() == smt::eq_justification::kind::CONGRUENCE) {
+
+                // When the justification of an argument changes m_proof_is_logged is not reset => We need to check if the proofs of all arguments are logged.
+                const unsigned num_args = it->get_num_args();
+                enode *target = it->get_trans_justification().m_target;
+
+                for (unsigned i = 0; i < num_args; ++i) {
+                    log_justification_to_root(out, it->get_arg(i), visited, ctx, m);
+                    log_justification_to_root(out, target->get_arg(i), visited, ctx, m);
+                }
+                it->m_proof_is_logged = true;
+            }
+        }
+        if (!root->m_proof_is_logged) {
+            out << "[eq-expl] #" << root->get_owner_id() << " root\n";
+            root->m_proof_is_logged = true;
+        }
+    }
+
+    /**
+         \brief Logs a single equality explanation step and, if necessary, recursively calls log_justification_to_root to log
+        equalities needed by the step (e.g. argument equalities for congruence steps).
+    */
+    void log_single_justification(std::ostream & out, enode *en, obj_hashtable<enode> &visited, context &ctx, ast_manager &m) {
+        smt::literal lit;
+        unsigned num_args;
+        enode *target = en->get_trans_justification().m_target;
+        theory_id th_id;
+
+        switch (en->get_trans_justification().m_justification.get_kind()) {
+        case smt::eq_justification::kind::EQUATION:
+            lit = en->get_trans_justification().m_justification.get_literal();
+            out << "[eq-expl] #" << en->get_owner_id() << " lit #" << ctx.bool_var2expr(lit.var())->get_id() << " ; #" << target->get_owner_id() << "\n";
+            break;
+        case smt::eq_justification::kind::AXIOM:
+            out << "[eq-expl] #" << en->get_owner_id() << " ax ; #" << target->get_owner_id() << "\n";
+            break;
+        case smt::eq_justification::kind::CONGRUENCE:
+            if (!en->get_trans_justification().m_justification.used_commutativity()) {
+                num_args = en->get_num_args();
+
+                for (unsigned i = 0; i < num_args; ++i) {
+                    quantifier_manager::log_justification_to_root(out, en->get_arg(i), visited, ctx, m);
+                    quantifier_manager::log_justification_to_root(out, target->get_arg(i), visited, ctx, m);
+                }
+
+                out << "[eq-expl] #" << en->get_owner_id() << " cg";
+                for (unsigned i = 0; i < num_args; ++i) {
+                    out << " (#" << en->get_arg(i)->get_owner_id() << " #" << target->get_arg(i)->get_owner_id() << ")";
+                }
+                out << " ; #" << target->get_owner_id() << "\n";
+
+                break;
+            } else {
+
+                // The e-graph only supports commutativity for binary functions
+                out << "[eq-expl] #" << en->get_owner_id()
+                    << " cg (#" << en->get_arg(0)->get_owner_id() << " #" << target->get_arg(1)->get_owner_id()
+                    << ") (#" << en->get_arg(1)->get_owner_id() << " #" << target->get_arg(0)->get_owner_id()
+                    << ") ; #" << target->get_owner_id() << "\n";
+                break;
+            }
+        case smt::eq_justification::kind::JUSTIFICATION:
+            th_id = en->get_trans_justification().m_justification.get_justification()->get_from_theory();
+            if (th_id != null_theory_id) {
+                symbol const theory = m.get_family_name(th_id);
+                out << "[eq-expl] #" << en->get_owner_id() << " th " << theory.str() << " ; #" << target->get_owner_id() << "\n";
+            } else {
+                out << "[eq-expl] #" << en->get_owner_id() << " unknown ; #" << target->get_owner_id() << "\n";
+            }
+            break;
+        default:
+            out << "[eq-expl] #" << en->get_owner_id() << " unknown ; #" << target->get_owner_id() << "\n";
+            break;
+        }
+    }
 
     struct quantifier_manager::imp {
         quantifier_manager &                   m_wrapper;
         context &                              m_context;
         smt_params &                           m_params;
         qi_queue                               m_qi_queue;
-        obj_map<quantifier, quantifier_stat *> m_quantifier_stat;
-        quantifier_stat_gen                    m_qstat_gen;
+        obj_map<quantifier, q::quantifier_stat *> m_quantifier_stat;
+        q::quantifier_stat_gen                    m_qstat_gen;
         ptr_vector<quantifier>                 m_quantifiers;
         scoped_ptr<quantifier_manager_plugin>  m_plugin;
-        unsigned                               m_num_instances;
+        unsigned                               m_num_instances = 0;
 
         imp(quantifier_manager & wrapper, context & ctx, smt_params & p, quantifier_manager_plugin * plugin):
             m_wrapper(wrapper),
@@ -49,7 +142,6 @@ namespace smt {
             m_qi_queue(m_wrapper, ctx, p),
             m_qstat_gen(ctx.get_manager(), ctx.get_region()),
             m_plugin(plugin) {
-            m_num_instances = 0;
             m_qi_queue.setup();
         }
 
@@ -57,7 +149,7 @@ namespace smt {
         bool has_trace_stream() const { return m().has_trace_stream(); }
         std::ostream & trace_stream() { return m().trace_stream(); }
 
-        quantifier_stat * get_stat(quantifier * q) const {
+        q::quantifier_stat * get_stat(quantifier * q) const {
             return m_quantifier_stat.find(q);
         }
 
@@ -66,23 +158,31 @@ namespace smt {
         }
 
         void add(quantifier * q, unsigned generation) {
-            quantifier_stat * stat = m_qstat_gen(q, generation);
+            q::quantifier_stat * stat = m_qstat_gen(q, generation);
             m_quantifier_stat.insert(q, stat);
             m_quantifiers.push_back(q);
             m_plugin->add(q);
         }
 
+        bool has_quantifiers() const { return !m_quantifiers.empty(); }
+
         void display_stats(std::ostream & out, quantifier * q) {
-            quantifier_stat * s     = get_stat(q);
+            q::quantifier_stat * s     = get_stat(q);
             unsigned num_instances  = s->get_num_instances();
+            unsigned num_instances_simplify_true = s->get_num_instances_simplify_true();
+            unsigned num_instances_checker_sat  = s->get_num_instances_checker_sat();
             unsigned max_generation = s->get_max_generation();
             float max_cost          = s->get_max_cost();
-            if (num_instances > 0) {
+            if (num_instances > 0 || num_instances_simplify_true>0 || num_instances_checker_sat>0) {
                 out << "[quantifier_instances] ";
                 out.width(10);
-                out << q->get_qid().str().c_str() << " : ";
+                out << q->get_qid().str() << " : ";
                 out.width(6);
                 out << num_instances << " : ";
+                out.width(3);
+                out << num_instances_simplify_true << " : ";
+                out.width(3);
+                out << num_instances_checker_sat << " : ";
                 out.width(3);
                 out << max_generation << " : " << max_cost << "\n";
             }
@@ -104,43 +204,118 @@ namespace smt {
             return m_plugin->is_shared(n);
         }
 
+        void log_causality(
+            fingerprint* f,
+            app * pat,
+            vector<std::tuple<enode *, enode *>> & used_enodes) {
+
+            if (pat != nullptr) {
+                if (used_enodes.size() > 0) {
+                    STRACE(causality, tout << "New-Match: "<< static_cast<void*>(f););
+                    STRACE(triggers,  tout <<", Pat: "<< expr_ref(pat, m()););
+                    STRACE(causality, tout <<", Father:";);
+                }
+                for (auto n : used_enodes) {
+                    enode *orig = std::get<0>(n);
+                    enode *substituted = std::get<1>(n);
+                    (void) substituted;
+                    if (orig == nullptr) {
+                        STRACE(causality, tout << " #" << substituted->get_owner_id(););
+                    }
+                    else {
+                        STRACE(causality, tout << " (#" << orig->get_owner_id() << " #" << substituted->get_owner_id() << ")";);
+                    }
+                }
+                if (used_enodes.size() > 0) {
+                    STRACE(causality, tout << "\n";);
+                }
+            }
+        }
+
+        void log_add_instance(
+             fingerprint* f,
+             quantifier * q, app * pat,
+             unsigned num_bindings,
+             enode * const * bindings,
+             vector<std::tuple<enode *, enode *>> & used_enodes) {
+
+            if (pat == nullptr) {
+                trace_stream() << "[inst-discovered] MBQI " << f->get_data_hash() << " #" << q->get_id();
+                for (unsigned i = 0; i < num_bindings; ++i) {
+                    trace_stream() << " #" << bindings[num_bindings - i - 1]->get_owner_id();
+                }
+                trace_stream() << "\n";
+            } else {
+                std::ostream & out = trace_stream();
+
+                obj_hashtable<enode> already_visited;
+
+                // In the term produced by the quantifier instantiation the root of the equivalence class of the terms bound to the quantified variables
+                // is used. We need to make sure that all of these equalities appear in the log.
+                for (unsigned i = 0; i < num_bindings; ++i) {
+                    log_justification_to_root(out, bindings[i], already_visited, m_context, m());
+                }
+
+                for (auto n : used_enodes) {
+                    enode *orig = std::get<0>(n);
+                    enode *substituted = std::get<1>(n);
+                    if (orig != nullptr) {
+                        log_justification_to_root(out, orig, already_visited, m_context, m());
+                        log_justification_to_root(out, substituted, already_visited, m_context, m());
+                    }
+                }
+
+                // At this point all relevant equalities for the match are logged.
+                out << "[new-match] " << f->get_data_hash() << " #" << q->get_id() << " #" << pat->get_id();
+                for (unsigned i = 0; i < num_bindings; i++) {
+                    // I don't want to use mk_pp because it creates expressions for pretty printing.
+                    // This nasty side-effect may change the behavior of Z3.
+                    out << " #" << bindings[num_bindings - i - 1]->get_owner_id();
+                }
+                out << " ;";
+                for (auto n : used_enodes) {
+                    enode *orig = std::get<0>(n);
+                    enode *substituted = std::get<1>(n);
+                    if (orig == nullptr)
+                        out << " #" << substituted->get_owner_id();
+                    else {
+                        out << " (#" << orig->get_owner_id() << " #" << substituted->get_owner_id() << ")";
+                    }
+                }
+                out << "\n";
+            }
+        }
+
         bool add_instance(quantifier * q, app * pat,
                           unsigned num_bindings,
                           enode * const * bindings,
+                          expr* def,
                           unsigned max_generation,
                           unsigned min_top_generation,
                           unsigned max_top_generation,
-                          ptr_vector<enode> & used_enodes) {
+                          vector<std::tuple<enode *, enode *>> & used_enodes) {
+
             max_generation = std::max(max_generation, get_generation(q));
-            if (m_num_instances > m_params.m_qi_max_instances) {
-                return false;
-            }
+            
             get_stat(q)->update_max_generation(max_generation);
-            fingerprint * f = m_context.add_fingerprint(q, q->get_id(), num_bindings, bindings);
+            fingerprint * f = m_context.add_fingerprint(q, q->get_id(), num_bindings, bindings, def);
             if (f) {
+                if (is_trace_enabled(TraceTag::causality)) {
+                    log_causality(f,pat,used_enodes);
+                }
                 if (has_trace_stream()) {
-                    std::ostream & out = trace_stream();
-                    out << "[new-match] " << static_cast<void*>(f) << " #" << q->get_id();
-                    for (unsigned i = 0; i < num_bindings; i++) {
-                        // I don't want to use mk_pp because it creates expressions for pretty printing.
-                        // This nasty side-effect may change the behavior of Z3.
-                        out << " #" << bindings[i]->get_owner_id();
-                    }
-                    out << " ;";
-                    for (enode* n : used_enodes) 
-                        out << " #" << n->get_owner_id();
-                    out << "\n";
+                    log_add_instance(f, q, pat, num_bindings, bindings, used_enodes);
                 }
                 m_qi_queue.insert(f, pat, max_generation, min_top_generation, max_top_generation); // TODO
                 m_num_instances++;
             }
-            TRACE("quantifier",
-                  tout << mk_pp(q, m()) << " ";
+
+            CTRACE(bindings, f != nullptr, 
+                  tout << expr_ref(q, m()) << "\n";
                   for (unsigned i = 0; i < num_bindings; ++i) {
-                      tout << mk_pp(bindings[i]->get_owner(), m()) << " ";
+                      tout << expr_ref(bindings[i]->get_expr(), m()) << " [r " << bindings[i]->get_root()->get_owner_id() << "] ";
                   }
                   tout << "\n";
-                  tout << "inserted: " << (f != 0) << "\n";
                   );
 
             return f != nullptr;
@@ -153,7 +328,7 @@ namespace smt {
             }
             m_qi_queue.init_search_eh();
             m_plugin->init_search_eh();
-            TRACE("smt_params", m_params.display(tout); );
+            TRACE(smt_params, m_params.display(tout); );
         }
 
         void assign_eh(quantifier * q) {
@@ -192,7 +367,7 @@ namespace smt {
         }
 
         bool check_quantifier(quantifier* q) {
-            return m_context.is_relevant(q) && m_context.get_assignment(q) == l_true; // && !m().is_rec_fun_def(q);
+            return m_context.is_relevant(q) && m_context.get_assignment(q) == l_true;
         }
 
         bool quick_check_quantifiers() {
@@ -249,6 +424,9 @@ namespace smt {
     quantifier_manager::quantifier_manager(context & ctx, smt_params & fp, params_ref const & p) {
         m_imp = alloc(imp, *this, ctx, fp, mk_default_plugin());
         m_imp->m_plugin->set_manager(*this);
+        m_lazy_scopes = 0;
+        m_lazy = true;
+        
     }
 
     quantifier_manager::~quantifier_manager() {
@@ -259,12 +437,11 @@ namespace smt {
         return m_imp->m_context;
     }
 
-    void quantifier_manager::set_plugin(quantifier_manager_plugin * plugin) {
-        m_imp->m_plugin = plugin;
-        plugin->set_manager(*this);
-    }
-
     void quantifier_manager::add(quantifier * q, unsigned generation) {
+        if (m_lazy) {
+            while (m_lazy_scopes-- > 0) m_imp->push();
+            m_lazy = false;
+        }
         m_imp->add(q, generation);
     }
 
@@ -280,7 +457,7 @@ namespace smt {
         return m_imp->is_shared(n);
     }
 
-    quantifier_stat * quantifier_manager::get_stat(quantifier * q) const {
+    q::quantifier_stat * quantifier_manager::get_stat(quantifier * q) const {
         return m_imp->get_stat(q);
     }
 
@@ -291,16 +468,17 @@ namespace smt {
     bool quantifier_manager::add_instance(quantifier * q, app * pat,
                                           unsigned num_bindings,
                                           enode * const * bindings,
+                                          expr* def,
                                           unsigned max_generation,
                                           unsigned min_top_generation,
                                           unsigned max_top_generation,
-                                          ptr_vector<enode> & used_enodes) {
-        return m_imp->add_instance(q, pat, num_bindings, bindings, max_generation, min_top_generation, max_generation, used_enodes);
+                                          vector<std::tuple<enode *, enode *>> & used_enodes) {
+        return m_imp->add_instance(q, pat, num_bindings, bindings, def, max_generation, min_top_generation, max_generation, used_enodes);
     }
 
-    bool quantifier_manager::add_instance(quantifier * q, unsigned num_bindings, enode * const * bindings, unsigned generation) {
-        ptr_vector<enode> tmp;
-        return add_instance(q, nullptr, num_bindings, bindings, generation, generation, generation, tmp);
+    bool quantifier_manager::add_instance(quantifier * q, unsigned num_bindings, enode * const * bindings, expr* def, unsigned generation) {
+        vector<std::tuple<enode *, enode *>> tmp;
+        return add_instance(q, nullptr, num_bindings, bindings, def, generation, generation, generation, tmp);
     }
 
     void quantifier_manager::init_search_eh() {
@@ -339,6 +517,10 @@ namespace smt {
         return m_imp->m_plugin->model_based();
     }
 
+    bool quantifier_manager::has_quantifiers() const {
+        return m_imp->has_quantifiers();
+    }
+
     bool quantifier_manager::mbqi_enabled(quantifier *q) const {
         return m_imp->m_plugin->mbqi_enabled(q);
     }
@@ -351,12 +533,18 @@ namespace smt {
         return m_imp->check_model(m, root2value);
     }
 
-    void quantifier_manager::push() {
-        m_imp->push();
+    void quantifier_manager::push() {        
+        if (m_lazy) 
+            ++m_lazy_scopes;
+        else 
+            m_imp->push();
     }
 
     void quantifier_manager::pop(unsigned num_scopes) {
-        m_imp->pop(num_scopes);
+        if (m_lazy)
+            m_lazy_scopes -= num_scopes;
+        else
+            m_imp->pop(num_scopes);
     }
 
     void quantifier_manager::reset() {
@@ -415,11 +603,8 @@ namespace smt {
             m_active(false) {
         }
 
-        ~default_qm_plugin() override {
-        }
-
         void set_manager(quantifier_manager & qm) override {
-            SASSERT(m_qm == 0);
+            SASSERT(m_qm == nullptr);
             m_qm            = &qm;
             m_context       = &(qm.get_context());
             m_fparams       = &(m_context->get_fparams());
@@ -451,6 +636,7 @@ namespace smt {
            mbqi.id to be instantiated with MBQI. The default value is the
            empty string, so all quantifiers are instantiated. */
         void add(quantifier * q) override {
+            TRACE(model_finder, tout << "add " << q->get_id() << ": " << q << " " << m_fparams->m_mbqi << " " << mbqi_enabled(q) << "\n";);
             if (m_fparams->m_mbqi && mbqi_enabled(q)) {
                 m_active = true;
                 m_model_finder->register_quantifier(q);
@@ -462,34 +648,26 @@ namespace smt {
         void push() override {
             m_mam->push_scope();
             m_lazy_mam->push_scope();
-            if (m_fparams->m_mbqi) {
-                m_model_finder->push_scope();
-            }
+            m_model_finder->push_scope();            
         }
 
         void pop(unsigned num_scopes) override {
             m_mam->pop_scope(num_scopes);
             m_lazy_mam->pop_scope(num_scopes);
-            if (m_fparams->m_mbqi) {
-                m_model_finder->pop_scope(num_scopes);
-            }
+            m_model_finder->pop_scope(num_scopes);            
         }
 
         void init_search_eh() override {
             m_lazy_matching_idx = 0;
-            if (m_fparams->m_mbqi) {
-                m_model_finder->init_search_eh();
-                m_model_checker->init_search_eh();
-            }
+            m_model_finder->init_search_eh();
+            m_model_checker->init_search_eh();            
         }
 
         void assign_eh(quantifier * q) override {
             m_active = true;
             ast_manager& m = m_context->get_manager();
+            (void)m;
             if (!m_fparams->m_ematching) {
-                return;
-            }
-            if (false && m.is_rec_fun_def(q) && mbqi_enabled(q)) {
                 return;
             }
             bool has_unary_pattern = false;
@@ -508,18 +686,14 @@ namespace smt {
                 app * mp = to_app(q->get_pattern(i));
                 SASSERT(m.is_pattern(mp));
                 bool unary = (mp->get_num_args() == 1);
-                if (m.is_rec_fun_def(q) && i > 0) {
-                    // add only the first pattern
-                    TRACE("quantifier", tout << "skip recursive function body " << mk_ismt2_pp(mp, m) << "\n";);
-                }
-                else if (!unary && j >= num_eager_multi_patterns) {
-                    TRACE("quantifier", tout << "delaying (too many multipatterns):\n" << mk_ismt2_pp(mp, m) << "\n"
+                if (!unary && j >= num_eager_multi_patterns) {
+                    TRACE(quantifier, tout << "delaying (too many multipatterns):\n" << mk_ismt2_pp(mp, m) << "\n"
                           << "j: " << j << " unary: " << unary << " m_params.m_qi_max_eager_multipatterns: " << m_fparams->m_qi_max_eager_multipatterns
                           << " num_eager_multi_patterns: " << num_eager_multi_patterns << "\n";);
                     m_lazy_mam->add_pattern(q, mp);
                 }
                 else {
-                    TRACE("quantifier", tout << "adding:\n" << mk_ismt2_pp(mp, m) << "\n";);
+                    TRACE(quantifier, tout << "adding:\n" << expr_ref(mp, m) << "\n";);
                     m_mam->add_pattern(q, mp);
                 }
                 if (!unary)
@@ -544,7 +718,7 @@ namespace smt {
         }
 
         bool can_propagate() const override {
-            return m_mam->has_work();
+            return m_active && m_mam->has_work();
         }
 
         void restart_eh() override {
@@ -552,7 +726,7 @@ namespace smt {
                 m_model_finder->restart_eh();
                 m_model_checker->restart_eh();
             }
-            TRACE("mam_stats", m_mam->display(tout););
+            TRACE(mam_stats, m_mam->display(tout););
         }
 
         bool is_shared(enode * n) const override {
@@ -566,13 +740,15 @@ namespace smt {
         }
 
         void propagate() override {
+            if (!m_active)
+                return;
             m_mam->match();
             if (!m_context->relevancy() && use_ematching()) {
                 ptr_vector<enode>::const_iterator it  = m_context->begin_enodes();
                 ptr_vector<enode>::const_iterator end = m_context->end_enodes();
                 unsigned sz = static_cast<unsigned>(end - it);
                 if (sz > m_new_enode_qhead) {
-                    m_context->push_trail(value_trail<context, unsigned>(m_new_enode_qhead));
+                    m_context->push_trail(value_trail<unsigned>(m_new_enode_qhead));
                     it += m_new_enode_qhead;
                     while (m_new_enode_qhead < sz) {
                         enode * e = *it;
@@ -617,7 +793,7 @@ namespace smt {
             if (use_ematching()) {
                 if (m_lazy_matching_idx < m_fparams->m_qi_max_lazy_multipattern_matching) {
                     m_lazy_mam->rematch();
-                    m_context->push_trail(value_trail<context, unsigned>(m_lazy_matching_idx));
+                    m_context->push_trail(value_trail<unsigned>(m_lazy_matching_idx));
                     m_lazy_matching_idx++;
                 }
             }

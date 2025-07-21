@@ -16,13 +16,8 @@ Author:
 Revision History:
 
 --*/
-#ifndef DL_CONTEXT_H_
-#define DL_CONTEXT_H_
+#pragma once
 
-#ifdef _CYGWIN
-#undef min
-#undef max
-#endif
 #include "ast/arith_decl_plugin.h"
 #include "util/map.h"
 #include "ast/rewriter/th_rewriter.h"
@@ -35,16 +30,16 @@ Revision History:
 #include "util/statistics.h"
 #include "util/params.h"
 #include "util/trail.h"
-#include "tactic/model_converter.h"
+#include "ast/converters/model_converter.h"
 #include "model/model2expr.h"
-#include "smt/params/smt_params.h"
+#include "params/smt_params.h"
 #include "muz/base/dl_rule_transformer.h"
 #include "ast/expr_functors.h"
 #include "muz/base/dl_engine_base.h"
 #include "muz/base/bind_variables.h"
 #include "muz/base/rule_properties.h"
 
-struct fixedpoint_params;
+struct fp_params;
 
 namespace datalog {
 
@@ -98,9 +93,9 @@ namespace datalog {
         relation_fact(ast_manager & m) : app_ref_vector(m) {}
         relation_fact(ast_manager & m, unsigned sz) : app_ref_vector(m) { resize(sz); }
         relation_fact(context & ctx);
-        
-        iterator begin() const { return c_ptr(); }
-        iterator end() const { return c_ptr()+size(); }
+
+        iterator begin() const { return data(); }
+        iterator end() const { return data()+size(); }
 
         relation_element operator[](unsigned i) const { return get(i); }
         el_proxy operator[](unsigned i) { return el_proxy(*this, i); }
@@ -110,7 +105,6 @@ namespace datalog {
     class rel_context_base : public engine_base {
     public:
         rel_context_base(ast_manager& m, char const* name): engine_base(m, name) {}
-        ~rel_context_base() override {}
         virtual relation_manager & get_rmanager() = 0;
         virtual const relation_manager & get_rmanager() const = 0;
         virtual relation_base & get_relation(func_decl * pred) = 0;
@@ -126,7 +120,7 @@ namespace datalog {
         virtual bool has_facts(func_decl * pred) const = 0;
         virtual void store_relation(func_decl * pred, relation_base * rel) = 0;
         virtual void inherit_predicate_kind(func_decl* new_pred, func_decl* orig_pred) = 0;
-        virtual void set_predicate_representation(func_decl * pred, unsigned relation_name_cnt, 
+        virtual void set_predicate_representation(func_decl * pred, unsigned relation_name_cnt,
                                                   symbol const * relation_names) = 0;
         virtual bool output_profile() const = 0;
         virtual void collect_non_empty_predicates(func_decl_set& preds) = 0;
@@ -146,8 +140,7 @@ namespace datalog {
             context const& ctx;
         public:
             contains_pred(context& ctx): ctx(ctx) {}
-            ~contains_pred() override {}
-            
+
             bool operator()(expr* e) override {
                 return ctx.is_predicate(e);
             }
@@ -170,7 +163,7 @@ namespace datalog {
         register_engine_base& m_register_engine;
         smt_params &       m_fparams;
         params_ref         m_params_ref;
-        fixedpoint_params*  m_params;
+        fp_params*         m_params;
         bool               m_generate_proof_trace;      // cached configuration parameter
         bool               m_unbound_compressor;        // cached configuration parameter
         symbol             m_default_relation;          // cached configuration parameter
@@ -181,7 +174,7 @@ namespace datalog {
         contains_pred      m_contains_p;
         rule_properties    m_rule_properties;
         rule_transformer   m_transf;
-        trail_stack<context> m_trail;
+        trail_stack        m_trail;
         ast_ref_vector     m_pinned;
         bind_variables     m_bind_variables;
         sort_domain_map    m_sorts;
@@ -227,17 +220,17 @@ namespace datalog {
 
         void push();
         void pop();
-        
+
         bool saturation_was_run() const { return m_saturation_was_run; }
         void notify_saturation_was_run() { m_saturation_was_run = true; }
 
-        void configure_engine();
+        void configure_engine(expr* e);
 
         ast_manager & get_manager() const { return m; }
         rule_manager & get_rule_manager() { return m_rule_manager; }
         smt_params & get_fparams() const { return m_fparams; }
-        fixedpoint_params const&  get_params() const { return *m_params; }
-        DL_ENGINE get_engine() { configure_engine(); return m_engine_type; }
+        fp_params const&  get_params() const { return *m_params; }
+        DL_ENGINE get_engine(expr* e = nullptr) { configure_engine(e); return m_engine_type; }
         register_engine_base& get_register_engine() { return m_register_engine; }
         th_rewriter& get_rewriter() { return m_rewriter; }
         var_subst & get_var_subst() { return m_var_subst; }
@@ -251,7 +244,7 @@ namespace datalog {
         symbol default_table() const;
         symbol default_relation() const;
         void set_default_relation(symbol const& s);
-        symbol default_table_checker() const;        
+        symbol default_table_checker() const;
         symbol check_relation() const;
         bool default_table_checked() const;
         bool dbg_fpr_nonempty_relation_signature() const;
@@ -275,11 +268,13 @@ namespace datalog {
         bool compress_unbound() const;
         bool quantify_arrays() const;
         bool instantiate_quantifiers() const;
-        bool xform_bit_blast() const;        
+        bool xform_bit_blast() const;
         bool xform_slice() const;
         bool xform_coi() const;
         bool array_blast() const;
         bool array_blast_full() const;
+        bool elim_term_ite() const;
+        unsigned blast_term_ite_inflation() const;
 
         void register_finite_sort(sort * s, sort_kind k);
 
@@ -291,9 +286,9 @@ namespace datalog {
         void register_variable(func_decl* var);
 
         /*
-          Replace constants that have been registered as 
+          Replace constants that have been registered as
           variables by de-Bruijn indices and corresponding
-          universal (if is_forall is true) or existential 
+          universal (if is_forall is true) or existential
           quantifier.
          */
         expr_ref bind_vars(expr* fml, bool is_forall);
@@ -303,14 +298,14 @@ namespace datalog {
         /**
            Register datalog relation.
 
-           If named is true, we associate the predicate with its name, so that it can be 
+           If named is true, we associate the predicate with its name, so that it can be
            retrieved by the try_get_predicate_decl() function. Auxiliary predicates introduced
            e.g. by rule transformations do not need to be named.
          */
         void register_predicate(func_decl * pred, bool named);
 
         /**
-           Restrict reltaions to set of predicates.
+           Restrict relations to set of predicates.
          */
         void restrict_predicates(func_decl_set const& preds);
 
@@ -326,7 +321,7 @@ namespace datalog {
         /**
            \brief If a predicate name has a \c func_decl object assigned, return pointer to it;
            otherwise return 0.
-           
+
            Not all \c func_decl object used as relation identifiers need to be assigned to their
            names. Generally, the names coming from the parses are registered here.
         */
@@ -334,13 +329,13 @@ namespace datalog {
             func_decl * res = nullptr;
             m_preds_by_name.find(pred_name, res);
             return res;
-        }        
+        }
 
         /**
            \brief Create a fresh head predicate declaration.
 
         */
-        func_decl * mk_fresh_head_predicate(symbol const & prefix, symbol const & suffix, 
+        func_decl * mk_fresh_head_predicate(symbol const & prefix, symbol const & suffix,
             unsigned arity, sort * const * domain, func_decl* orig_pred=nullptr);
 
 
@@ -365,13 +360,13 @@ namespace datalog {
         /**
            \brief Assign names of variables used in the declaration of a predicate.
 
-           These names are used when printing out the relations to make the output conform 
+           These names are used when printing out the relations to make the output conform
            to the one of bddbddb.
         */
         void set_argument_names(const func_decl * pred, const svector<symbol> & var_names);
         symbol get_argument_name(const func_decl * pred, unsigned arg_index);
 
-        void set_predicate_representation(func_decl * pred, unsigned relation_name_cnt, 
+        void set_predicate_representation(func_decl * pred, unsigned relation_name_cnt,
             symbol const *  relation_names);
 
         void set_output_predicate(func_decl * pred) { m_rule_set.set_output_predicate(pred); }
@@ -385,9 +380,9 @@ namespace datalog {
         void add_fact(func_decl * pred, const relation_fact & fact);
 
         bool has_facts(func_decl * pred) const;
-        
+
         void add_rule(rule_ref& r);
-        
+
         void assert_expr(expr* e);
         expr_ref get_background_assertion();
         unsigned get_num_assertions() { return m_background.size(); }
@@ -397,7 +392,7 @@ namespace datalog {
            Method exposed from API for adding rules.
         */
         void add_rule(expr* rl, symbol const& name, unsigned bound = UINT_MAX);
-        
+
 
         /**
            Update a named rule.
@@ -421,9 +416,9 @@ namespace datalog {
            at 'level+1', 'level+2' etc, and include level=-1.
         */
         expr_ref get_cover_delta(int level, func_decl* pred);
-       
+
         /**
-           Add a property of predicate 'pred' at 'level'. 
+           Add a property of predicate 'pred' at 'level'.
            It gets pushed forward when possible.
          */
         void add_cover(int level, func_decl* pred, expr* property);
@@ -432,7 +427,7 @@ namespace datalog {
           Add an invariant of predicate 'pred'.
          */
         void add_invariant (func_decl *pred, expr *property);
-      
+
         /**
            \brief Check rule subsumption.
         */
@@ -471,15 +466,15 @@ namespace datalog {
         proof_converter_ref& get_proof_converter() { return m_pc; }
         void add_proof_converter(proof_converter* pc) { m_pc = concat(m_pc.get(), pc); }
 
-        void transform_rules(rule_transformer& transf); 
+        void transform_rules(rule_transformer& transf);
         void transform_rules(rule_transformer::plugin* plugin);
         void replace_rules(rule_set const& rs);
         void record_transformed_rules();
 
-        void apply_default_transformation(); 
+        void apply_default_transformation();
 
         void collect_params(param_descrs& r);
-        
+
         void updt_params(params_ref const& p);
 
         void display_rules(std::ostream & out) const {
@@ -499,7 +494,7 @@ namespace datalog {
         // -----------------------------------
 
         bool canceled() {
-            return m.canceled() && (m_last_status = CANCELED, true);
+            return !m.inc() && (m_last_status = CANCELED, true);
         }
 
         void cleanup();
@@ -507,7 +502,7 @@ namespace datalog {
         /**
            \brief check if query 'q' is satisfied under asserted rules and background.
 
-           If successful, return OK and into \c result assign a relation with all 
+           If successful, return OK and into \c result assign a relation with all
            tuples matching the query. Otherwise return reason for failure and do not modify
            \c result.
 
@@ -515,7 +510,7 @@ namespace datalog {
            starting from zero.
 
            The caller becomes an owner of the relation object returned in \c result. The
-           relation object, however, should not outlive the datalog context since it is 
+           relation object, however, should not outlive the datalog context since it is
            linked to a relation plugin in the context.
          */
 
@@ -524,15 +519,17 @@ namespace datalog {
         lbool query_from_lvl (expr* q, unsigned lvl);
         /**
            \brief retrieve model from inductive invariant that shows query is unsat.
-           
+
            \pre engine == 'pdr' || engine == 'duality' - this option is only supported
            for PDR mode and Duality mode.
          */
         model_ref get_model();
 
+        bool is_monotone();
+
         /**
            \brief retrieve proof from derivation of the query.
-           
+
            \pre engine == 'pdr'  || engine == 'duality'- this option is only supported
            for PDR mode and Duality mode.
          */
@@ -579,7 +576,7 @@ namespace datalog {
         /**
            \brief Display a certificate for reachability and/or unreachability.
         */
-        void display_certificate(std::ostream& out);
+        std::ostream& display_certificate(std::ostream& out);
 
         /**
            \brief query result if it contains fact.
@@ -588,19 +585,31 @@ namespace datalog {
 
         rel_context_base* get_rel_context() { ensure_engine(); return m_rel; }
 
+        void add_callback(void *state,
+                          const datalog::t_new_lemma_eh new_lemma_eh,
+                          const datalog::t_predecessor_eh predecessor_eh,
+                          const datalog::t_unfold_eh unfold_eh) {
+            ensure_engine();
+            m_engine->add_callback(state, new_lemma_eh, predecessor_eh, unfold_eh);
+        }
+
+        void add_constraint (expr *c, unsigned lvl){
+            ensure_engine();
+            m_engine->add_constraint(c, lvl);
+        }
+
     private:
 
         /**
            Just reset all tables.
         */
-        void reset_tables(); 
-
+        void reset_tables();
 
         void flush_add_rules();
 
-        void ensure_engine();
+        void ensure_engine(expr* e = nullptr);
 
-        // auxilary functions for SMT2 pretty-printer.
+        // auxiliary functions for SMT2 pretty-printer.
         void declare_vars(expr_ref_vector& rules, mk_fresh_name& mk_fresh, std::ostream& out);
 
         //undefined and private copy constructor and operator=
@@ -612,6 +621,4 @@ namespace datalog {
     };
 
 };
-
-#endif /* DL_CONTEXT_H_ */
 

@@ -22,9 +22,9 @@ Revision History:
 #include "ast/rewriter/rewriter_def.h"
 #include "ast/ast_pp.h"
 #include "ast/rewriter/expr_safe_replace.h"
-#include "tactic/filter_model_converter.h"
+#include "ast/converters/generic_model_converter.h"
 #include "muz/transforms/dl_mk_interp_tail_simplifier.h"
-#include "muz/base/fixedpoint_params.hpp"
+#include "muz/base/fp_params.hpp"
 #include "ast/scoped_proof.h"
 #include "model/model_v2_pp.h"
 
@@ -32,9 +32,9 @@ namespace datalog {
 
     //
     //   P(v) :- Q(extract[1:1]v ++ 0), R(1 ++ extract[0:0]v).
-    // -> 
+    // ->
     //   P(bv(x,y)) :- Q(bv(x,0)), R(bv(1,y)) .
-    // 
+    //
     // Introduce P_bv:
     // P_bv(x,y)  :- Q_bv(x,0), R_bv(1,y)
     // P(bv(x,y)) :- P_bv(x,y)
@@ -51,7 +51,7 @@ namespace datalog {
         bit_blast_model_converter(ast_manager& m):
             m(m),
             m_bv(m),
-            m_old_funcs(m), 
+            m_old_funcs(m),
             m_new_funcs(m) {}
 
         void insert(func_decl* old_f, func_decl* new_f) {
@@ -63,15 +63,19 @@ namespace datalog {
             return alloc(bit_blast_model_converter, m);
         }
 
+        void get_units(obj_map<expr, bool>& units)  override {}
+
+        void display(std::ostream& out) override { out << "(bit-blast-model-converter)\n"; }
+
         void operator()(model_ref & model) override {
             for (unsigned i = 0; i < m_new_funcs.size(); ++i) {
                 func_decl* p = m_new_funcs[i].get();
                 func_decl* q = m_old_funcs[i].get();
                 func_interp* f = model->get_func_interp(p);
                 if (!f) continue;
-                expr_ref body(m);                
+                expr_ref body(m);
                 unsigned arity_q = q->get_arity();
-                TRACE("dl",
+                TRACE(dl,
                       model_v2_pp(tout, *model);
                       tout << mk_pp(p, m) << "\n";
                       tout << mk_pp(q, m) << "\n";);
@@ -83,10 +87,10 @@ namespace datalog {
                 if (f) {
                     body = f->get_interp();
                     SASSERT(!f->is_partial());
-                    SASSERT(body);                    
+                    SASSERT(body);
                 }
                 else {
-                    body = m.mk_false();  
+                    body = m.mk_false();
                 }
                 unsigned idx = 0;
                 expr_ref arg(m), proj(m);
@@ -100,18 +104,18 @@ namespace datalog {
                         for (unsigned k = 0; k < sz; ++k) {
                             parameter p(k);
                             proj = m.mk_app(m_bv.get_family_id(), OP_BIT2BOOL, 1, &p, 1, &t);
-                            sub.insert(m.mk_var(idx++, m.mk_bool_sort()), proj); 
+                            sub.insert(m.mk_var(idx++, m.mk_bool_sort()), proj);
                         }
                     }
                     else {
                         sub.insert(m.mk_var(idx++, s), arg);
                     }
                 }
-                sub(body);                
+                sub(body);
                 g->set_else(body);
                 model->register_decl(q, g);
-            }                        
-        }        
+            }
+        }
     };
 
     class expand_mkbv_cfg : public default_rewriter_cfg {
@@ -130,10 +134,10 @@ namespace datalog {
     public:
 
         expand_mkbv_cfg(context& ctx):
-            m_context(ctx), 
+            m_context(ctx),
             m(ctx.get_manager()),
             m_util(m),
-            m_args(m), 
+            m_args(m),
             m_f_vars(m),
             m_g_vars(m),
             m_old_funcs(m),
@@ -142,14 +146,12 @@ namespace datalog {
             m_dst(nullptr)
         {}
 
-        ~expand_mkbv_cfg() {}
-
         void set_src(rule_set const* src) { m_src = src; }
         void set_dst(rule_set* dst) { m_dst = dst; }
         func_decl_ref_vector const& old_funcs() const { return m_old_funcs; }
         func_decl_ref_vector const& new_funcs() const { return m_new_funcs; }
-        
-        br_status reduce_app(func_decl * f, unsigned num, expr * const * args, expr_ref & result, proof_ref & result_pr) { 
+
+        br_status reduce_app(func_decl * f, unsigned num, expr * const * args, expr_ref & result, proof_ref & result_pr) {
             if (num == 0) {
                 if (m_src->is_output_predicate(f))
                     m_dst->set_output_predicate(f);
@@ -161,9 +163,9 @@ namespace datalog {
                     return BR_FAILED;
             }
 
-            // 
+            //
             // f(mk_bv(args),...)
-            // 
+            //
             m_args.reset();
             m_g_vars.reset();
             m_f_vars.reset();
@@ -178,30 +180,34 @@ namespace datalog {
                         m_args.push_back(a->get_arg(i));
                         m_g_vars.push_back(m.mk_var(idx++,m.mk_bool_sort()));
                     }
-                    m_f_vars.push_back(m_util.mk_bv(sz, m_g_vars.c_ptr()+m_g_vars.size()-sz));
+                    m_f_vars.push_back(m_util.mk_bv(sz, m_g_vars.data()+m_g_vars.size()-sz));
                 }
                 else {
                     m_args.push_back(arg);
-                    m_f_vars.push_back(m.mk_var(idx++, m.get_sort(arg)));
+                    m_f_vars.push_back(m.mk_var(idx++, arg->get_sort()));
                     m_g_vars.push_back(m_f_vars.back());
                 }
             }
+            if (f->get_family_id() != null_family_id) {
+                return BR_FAILED;
+            }
             func_decl* g = nullptr;
-            
+
+
             if (!m_pred2blast.find(f, g)) {
-                
+
                 ptr_vector<sort> domain;
-                for (unsigned i = 0; i < m_args.size(); ++i) {
-                    domain.push_back(m.get_sort(m_args[i].get()));
+                for (expr* arg : m_args) {
+                    domain.push_back(arg->get_sort());
                 }
-                g = m_context.mk_fresh_head_predicate(f->get_name(), symbol("bv"), m_args.size(), domain.c_ptr(), f);
+                g = m_context.mk_fresh_head_predicate(f->get_name(), symbol("bv"), m_args.size(), domain.data(), f);
                 m_old_funcs.push_back(f);
                 m_new_funcs.push_back(g);
                 m_pred2blast.insert(f, g);
 
                 m_dst->inherit_predicate(*m_src, f, g);
             }
-            result = m.mk_app(g, m_args.size(), m_args.c_ptr());
+            result = m.mk_app(g, m_args);
             result_pr = nullptr;
             return BR_DONE;
         }
@@ -236,7 +242,7 @@ namespace datalog {
             m_context.get_rule_manager().to_formula(*r2.get(), fml1);
             m_blaster(fml1, fml2, pr);
             m_rewriter(fml2, fml3);
-            TRACE("dl", tout << mk_pp(fml, m) << " -> " << mk_pp(fml2, m) << " -> " << mk_pp(fml3, m) << "\n";);
+            TRACE(dl, tout << fml << "\n-> " << fml1 << "\n-> " << fml2 << "\n-> " << fml3 << "\n";);
             if (fml3 != fml) {
                 fml = fml3;
                 return true;
@@ -258,22 +264,26 @@ namespace datalog {
             m_params.set_bool("blast_quant", true);
             m_blaster.updt_params(m_params);
         }
-        
+
         rule_set * operator()(rule_set const & source) {
-            // TODO pc
             if (!m_context.xform_bit_blast()) {
                 return nullptr;
             }
+            if (m.proofs_enabled())
+                return nullptr;
             rule_manager& rm = m_context.get_rule_manager();
             unsigned sz = source.get_num_rules();
-            expr_ref fml(m);            
-            rule_set * result = alloc(rule_set, m_context);   
+            expr_ref fml(m);
+            // scoped_ptr in case exception is thrown from somewhere 
+            scoped_ptr<rule_set> result = alloc(rule_set, m_context);
             m_rewriter.m_cfg.set_src(&source);
-            m_rewriter.m_cfg.set_dst(result);
+            m_rewriter.m_cfg.set_dst(result.get());
             for (unsigned i = 0; !m_context.canceled() && i < sz; ++i) {
                 rule * r = source.get_rule(i);
                 rm.to_formula(*r, fml);
+                TRACE(dl, tout << fml << "\n";);
                 if (blast(r, fml)) {
+                    TRACE(dl, tout << "blasted: " << fml << "\n";);
                     proof_ref pr(m);
                     if (r->get_proof()) {
                         scoped_proof _sc(m);
@@ -285,30 +295,30 @@ namespace datalog {
                     rm.mk_rule(fml, pr, *result, r->name());
                 }
                 else {
-                    result->add_rule(r);
+                    result->add_rule(r);     
+                    result->inherit_output_predicate(source, r->get_decl());
                 }
             }
 
             // copy output predicates without any rule (bit-blasting not really needed)
             const func_decl_set& decls = source.get_output_predicates();
-            for (func_decl_set::iterator I = decls.begin(), E = decls.end(); I != E; ++I) {
-                if (!source.contains(*I))
-                    result->set_output_predicate(*I);
-            }
-            
-            if (m_context.get_model_converter()) {               
-                filter_model_converter* fmc = alloc(filter_model_converter, m);
+            for (func_decl* p : decls)
+                if (!source.contains(p) || result->contains(p))
+                    result->set_output_predicate(p);            
+
+            if (m_context.get_model_converter()) {
+                generic_model_converter* fmc = alloc(generic_model_converter, m, "dl_mk_bit_blast");
                 bit_blast_model_converter* bvmc = alloc(bit_blast_model_converter, m);
                 func_decl_ref_vector const& old_funcs = m_rewriter.m_cfg.old_funcs();
                 func_decl_ref_vector const& new_funcs = m_rewriter.m_cfg.new_funcs();
                 for (unsigned i = 0; i < old_funcs.size(); ++i) {
-                    fmc->insert(new_funcs[i]);
+                    fmc->hide(new_funcs[i]);
                     bvmc->insert(old_funcs[i], new_funcs[i]);
                 }
                 m_context.add_model_converter(concat(bvmc, fmc));
             }
-            
-            return result;
+            CTRACE(dl, result, result->display(tout););
+            return result.detach();
         }
     };
 
@@ -322,6 +332,6 @@ namespace datalog {
 
     rule_set * mk_bit_blast::operator()(rule_set const & source) {
         return (*m_impl)(source);
-    }        
+    }
 
 };

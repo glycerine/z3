@@ -31,25 +31,30 @@ using namespace format_ns;
 #define MAX_INDENT   16
 #define SMALL_INDENT 2
 
-format * smt2_pp_environment::pp_fdecl_name(symbol const & s, unsigned & len) const {
+std::string ensure_quote(symbol const& s) {
+    std::string str;
+    if (is_smt2_quoted_symbol(s))
+        str = mk_smt2_quoted_symbol(s);
+    else
+        str = s.str();
+    return str;
+}
+
+format * smt2_pp_environment::pp_fdecl_name(symbol const & s, unsigned & len, bool is_skolem) const {
     ast_manager & m = get_manager();
     if (is_smt2_quoted_symbol(s)) {
         std::string str = mk_smt2_quoted_symbol(s);
         len = static_cast<unsigned>(str.length());
-        return mk_string(m, str.c_str());
+        return mk_string(m, str);
     }
-    else if (s.is_numerical()) {
-        std::string str = s.str();
-        len = static_cast<unsigned>(str.length());
-        return mk_string(m, str.c_str());
-    }
-    else if (!s.bare_str()) {
+    else if (s.is_null()) {
         len = 4;
         return mk_string(m, "null");
     }
     else {
-        len = static_cast<unsigned>(strlen(s.bare_str()));
-        return mk_string(m, s.bare_str());
+        std::string str = s.str();
+        len = static_cast<unsigned>(str.length());
+        return mk_string(m, str);
     }
 }
 
@@ -63,13 +68,9 @@ format * smt2_pp_environment::pp_fdecl_name(func_decl * f, unsigned & len) const
         len = 3;
         return mk_string(m, "ite");
     }
-    else if (m.is_iff(f)) {
-        len = 1;
-        return mk_string(m, "=");
-    }
     else {
         symbol s = f->get_name();
-        return pp_fdecl_name(s, len);
+        return pp_fdecl_name(s, len, f->is_skolem());
     }
 }
 
@@ -116,10 +117,14 @@ format * smt2_pp_environment::pp_fdecl_params(format * fname, func_decl * f) {
                 (f->get_parameter(i).is_ast() && is_func_decl(f->get_parameter(i).get_ast())));
         if (f->get_parameter(i).is_int())
             fs.push_back(mk_int(get_manager(), f->get_parameter(i).get_int()));
-        else if (f->get_parameter(i).is_rational())
-            fs.push_back(mk_string(get_manager(), f->get_parameter(i).get_rational().to_string().c_str()));
-        else
-            fs.push_back(pp_fdecl_ref(to_func_decl(f->get_parameter(i).get_ast())));
+        else if (f->get_parameter(i).is_rational()) {
+            std::string str = f->get_parameter(i).get_rational().to_string();
+            fs.push_back(mk_string(get_manager(), str));
+        }
+        else {
+            unsigned len;
+            fs.push_back(pp_fdecl_name(to_func_decl(f->get_parameter(i).get_ast()), len));
+        }
     }
     return mk_seq1(get_manager(), fs.begin(), fs.end(), f2f(), "_");
 }
@@ -179,7 +184,7 @@ format * smt2_pp_environment::pp_bv_literal(app * t, bool use_bv_lits, bool bv_n
     format * vf;
     if (!use_bv_lits) {
         string_buffer<> buf;
-        buf << "(_ bv" << val.to_string().c_str() << " " << bv_size << ")";
+        buf << "(_ bv" << val.to_string() << ' ' << bv_size << ')';
         vf = mk_string(get_manager(), buf.c_str());
     }
     else {
@@ -240,30 +245,30 @@ format * smt2_pp_environment::pp_float_literal(app * t, bool use_bv_lits, bool u
     string_buffer<> buf;
     VERIFY(get_futil().is_numeral(t, v));
     if (fm.is_nan(v)) {
-        buf << "(_ NaN " << v.get().get_ebits() << " " << v.get().get_sbits() << ")";
+        buf << "(_ NaN " << v.get().get_ebits() << ' ' << v.get().get_sbits() << ')';
         return mk_string(m, buf.c_str());
     }
     else if (fm.is_pinf(v)) {
-        buf << "(_ +oo " << v.get().get_ebits() << " " << v.get().get_sbits() << ")";
+        buf << "(_ +oo " << v.get().get_ebits() << ' ' << v.get().get_sbits() << ')';
         return mk_string(m, buf.c_str());
     }
     else if (fm.is_ninf(v)) {
-        buf << "(_ -oo " << v.get().get_ebits() << " " << v.get().get_sbits() << ")";
+        buf << "(_ -oo " << v.get().get_ebits() << ' ' << v.get().get_sbits() << ')';
         return mk_string(m, buf.c_str());
     }
     else if (fm.is_pzero(v)) {
-        buf << "(_ +zero " << v.get().get_ebits() << " " << v.get().get_sbits() << ")";
+        buf << "(_ +zero " << v.get().get_ebits() << ' ' << v.get().get_sbits() << ')';
         return mk_string(m, buf.c_str());
     }
     else if (fm.is_nzero(v)) {
-        buf << "(_ -zero " << v.get().get_ebits() << " " << v.get().get_sbits() << ")";
+        buf << "(_ -zero " << v.get().get_ebits() << ' ' << v.get().get_sbits() << ')';
         return mk_string(m, buf.c_str());
     }
     else if (use_float_real_lits)
     {
-        buf << "((_ to_fp " << v.get().get_ebits() << " " <<
+        buf << "((_ to_fp " << v.get().get_ebits() << ' ' <<
                                v.get().get_sbits() << ") RTZ " <<
-                               fm.to_string(v).c_str() << ")";
+                               fm.to_string(v) << ')';
         return mk_string(m, buf.c_str());
     }
     else {
@@ -303,9 +308,8 @@ format * smt2_pp_environment::mk_neg(format * f) const {
 format * smt2_pp_environment::mk_float(rational const & val) const {
     SASSERT(val.is_nonneg());
     SASSERT(val.is_int());
-    std::string s = val.to_string();
-    s += ".0";
-    return mk_string(get_manager(), s.c_str());
+    std::string s = val.to_string() + ".0";
+    return mk_string(get_manager(), s);
 }
 
 format * smt2_pp_environment::pp_arith_literal(app * t, bool decimal, unsigned decimal_prec) {
@@ -316,11 +320,11 @@ format * smt2_pp_environment::pp_arith_literal(app * t, bool decimal, unsigned d
     if (u.is_numeral(t, val, is_int)) {
         if (is_int) {
             if (val.is_nonneg()) {
-                return mk_string(get_manager(), val.to_string().c_str());
+                return mk_string(get_manager(), val.to_string());
             }
             else {
                 val.neg();
-                return mk_neg(mk_string(get_manager(), val.to_string().c_str()));
+                return mk_neg(mk_string(get_manager(), val.to_string()));
             }
         }
         else {
@@ -334,7 +338,7 @@ format * smt2_pp_environment::pp_arith_literal(app * t, bool decimal, unsigned d
             else if (decimal) {
                 std::ostringstream buffer;
                 val.display_decimal(buffer, decimal_prec);
-                vf = mk_string(get_manager(), buffer.str().c_str());
+                vf = mk_string(get_manager(), buffer.str());
             }
             else {
                 format * buffer[2] = { mk_float(numerator(val)), mk_float(denominator(val)) };
@@ -362,7 +366,7 @@ format * smt2_pp_environment::pp_arith_literal(app * t, bool decimal, unsigned d
         else {
             am.display_root_smt2(buffer, val2);
         }
-        vf = mk_string(get_manager(), buffer.str().c_str());
+        vf = mk_string(get_manager(), buffer.str());
         return is_neg ? mk_neg(vf) : vf;
     }
 }
@@ -382,16 +386,14 @@ format * smt2_pp_environment::pp_string_literal(app * t) {
             buffer << encs[i];
         }
     }
-    buffer << "\"";
-    return mk_string(get_manager(), buffer.str().c_str());
+    buffer << '"';
+    return mk_string(get_manager(), buffer.str());
 }
 
 format * smt2_pp_environment::pp_datalog_literal(app * t) {
     uint64_t v;
     VERIFY (get_dlutil().is_numeral(t, v));
-    std::ostringstream buffer;
-    buffer << v;
-    return mk_string(get_manager(), buffer.str().c_str());
+    return mk_string(get_manager(), std::to_string(v));
 }
 
 format_ns::format * smt2_pp_environment::pp_sort(sort * s) {
@@ -435,6 +437,8 @@ format_ns::format * smt2_pp_environment::pp_sort(sort * s) {
         fs.push_back(pp_sort(to_sort(s->get_parameter(0).get_ast())));
         return mk_seq1(m, fs.begin(), fs.end(), f2f(), get_sutil().is_seq(s)?"Seq":"RegEx");
     }
+    std::string name = ensure_quote(s->get_name());
+    
     if (get_dtutil().is_datatype(s)) {
         unsigned sz = get_dtutil().get_datatype_num_parameter_sorts(s);
         if (sz > 0) {
@@ -442,10 +446,10 @@ format_ns::format * smt2_pp_environment::pp_sort(sort * s) {
             for (unsigned i = 0; i < sz; i++) {
                 fs.push_back(pp_sort(get_dtutil().get_datatype_parameter_sort(s, i)));
             }
-            return mk_seq1(m, fs.begin(), fs.end(), f2f(), s->get_name().str().c_str());        
+            return mk_seq1(m, fs.begin(), fs.end(), f2f(), name);
         }
     }
-    return format_ns::mk_string(get_manager(), s->get_name().str().c_str());
+    return format_ns::mk_string(get_manager(), name);
 }
 
 typedef app_ref_vector format_ref_vector;
@@ -548,20 +552,10 @@ class smt2_printer {
     ast_manager & m() const { return m_manager; }
     ast_manager & fm() const { return format_ns::fm(m()); }
 
-    std::string ensure_quote(symbol const& s) {
-        std::string str;
-        if (is_smt2_quoted_symbol(s))
-            str = mk_smt2_quoted_symbol(s);
-        else
-            str = s.str();
-        return str;
-    }
 
     symbol ensure_quote_sym(symbol const& s) {
         if (is_smt2_quoted_symbol(s)) {
-            std::string str;
-            str = mk_smt2_quoted_symbol(s);
-            return symbol(str.c_str());
+            return symbol(mk_smt2_quoted_symbol(s));
         }
         else
             return s;
@@ -569,16 +563,19 @@ class smt2_printer {
 
     void pp_var(var * v) {
         format * f;
-        if (v->get_idx() < m_var_names.size()) {
-            symbol s = m_var_names[m_var_names.size() - v->get_idx() - 1];
+        unsigned idx = v->get_idx();
+        if (idx < m_var_names.size()) {
+            symbol s;
+            if (m_reverse && idx < m_arity)
+                s = m_var_names[m_var_names.size() - m_arity + idx];
+            else
+                s = m_var_names[m_var_names.size() - idx - 1];
             std::string vname;
-            if (is_smt2_quoted_symbol (s)) {
-                vname = mk_smt2_quoted_symbol (s);
-            }
-            else {
-                vname = s.str();
-            }
-            f = mk_string(m(), vname.c_str ());
+            if (is_smt2_quoted_symbol (s)) 
+                vname = mk_smt2_quoted_symbol (s);            
+            else 
+                vname = s.str();            
+            f = mk_string(m(), vname);
         }
         else {
             // fallback... it is not supposed to happen when the printer is correctly used.
@@ -586,7 +583,7 @@ class smt2_printer {
             buf.append("(:var ");
             buf.append(v->get_idx());
             //buf.append(" ");
-            //buf.append(v->get_sort()->get_name().str().c_str());
+            //buf.append(v->get_sort()->get_name().str());
             buf.append(")");
             f = mk_string(m(), buf.c_str());
         }
@@ -606,7 +603,7 @@ class smt2_printer {
 
     format * pp_simple_attribute(char const * attr, symbol const & s) {
         std::string str = ensure_quote(s);
-        return mk_compose(m(), mk_string(m(), attr), mk_string(m(), str.c_str()));
+        return mk_compose(m(), mk_string(m(), attr), mk_string(m(), str));
     }
 
     format * pp_labels(bool is_pos, buffer<symbol> const & names, format * f) {
@@ -614,9 +611,9 @@ class smt2_printer {
             return f;
         ptr_buffer<format> buf;
         buf.push_back(f);
-        for (unsigned i = 0; i < names.size(); i++) {
-            buf.push_back(pp_simple_attribute(is_pos ? ":lblpos " : ":lblneg ", names[i]));
-        }
+        for (symbol const& n : names) 
+            buf.push_back(pp_simple_attribute(is_pos ? ":lblpos " : ":lblneg ", n));
+
         return mk_seq1(m(), buf.begin(), buf.end(), f2f(), "!");
     }
 
@@ -656,7 +653,7 @@ class smt2_printer {
         if (m_expr2alias->find(t, idx)) {
             unsigned lvl     = m_aliased_lvls_names[idx].first;
             symbol const & s = m_aliased_lvls_names[idx].second;
-            m_format_stack.push_back(mk_string(m(), s.str().c_str()));
+            m_format_stack.push_back(mk_string(m(), s.str()));
             m_info_stack.push_back(info(lvl+1, 1, 1));
             return true;
         }
@@ -705,11 +702,11 @@ class smt2_printer {
             ((f_info.m_depth >= m_pp_max_depth) ||
              ((f_info.m_weight >= m_pp_min_alias_size || is_quantifier(t)) && m_soccs.is_shared(t)))) {
             symbol a = next_alias();
-            TRACE("smt2_pp", tout << "a: " << a << " depth: " << f_info.m_depth << ", weight: " << f_info.m_weight
+            TRACE(smt2_pp, tout << "a: " << a << " depth: " << f_info.m_depth << ", weight: " << f_info.m_weight
                   << ", lvl: " << f_info.m_lvl << " t: #" << t->get_id() << "\n" << mk_ll_pp(t, m())
                   << ", is-shared: " << m_soccs.is_shared(t) << "\n";);
             register_alias(t, f, f_info.m_lvl, a);
-            m_format_stack.push_back(mk_string(m(), a.str().c_str()));
+            m_format_stack.push_back(mk_string(m(), a.str()));
             m_info_stack.push_back(info(f_info.m_lvl + 1, 1, 1));
         }
         else {
@@ -751,8 +748,8 @@ class smt2_printer {
         buffer<symbol> labels;
         bool is_pos;
         format * f = nullptr;
-        format ** it  = m_format_stack.c_ptr() + fr.m_spos;
-        format ** end = m_format_stack.c_ptr() + m_format_stack.size();
+        format ** it  = m_format_stack.data() + fr.m_spos;
+        format ** end = m_format_stack.data() + m_format_stack.size();
         if (m().is_label(t, is_pos, labels)) {
             SASSERT(it + 1 == end);
             f = pp_labels(is_pos, labels, *it);
@@ -803,7 +800,7 @@ class smt2_printer {
         unsigned sz     = m_aliased_exprs.size();
         SASSERT(old_sz <= sz);
         num_lets = sz - old_sz;
-        TRACE("pp_let", tout << "old_sz: " << old_sz << ", sz: " << sz << "\n";);
+        TRACE(pp_let, tout << "old_sz: " << old_sz << ", sz: " << sz << "\n";);
         if (old_sz == sz)
             return f;
         vector<ptr_vector<format> > decls;
@@ -813,15 +810,12 @@ class smt2_printer {
             format * f_def[1] = { m_aliased_pps.get(i) };
             decls.reserve(lvl+1);
             ptr_vector<format> & lvl_decls = decls[lvl];
-            lvl_decls.push_back(mk_seq1<format**, f2f>(m(), f_def, f_def+1, f2f(), f_name.str().c_str()));
+            lvl_decls.push_back(mk_seq1<format**, f2f>(m(), f_def, f_def+1, f2f(), f_name.str()));
         }
-        TRACE("pp_let", tout << "decls.size(): " << decls.size() << "\n";);
+        TRACE(pp_let, tout << "decls.size(): " << decls.size() << "\n";);
         ptr_buffer<format> buf;
         unsigned num_op = 0;
-        vector<ptr_vector<format> >::iterator it  = decls.begin();
-        vector<ptr_vector<format> >::iterator end = decls.end();
-        for (; it != end; ++it) {
-            ptr_vector<format> & lvl_decls = *it;
+        for (ptr_vector<format> & lvl_decls : decls) {
             if (lvl_decls.empty())
                 continue;
             if (num_op > 0)
@@ -830,13 +824,13 @@ class smt2_printer {
             buf.push_back(mk_string(m(), "(let "));
             buf.push_back(mk_indent(m(), 5, mk_seq5(m(), lvl_decls.begin(), lvl_decls.end(), f2f())));
         }
-        TRACE("pp_let", tout << "num_op: " << num_op << "\n";);
+        TRACE(pp_let, tout << "num_op: " << num_op << "\n";);
         if (num_op == 0)
             return f;
         buf.push_back(mk_indent(m(), SMALL_INDENT, mk_compose(m(), mk_line_break(m()), f)));
         for (unsigned i = 0; i < num_op; i++)
             buf.push_back(mk_string(m(), ")"));
-        return mk_compose(m(), buf.size(), buf.c_ptr());
+        return mk_compose(m(), buf.size(), buf.data());
     }
 
     format * pp_let(format * f) {
@@ -847,7 +841,7 @@ class smt2_printer {
     void begin_scope() {
         SASSERT(m_aliased_exprs.size() == m_aliased_pps.size());
         SASSERT(m_aliased_exprs.size() == m_aliased_lvls_names.size());
-        TRACE("pp_scope", tout << "[begin-scope] sz: " << m_aliased_exprs.size() << ", m_root: " << m_root << "\n";);
+        TRACE(pp_scope, tout << "[begin-scope] sz: " << m_aliased_exprs.size() << ", m_root: " << m_root << "\n";);
         m_scopes.push_back(scope(m_aliased_exprs.size(), m_next_alias_idx, m_root));
         unsigned lvl = m_scopes.size();
         while (lvl >= m_expr2alias_stack.size())
@@ -857,7 +851,7 @@ class smt2_printer {
     }
 
     void end_scope() {
-        TRACE("pp_scope", tout << "[end-scope] before sz: " << m_aliased_exprs.size() << ", m_root: " << m_root << "\n";);
+        TRACE(pp_scope, tout << "[end-scope] before sz: " << m_aliased_exprs.size() << ", m_root: " << m_root << "\n";);
         m_expr2alias->reset();
         scope & s = m_scopes.back();
         unsigned old_sz = s.m_aliased_exprs_lim;
@@ -870,7 +864,7 @@ class smt2_printer {
         m_aliased_exprs.shrink(old_sz);
         m_aliased_pps.shrink(old_sz);
         m_aliased_lvls_names.shrink(old_sz);
-        TRACE("pp_scope", tout << "[end-scope] after sz: " << m_aliased_exprs.size() << ", m_root: " << m_root << "\n";);
+        TRACE(pp_scope, tout << "[end-scope] after sz: " << m_aliased_exprs.size() << ", m_root: " << m_root << "\n";);
     }
 
     void register_var_names(quantifier * q) {
@@ -891,8 +885,21 @@ class smt2_printer {
         }
     }
 
+    void register_var_names(unsigned n) {
+        unsigned idx = 1;
+        for (unsigned i = 0; i < n; i++) {
+            symbol name = next_name("x", idx);            
+            SASSERT(!m_var_names_set.contains(name));
+            m_var_names.push_back(name);
+            m_var_names_set.insert(name);
+        }
+    }
+
     void unregister_var_names(quantifier * q) {
-        unsigned num_decls = q->get_num_decls();
+        unregister_var_names(q->get_num_decls());
+    }
+
+    void unregister_var_names(unsigned num_decls) {
         for (unsigned i = 0; i < num_decls; i++) {
             symbol s = m_var_names.back();
             m_var_names.pop_back();
@@ -900,23 +907,26 @@ class smt2_printer {
         }
     }
 
-    format * pp_var_decls(quantifier * q) {
+    format * pp_var_args(unsigned num_decls, sort* const* srts) {
         ptr_buffer<format> buf;
-        unsigned num_decls = q->get_num_decls();
         SASSERT(num_decls <= m_var_names.size());
         symbol * it = m_var_names.end() - num_decls;
         for (unsigned i = 0; i < num_decls; i++, it++) {
-            format * fs[1] = { m_env.pp_sort(q->get_decl_sort(i)) };
+            format * fs[1] = { m_env.pp_sort(srts[i]) };
             std::string var_name;
             if (is_smt2_quoted_symbol (*it)) {
                 var_name = mk_smt2_quoted_symbol (*it);
             }
             else {
-                var_name = it->str ();          
+                var_name = it->str();
             }
-            buf.push_back(mk_seq1<format**,f2f>(m(), fs, fs+1, f2f(), var_name.c_str ()));
+            buf.push_back(mk_seq1<format**,f2f>(m(), fs, fs+1, f2f(), var_name));
         }
         return mk_seq5(m(), buf.begin(), buf.end(), f2f());
+    }
+
+    format * pp_var_decls(quantifier * q) {
+        return pp_var_args(q->get_num_decls(), q->get_decl_sorts());
     }
 
     void process_quantifier(quantifier * q, frame & fr) {
@@ -943,26 +953,26 @@ class smt2_printer {
         unsigned num_lets = 0;
         format * f_body = pp_let(m_format_stack.back(), num_lets);
         // The current SMT2 frontend uses weight 1 as default.
-#define MIN_WEIGHT 1
-        if (q->has_patterns() || q->get_weight() > MIN_WEIGHT ||
+#define DEFAULT_WEIGHT 1
+        if (q->has_patterns() || q->get_weight() != DEFAULT_WEIGHT ||
             q->get_skid() != symbol::null || (q->get_qid() != symbol::null && !q->get_qid().is_numerical())) {
             ptr_buffer<format> buf;
             buf.push_back(f_body);
             if (q->get_num_patterns() > 0) {
-                format ** it  = m_format_stack.c_ptr() + fr.m_spos;
+                format ** it  = m_format_stack.data() + fr.m_spos;
                 format ** end = it + q->get_num_patterns();
                 for (; it != end; ++it) {
                     buf.push_back(pp_attribute(":pattern ", *it));
                 }
             }
             if (q->get_num_no_patterns() > 0) {
-                format ** it  = m_format_stack.c_ptr() + fr.m_spos + q->get_num_patterns();
+                format ** it  = m_format_stack.data() + fr.m_spos + q->get_num_patterns();
                 format ** end = it + q->get_num_no_patterns();
                 for (; it != end; ++it) {
                     buf.push_back(pp_attribute(":no-pattern ", *it));
                 }
             }
-            if (q->get_weight() > MIN_WEIGHT) {
+            if (q->get_weight() != DEFAULT_WEIGHT) {
                 buf.push_back(pp_simple_attribute(":weight ", q->get_weight()));
             }
             if (q->get_skid() != symbol::null) {
@@ -980,7 +990,7 @@ class smt2_printer {
         }
         format * f_decls = pp_var_decls(q);
         format * fs[2] = { f_decls, f_body };
-        char const * header = q->is_forall() ? "forall" : "exists";
+        char const * header = q->get_kind() == forall_k ? "forall" : (q->get_kind() == exists_k ? "exists" : "lambda");
         format * f = mk_seq3<format**, f2f>(m(), fs, fs+2, f2f(), header, 1, SMALL_INDENT);
 
         info f_info = m_info_stack.back();
@@ -1009,10 +1019,8 @@ class smt2_printer {
 
     void reset_expr2alias_stack() {
         SASSERT(!m_expr2alias_stack.empty());
-        ptr_vector<expr2alias>::iterator it  = m_expr2alias_stack.begin();
-        ptr_vector<expr2alias>::iterator end = m_expr2alias_stack.end();
-        for (; it != end; ++it)
-            (*it)->reset();
+        for (expr2alias * e : m_expr2alias_stack) 
+            e->reset();
         m_expr2alias = m_expr2alias_stack[0];
     }
 
@@ -1029,6 +1037,10 @@ class smt2_printer {
     }
 
     void process(expr * n, format_ref & r) {
+        if (!n) {
+            r = mk_string(m(), "null");
+            return;
+        }
         reset_stacks();
         SASSERT(&(r.get_manager()) == &(fm()));
         m_soccs(n);
@@ -1113,7 +1125,11 @@ public:
         r = m_env.pp_sort(s);
     }
 
-    void operator()(func_decl * f, format_ref & r) {
+    void operator()(func_decl * f, format_ref & r, char const* cmd) {
+        if (!f) {
+            r = mk_string(m(), "null");
+            return;
+        }
         unsigned arity = f->get_arity();
         unsigned len;
         format * fname = m_env.pp_fdecl_name(f, len);
@@ -1125,8 +1141,56 @@ public:
         }
         args[1] = mk_seq5<format**, f2f>(m(), buf.begin(), buf.end(), f2f());
         args[2] = m_env.pp_sort(f->get_range());
-        r = mk_seq1<format**, f2f>(m(), args, args+3, f2f(), "declare-fun");
+        r = mk_seq1<format**, f2f>(m(), args, args+3, f2f(), cmd); 
     }
+
+    bool m_reverse = false;
+    unsigned m_arity = 0;
+
+    void operator()(func_decl * f, expr * e, format_ref & r, char const* cmd, bool reverse) {
+        unsigned len;
+        flet<bool> _reverse(m_reverse, reverse);
+        m_arity = f->get_arity();
+        format * fname = m_env.pp_fdecl_name(f, len);
+        register_var_names(f->get_arity());        
+        format * args[4];
+        args[0] = fname;
+        args[1] = pp_var_args(f->get_arity(), f->get_domain());
+        args[2] = m_env.pp_sort(f->get_range());
+        process(e, r);
+        args[3] = r;
+        r = mk_seq1<format**, f2f>(m(), args, args+4, f2f(), cmd); 
+        unregister_var_names(f->get_arity());
+    }
+
+    // format set of mutually recursive definitions
+    void operator()(vector<std::pair<func_decl*, expr*>> const& funs, format_ref & r) {
+        format_ref_vector decls(m()), bodies(m());
+        format_ref r1(m()), r2(m());
+
+        for (auto const& p : funs) {
+            unsigned len;
+            func_decl* f = p.first;
+            expr* e = p.second;
+            format * fname = m_env.pp_fdecl_name(f, len);
+            register_var_names(f->get_arity());        
+            format * args[3];
+            args[0] = fname;
+            args[1] = pp_var_args(f->get_arity(), f->get_domain());
+            args[2] = m_env.pp_sort(f->get_range());
+            decls.push_back(mk_seq1<format**, f2f>(m(), args, args+3, f2f(), ""));                             
+            process(e, r);
+            bodies.push_back(r);
+            unregister_var_names(f->get_arity());
+        }
+        r1 = mk_seq1<format*const*, f2f>(m(), decls.begin(), decls.end(), f2f(), "");
+        r2 = mk_seq1<format*const*, f2f>(m(), bodies.begin(), bodies.end(), f2f(), "");
+        format * args[2];
+        args[0] = r1;
+        args[1] = r2;
+        r = mk_seq1<format**, f2f>(m(), args, args+2, f2f(), "define-funs-rec");
+    }
+
 
 };
 
@@ -1142,9 +1206,14 @@ void mk_smt2_format(sort * s, smt2_pp_environment & env, params_ref const & p, f
     pr(s, r);
 }
 
-void mk_smt2_format(func_decl * f, smt2_pp_environment & env, params_ref const & p, format_ref & r) {
+void mk_smt2_format(func_decl * f, smt2_pp_environment & env, params_ref const & p, format_ref & r, char const* cmd) {
     smt2_printer pr(env, p);
-    pr(f, r);
+    pr(f, r, cmd);
+}
+
+void mk_smt2_format(func_decl * f, expr * e, smt2_pp_environment & env, params_ref const & p, format_ref & r, char const* cmd, bool reverse) {
+    smt2_printer pr(env, p);
+    pr(f, e, r, cmd, reverse);
 }
 
 void mk_smt2_format(unsigned sz, expr * const* es, smt2_pp_environment & env, params_ref const & p,
@@ -1155,15 +1224,16 @@ void mk_smt2_format(unsigned sz, expr * const* es, smt2_pp_environment & env, pa
     
     format_ref_vector fmts(fm(m));
     for (unsigned i = 0; i < sz; ++i) {
-        format_ref fr(fm(m));
+        format_ref fr(fm(m));        
         pr(es[i], num_vars, var_prefix, fr, var_names);
-        fmts.push_back(fr);
+        fmts.push_back(std::move(fr));
     }
-    r = mk_seq<format**, f2f>(m, fmts.c_ptr(), fmts.c_ptr() + fmts.size(), f2f());
+    r = mk_seq<format**, f2f>(m, fmts.data(), fmts.data() + fmts.size(), f2f());
 }
 
 std::ostream & ast_smt2_pp(std::ostream & out, expr * n, smt2_pp_environment & env, params_ref const & p, unsigned indent,
                             unsigned num_vars, char const * var_prefix) {
+    if (!n) return out << "null";
     ast_manager & m = env.get_manager();
     format_ref r(fm(m));
     sbuffer<symbol> var_names;
@@ -1175,6 +1245,7 @@ std::ostream & ast_smt2_pp(std::ostream & out, expr * n, smt2_pp_environment & e
 }
 
 std::ostream & ast_smt2_pp(std::ostream & out, sort * s, smt2_pp_environment & env, params_ref const & p, unsigned indent) {
+    if (s == nullptr) return out << "null";
     ast_manager & m = env.get_manager();
     format_ref r(fm(m));
     sbuffer<symbol> var_names;
@@ -1185,15 +1256,35 @@ std::ostream & ast_smt2_pp(std::ostream & out, sort * s, smt2_pp_environment & e
     return out;
 }
 
-std::ostream & ast_smt2_pp(std::ostream & out, func_decl * f, smt2_pp_environment & env, params_ref const & p, unsigned indent) {
+std::ostream & ast_smt2_pp(std::ostream & out, func_decl * f, smt2_pp_environment & env, params_ref const & p, unsigned indent, char const* cmd) {
+    if (!f) return out << "null";
     ast_manager & m = env.get_manager();
     format_ref r(fm(m));
-    sbuffer<symbol> var_names;
-    mk_smt2_format(f, env, p, r);
+    mk_smt2_format(f, env, p, r, cmd);
     if (indent > 0)
         r = mk_indent(m, indent, r.get());
     pp(out, r.get(), m, p);
     return out;
+}
+
+
+std::ostream & ast_smt2_pp(std::ostream & out, func_decl * f, expr* e, smt2_pp_environment & env, params_ref const & p, unsigned indent, char const* cmd, bool reverse) {
+    if (!f) return out << "null";
+    ast_manager & m = env.get_manager();
+    format_ref r(fm(m));
+    mk_smt2_format(f, e, env, p, r, cmd, reverse);
+    if (indent > 0)
+        r = mk_indent(m, indent, r.get());
+    pp(out, r.get(), m, p);
+    return out;
+}
+
+std::ostream & ast_smt2_pp(std::ostream & out, func_decl * f, expr* e, smt2_pp_environment & env, params_ref const & p, unsigned indent, char const* cmd) {
+    return ast_smt2_pp(out, f, e, env, p, indent, cmd, false);
+}
+
+std::ostream & ast_smt2_pp_rev(std::ostream & out, func_decl * f, expr* e, smt2_pp_environment & env, params_ref const & p, unsigned indent, char const* cmd) {
+    return ast_smt2_pp(out, f, e, env, p, indent, cmd, true);
 }
 
 std::ostream & ast_smt2_pp(std::ostream & out, unsigned sz, expr * const* es, smt2_pp_environment & env, params_ref const & p, unsigned indent,
@@ -1207,6 +1298,25 @@ std::ostream & ast_smt2_pp(std::ostream & out, unsigned sz, expr * const* es, sm
     pp(out, r.get(), m, p);
     return out;
 }
+
+std::ostream & ast_smt2_pp(std::ostream & out, symbol const& s, bool is_skolem, smt2_pp_environment & env, params_ref const& p) {
+    unsigned len;
+    ast_manager & m = env.get_manager();
+    format_ref r(fm(m));
+    r = env.pp_fdecl_name(s, len, is_skolem);
+    pp(out, r.get(), m, p);
+    return out;
+}
+
+std::ostream & ast_smt2_pp_recdefs(std::ostream & out, vector<std::pair<func_decl*, expr*>> const& funs, smt2_pp_environment & env, params_ref const & p) {
+    ast_manager & m = env.get_manager();
+    format_ref r(fm(m));
+    smt2_printer pr(env, p);
+    pr(funs, r);
+    pp(out, r.get(), m, p);
+    return out << "\n";
+}
+
 
 mk_ismt2_pp::mk_ismt2_pp(ast * t, ast_manager & m, params_ref const & p, unsigned indent, unsigned num_vars, char const * var_prefix):
     m_ast(t),
@@ -1226,6 +1336,8 @@ mk_ismt2_pp::mk_ismt2_pp(ast * t, ast_manager & m, unsigned indent, unsigned num
     m_var_prefix(var_prefix) {
 }
 
+
+
 std::ostream& operator<<(std::ostream& out, mk_ismt2_pp const & p) {
     smt2_pp_environment_dbg env(p.m_manager);    
     if (p.m_ast == nullptr) {
@@ -1243,6 +1355,17 @@ std::ostream& operator<<(std::ostream& out, mk_ismt2_pp const & p) {
     }
     return out;
 }
+
+std::ostream& operator<<(std::ostream& out, mk_ismt2_func const& p) {
+    smt2_pp_environment_dbg env(p.m);        
+    format_ref r(fm(p.m));
+    unsigned len = 0;
+    r = env.pp_fdecl(p.m_fn, len);
+    params_ref pa;
+    pp(out, r.get(), p.m, pa);
+    return out;
+}
+
 
 std::ostream& operator<<(std::ostream& out, expr_ref const&  e) {
     return out << mk_ismt2_pp(e.get(), e.get_manager());
@@ -1263,28 +1386,37 @@ std::ostream& operator<<(std::ostream& out, sort_ref const&  e) {
 std::ostream& operator<<(std::ostream& out, expr_ref_vector const&  e) {
     smt2_pp_environment_dbg env(e.get_manager());
     params_ref p;
-    return ast_smt2_pp(out, e.size(), e.c_ptr(), env, p, 0, 0, nullptr);
+    return ast_smt2_pp(out, e.size(), e.data(), env, p, 0, 0, nullptr);
+}
+
+std::ostream& operator<<(std::ostream& out, var_ref_vector const&  e) {
+    smt2_pp_environment_dbg env(e.get_manager());
+    params_ref p;
+    return ast_smt2_pp(out, e.size(), (expr*const*)e.data(), env, p, 0, 0, nullptr);
 }
 
 std::ostream& operator<<(std::ostream& out, app_ref_vector const&  e) {
     smt2_pp_environment_dbg env(e.get_manager());
     params_ref p;
-    return ast_smt2_pp(out, e.size(), (expr*const*)e.c_ptr(), env, p, 0, 0, nullptr);
+    return ast_smt2_pp(out, e.size(), (expr*const*)e.data(), env, p, 0, 0, nullptr);
 }
 
 std::ostream& operator<<(std::ostream& out, func_decl_ref_vector const&  e) {
-    for (unsigned i = 0; i < e.size(); ++i)
-        out << mk_ismt2_pp(e[i], e.get_manager()) << "\n";
+    for (func_decl* f : e) 
+        out << mk_ismt2_pp(f, e.get_manager()) << "\n";
     return out;
 }
 
 std::ostream& operator<<(std::ostream& out, sort_ref_vector const&  e) {
-    for (unsigned i = 0; i < e.size(); ++i)
-        out << mk_ismt2_pp(e[i], e.get_manager()) << "\n";
+    for (sort* s : e) 
+        out << mk_ismt2_pp(s, e.get_manager()) << "\n";
     return out;
 }
 
+
+
 #ifdef Z3DEBUG
+#include <iostream>
 void pp(expr const * n, ast_manager & m) {
     std::cout << mk_ismt2_pp(const_cast<expr*>(n), m) << std::endl;
 }

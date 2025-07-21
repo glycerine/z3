@@ -22,6 +22,7 @@ Notes:
 #include "util/stream_buffer.h"
 #include "util/symbol.h"
 #include "util/trace.h"
+#include<iostream>
 #include<sstream>
 #include<vector>
 
@@ -29,14 +30,14 @@ void register_z3_replayer_cmds(z3_replayer & in);
 
 
 void throw_invalid_reference() {
-    TRACE("z3_replayer", tout << "invalid argument reference\n";);
+    TRACE(z3_replayer, tout << "invalid argument reference\n";);
     throw z3_replayer_exception("invalid argument reference");
 }
 
 struct z3_replayer::imp {
     z3_replayer &            m_owner;
     std::istream &           m_stream;
-    char                     m_curr;  // current char;
+    int                      m_curr;  // current char;
     int                      m_line;  // line
     svector<char>            m_string;
     symbol                   m_id;
@@ -71,14 +72,15 @@ struct z3_replayer::imp {
 
     void check_arg(unsigned pos, value_kind k) const {
         if (pos >= m_args.size()) {
-            TRACE("z3_replayer", tout << "too few arguments " << m_args.size() << " expecting " << kind2string(k) << "\n";);
+            TRACE(z3_replayer, tout << pos << " too few arguments " << m_args.size() << " expecting " << kind2string(k) << "\n";);
             throw z3_replayer_exception("invalid argument reference");
         }
         if (m_args[pos].m_kind != k) {
             std::stringstream strm;
             strm << "expecting " << kind2string(k) << " at position "
                  << pos << " but got " << kind2string(m_args[pos].m_kind);
-            throw z3_replayer_exception(strm.str().c_str());
+            TRACE(z3_replayer, tout << strm.str() << "\n";);
+            throw z3_replayer_exception(std::move(strm).str());
         }
     }
 
@@ -89,12 +91,14 @@ struct z3_replayer::imp {
             uint64_t     m_uint;
             double       m_double;
             char const * m_str;
+            void const*  m_sym; // uint64_t
             void *       m_obj;
             float        m_float;
         };
         value():m_kind(OBJECT), m_int(0) {}
         value(void * obj):m_kind(OBJECT), m_obj(obj) {}
         value(value_kind k, char const * str):m_kind(k), m_str(str) {}
+        value(value_kind k, symbol const& s):m_kind(k), m_sym(s.c_api_symbol2ext()) {}
         value(value_kind k, uint64_t u):m_kind(k), m_uint(u) {}
         value(value_kind k, int64_t i):m_kind(k), m_int(i) {}
         value(value_kind k, double d):m_kind(k), m_double(d) {}
@@ -134,7 +138,7 @@ struct z3_replayer::imp {
             out << v.m_str;
             break;
         case SYMBOL:
-            out << symbol::mk_symbol_from_c_ptr(v.m_str);
+            out << symbol::c_api_ext2symbol(v.m_sym);
             break;
         case OBJECT:
             out << v.m_obj;
@@ -157,7 +161,7 @@ struct z3_replayer::imp {
         }
     }
 
-    char curr() const { return m_curr; }
+    int curr() const { return m_curr; }
     void new_line() { m_line++; }
     void next() { m_curr = m_stream.get(); }
 
@@ -167,7 +171,7 @@ struct z3_replayer::imp {
         m_string.reset();
         next();
         while (true) {
-            char c = curr();
+            int c = curr();
             if (c == EOF) {
                 throw z3_replayer_exception("unexpected end of file");
             }
@@ -186,13 +190,13 @@ struct z3_replayer::imp {
                         sz++;
                     }
                     else {
-                        throw z3_replayer_exception("invalid scaped character");
+                        throw z3_replayer_exception("invalid escaped character");
                     }
                     if (val > 255)
-                        throw z3_replayer_exception("invalid scaped character");
+                        throw z3_replayer_exception("invalid escaped character");
                     next();
                 }
-                TRACE("z3_replayer_escape", tout << "val: " << val << "\n";);
+                TRACE(z3_replayer_escape, tout << "val: " << val << "\n";);
                 m_string.push_back(static_cast<char>(val));
             }
             else if (c == delimiter) {
@@ -228,7 +232,7 @@ struct z3_replayer::imp {
         }
         m_int64 = 0;
         while (true) {
-            char c = curr();
+            int c = curr();
             if ('0' <= c && c <= '9') {
                 m_int64 = 10*m_int64 + (c - '0');
                 next();
@@ -246,7 +250,7 @@ struct z3_replayer::imp {
             throw z3_replayer_exception("invalid unsigned");
         m_uint64 = 0;
         while (true) {
-            char c = curr();
+            int c = curr();
             if ('0' <= c && c <= '9') {
                 m_uint64 = 10*m_uint64 + (c - '0');
                 next();
@@ -296,13 +300,13 @@ struct z3_replayer::imp {
 
     void read_ptr() {
         if (!(('0' <= curr() && curr() <= '9') || ('A' <= curr() && curr() <= 'F') || ('a' <= curr() && curr() <= 'f'))) {
-            TRACE("invalid_ptr", tout << "curr: " << curr() << "\n";);
+            TRACE(invalid_ptr, tout << "curr: " << curr() << "\n";);
             throw z3_replayer_exception("invalid ptr");
         }
         unsigned pos = 0;
         m_ptr = 0;
         while (true) {
-            char c = curr();
+            int c = curr();
             if ('0' <= c && c <= '9') {
                 m_ptr = m_ptr * 16 + (c - '0');
             }
@@ -324,7 +328,7 @@ struct z3_replayer::imp {
 
     void skip_blank() {
         while (true) {
-            char c = curr();
+            int c = curr();
             if (c == '\n') {
                 new_line();
                 next();
@@ -376,7 +380,7 @@ struct z3_replayer::imp {
             }
         }
         else if (k == OBJECT) {
-            TRACE("z3_replayer_bug",
+            TRACE(z3_replayer_bug,
                   tout << "args: "; display_args(tout); tout << "\n";
                   tout << "push_back, sz: " << sz << ", m_obj_arrays.size(): " << m_obj_arrays.size() << "\n";
                   for (unsigned i = asz - sz; i < asz; i++) {
@@ -400,6 +404,7 @@ struct z3_replayer::imp {
 #define TICK_FREQUENCY 100000
 
     void parse() {
+        memory::exit_when_out_of_memory(false, nullptr);
         uint64_t counter = 0;
         unsigned tick = 0;
         while (true) {
@@ -411,7 +416,7 @@ struct z3_replayer::imp {
                 }
             });
             skip_blank();
-            char c = curr();
+            int c = curr();
             if (c == EOF)
                 return;
             switch (c) {
@@ -422,13 +427,13 @@ struct z3_replayer::imp {
             case 'R':
                 // reset
                 next();
-                TRACE("z3_replayer", tout << "[" << m_line << "] " << "R\n";);
+                TRACE(z3_replayer, tout << "[" << m_line << "] " << "R\n";);
                 reset();
                 break;
             case 'P': {
                 // push pointer
                 next(); skip_blank(); read_ptr();
-                TRACE("z3_replayer", tout << "[" << m_line << "] " << "P " << m_ptr << "\n";);
+                TRACE(z3_replayer, tout << "[" << m_line << "] " << "P " << m_ptr << "\n";);
                 if (m_ptr == 0) {
                     m_args.push_back(nullptr);
                 }
@@ -437,14 +442,14 @@ struct z3_replayer::imp {
                     if (!m_heap.find(m_ptr, obj))
                         throw z3_replayer_exception("invalid pointer");
                     m_args.push_back(value(obj));
-                    TRACE("z3_replayer_bug", tout << "args after 'P':\n"; display_args(tout); tout << "\n";);
+                    TRACE(z3_replayer_bug, tout << "args after 'P':\n"; display_args(tout); tout << "\n";);
                 }
                 break;
             }
             case 'S': {
                 // push string
                 next(); skip_blank(); read_string();
-                TRACE("z3_replayer", tout << "[" << m_line << "] "  << "S " << m_string.begin() << "\n";);
+                TRACE(z3_replayer, tout << "[" << m_line << "] "  << "S " << m_string.begin() << "\n";);
                 symbol sym(m_string.begin()); // save string
                 m_args.push_back(value(STRING, sym.bare_str()));
                 break;
@@ -452,77 +457,83 @@ struct z3_replayer::imp {
             case 'N':
                 // push null symbol
                 next();
-                TRACE("z3_replayer", tout << "[" << m_line << "] " << "N\n";);
-                m_args.push_back(value(SYMBOL, static_cast<char const *>(nullptr)));
+                TRACE(z3_replayer, tout << "[" << m_line << "] " << "N\n";);
+                m_args.push_back(value(SYMBOL, symbol::null));
                 break;
             case '$': {
                 // push symbol
                 next(); skip_blank(); read_quoted_symbol();
-                TRACE("z3_replayer", tout << "[" << m_line << "] " << "$ " << m_id << "\n";);
-                m_args.push_back(value(SYMBOL, m_id.bare_str()));
+                TRACE(z3_replayer, tout << "[" << m_line << "] " << "$ " << m_id << "\n";);
+                m_args.push_back(value(SYMBOL, m_id));
                 break;
             }
             case '#': {
                 // push numeral symbol
                 next(); skip_blank(); read_uint64();
-                TRACE("z3_replayer", tout << "[" << m_line << "] " << "# " << m_uint64 << "\n";);
+                TRACE(z3_replayer, tout << "[" << m_line << "] " << "# " << m_uint64 << "\n";);
                 symbol sym(static_cast<unsigned>(m_uint64));
-                m_args.push_back(value(SYMBOL, static_cast<char const *>(sym.c_ptr())));
+                m_args.push_back(value(SYMBOL, sym));
                 break;
             }
             case 'I':
                 // push integer;
                 next(); skip_blank(); read_int64();
-                TRACE("z3_replayer", tout << "[" << m_line << "] " << "I " << m_int64 << "\n";);
+                TRACE(z3_replayer, tout << "[" << m_line << "] " << "I " << m_int64 << "\n";);
                 m_args.push_back(value(INT64, m_int64));
                 break;
             case 'U':
                 // push unsigned;
                 next(); skip_blank(); read_uint64();
-                TRACE("z3_replayer", tout << "[" << m_line << "] " << "U " << m_uint64 << "\n";);
+                TRACE(z3_replayer, tout << "[" << m_line << "] " << "U " << m_uint64 << "\n";);
                 m_args.push_back(value(UINT64, m_uint64));
                 break;
             case 'F':
                 // push float
                 next(); skip_blank(); read_float();
-                TRACE("z3_replayer", tout << "[" << m_line << "] " << "F " << m_float << "\n";);
+                TRACE(z3_replayer, tout << "[" << m_line << "] " << "F " << m_float << "\n";);
                 m_args.push_back(value(FLOAT, m_float));
                 break;
             case 'D':
                 // push double
                 next(); skip_blank(); read_double();
-                TRACE("z3_replayer", tout << "[" << m_line << "] " << "D " << m_double << "\n";);
+                TRACE(z3_replayer, tout << "[" << m_line << "] " << "D " << m_double << "\n";);
                 m_args.push_back(value(DOUBLE, m_double));
                 break;
             case 'p':
             case 's':
             case 'u':
+            case 'i':
                 // push array
                 next(); skip_blank(); read_uint64();
-                TRACE("z3_replayer", tout << "[" << m_line << "] " << "A " << m_uint64 << "\n";);
+                TRACE(z3_replayer, tout << "[" << m_line << "] " << "A " << m_uint64 << "\n";);
                 if (c == 'p')
                     push_array(static_cast<unsigned>(m_uint64), OBJECT);
                 else if (c == 's')
                     push_array(static_cast<unsigned>(m_uint64), SYMBOL);
+                else if (c == 'i')
+                    push_array(static_cast<unsigned>(m_uint64), INT64);
                 else
                     push_array(static_cast<unsigned>(m_uint64), UINT64);
                 break;
             case 'C': {
                 // call procedure
                 next(); skip_blank(); read_uint64();
-                TRACE("z3_replayer", tout << "[" << m_line << "] " << "C " << m_uint64 << "\n";);
+                TRACE(z3_replayer, tout << "[" << m_line << "] " << "C " << m_uint64 << "\n";);
                 unsigned idx = static_cast<unsigned>(m_uint64);
                 if (idx >= m_cmds.size())
                     throw z3_replayer_exception("invalid command");
                 try {
-                    TRACE("z3_replayer_cmd", tout << idx << ":" << m_cmds_names[idx] << "\n";);
+                    TRACE(z3_replayer_cmd, tout << idx << ":" << m_cmds_names[idx] << "\n";);
                     m_cmds[idx](m_owner);
                 }
                 catch (z3_error & ex) {
                     throw ex;
                 }
+                catch (z3_replayer_exception &) {
+                    throw;
+                }
                 catch (z3_exception & ex) {
-                    std::cout << "[z3 exception]: " << ex.msg() << std::endl;
+                    std::cout << "[z3 exception]: " << ex.what() << std::endl;
                 }
                 break;
             }
@@ -530,7 +541,7 @@ struct z3_replayer::imp {
                 // save result
                 // = obj_id
                 next(); skip_blank(); read_ptr();
-                TRACE("z3_replayer", tout << "[" << m_line << "] " << "= " << m_ptr << "\n";);
+                TRACE(z3_replayer, tout << "[" << m_line << "] " << "= " << m_ptr << "\n";);
                 m_heap.insert(m_ptr, m_result);
                 break;
             case '*': {
@@ -538,7 +549,7 @@ struct z3_replayer::imp {
                 // @ obj_id pos
                 next(); skip_blank(); read_ptr(); skip_blank(); read_uint64();
                 unsigned pos = static_cast<unsigned>(m_uint64);
-                TRACE("z3_replayer", tout << "[" << m_line << "] " << "* " << m_ptr << " " << pos << "\n";);
+                TRACE(z3_replayer, tout << "[" << m_line << "] " << "* " << m_ptr << " " << pos << "\n";);
                 check_arg(pos, OBJECT);
                 m_heap.insert(m_ptr, m_args[pos].m_obj);
                 break;
@@ -553,19 +564,19 @@ struct z3_replayer::imp {
                 ptr_vector<void> & v = m_obj_arrays[aidx];
                 skip_blank(); read_uint64();
                 unsigned idx = static_cast<unsigned>(m_uint64);
-                TRACE("z3_replayer", tout << "[" << m_line << "] " << "@ " << m_ptr << " " << pos << " " << idx << "\n";);
-                TRACE("z3_replayer_bug", tout << "v[idx]: " << v[idx] << "\n";);
+                TRACE(z3_replayer, tout << "[" << m_line << "] " << "@ " << m_ptr << " " << pos << " " << idx << "\n";);
+                TRACE(z3_replayer_bug, tout << "v[idx]: " << v[idx] << "\n";);
                 m_heap.insert(m_ptr, v[idx]);
                 break;
             }
             case 'M':
                 // user message
                 next(); skip_blank(); read_string();
-                TRACE("z3_replayer", tout << "[" << m_line << "] " << "M " << m_string.begin() << "\n";);
+                TRACE(z3_replayer, tout << "[" << m_line << "] " << "M " << m_string.begin() << "\n";);
                 std::cout << m_string.begin() << "\n"; std::cout.flush();
                 break;
             default:
-                TRACE("z3_replayer", tout << "unknown command " << c << "\n";);
+                TRACE(z3_replayer, tout << "unknown command " << c << "\n";);
                 throw z3_replayer_exception("unknown log command");
                 break;
             }
@@ -610,7 +621,7 @@ struct z3_replayer::imp {
 
     Z3_symbol get_symbol(unsigned pos) const {
         check_arg(pos, SYMBOL);
-        return reinterpret_cast<Z3_symbol>(const_cast<char*>(m_args[pos].m_str));
+        return (Z3_symbol)m_args[pos].m_sym;
     }
 
     void * get_obj(unsigned pos) const {
@@ -621,34 +632,34 @@ struct z3_replayer::imp {
     unsigned * get_uint_array(unsigned pos) const {
         check_arg(pos, UINT_ARRAY);
         unsigned idx = static_cast<unsigned>(m_args[pos].m_uint);
-        return m_unsigned_arrays[idx].c_ptr();
+        return m_unsigned_arrays[idx].data();
     }
 
     int * get_int_array(unsigned pos) const {
         check_arg(pos, INT_ARRAY);
         unsigned idx = static_cast<unsigned>(m_args[pos].m_uint);
-        return m_int_arrays[idx].c_ptr();
+        return m_int_arrays[idx].data();
     }
 
     bool * get_bool_array(unsigned pos) const {
         check_arg(pos, UINT_ARRAY);
         unsigned idx = static_cast<unsigned>(m_args[pos].m_uint);
-        return reinterpret_cast<bool*>(m_unsigned_arrays[idx].c_ptr());
+        return reinterpret_cast<bool*>(m_unsigned_arrays[idx].data());
     }
 
     Z3_symbol * get_symbol_array(unsigned pos) const {
         check_arg(pos, SYMBOL_ARRAY);
         unsigned idx = static_cast<unsigned>(m_args[pos].m_uint);
-        return m_sym_arrays[idx].c_ptr();
+        return m_sym_arrays[idx].data();
     }
 
     void ** get_obj_array(unsigned pos) const {
         check_arg(pos, OBJECT_ARRAY);
         unsigned idx = static_cast<unsigned>(m_args[pos].m_uint);
         ptr_vector<void> const & v = m_obj_arrays[idx];
-        TRACE("z3_replayer_bug", tout << "pos: " << pos << ", idx: " << idx << " size(): " << v.size() << "\n";
+        TRACE(z3_replayer_bug, tout << "pos: " << pos << ", idx: " << idx << " size(): " << v.size() << "\n";
               for (unsigned i = 0; i < v.size(); i++) tout << v[i] << " "; tout << "\n";);
-        return v.c_ptr();
+        return v.data();
     }
 
     int * get_int_addr(unsigned pos) {

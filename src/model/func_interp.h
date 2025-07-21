@@ -27,8 +27,7 @@ Author:
 Revision History:
 
 --*/
-#ifndef FUNC_INTERP_H_
-#define FUNC_INTERP_H_
+#pragma once
 
 #include "ast/ast.h"
 #include "ast/ast_translation.h"
@@ -57,6 +56,7 @@ public:
     expr * get_result() const { return m_result; }
     expr * get_arg(unsigned idx) const { return m_args[idx]; }
     expr * const * get_args() const { return m_args; }
+    
     /**
        \brief Return true if m.are_equal(m_args[i], args[i]) for all i in [0, arity)
     */
@@ -72,9 +72,13 @@ class func_interp {
 
     expr *                 m_interp; //!< cache for representing the whole interpretation as a single expression (it uses ite terms).
 
+    expr *                 m_array_interp; // <! interp with lambda abstraction
+
     void reset_interp_cache();
 
     expr * get_interp_core() const;
+
+    expr_ref get_array_interp_core(func_decl * f) const;
 
 public:
     func_interp(ast_manager & m, unsigned arity);
@@ -101,18 +105,23 @@ public:
     func_entry * get_entry(expr * const * args) const;
     bool eval_else(expr * const * args, expr_ref & result) const;
     unsigned num_entries() const { return m_entries.size(); }
-    func_entry const * const * get_entries() const { return m_entries.c_ptr(); }
+    ptr_vector<func_entry>::const_iterator begin() const { return m_entries.begin(); }
+    ptr_vector<func_entry>::const_iterator end() const { return m_entries.end(); }
+    func_entry const * const * get_entries() const { return m_entries.data(); }
     func_entry const * get_entry(unsigned idx) const { return m_entries[idx]; }
+    void del_entry(unsigned idx);
 
     expr * get_max_occ_result() const;
     void compress();
 
     expr * get_interp() const;
 
+    expr_ref get_array_interp(func_decl* f) const;
+
     func_interp * translate(ast_translation & translator) const;
 
 private:
     bool is_fi_entry_expr(expr * e, ptr_vector<expr> & args);
+    bool is_identity() const;
 };
 
-#endif

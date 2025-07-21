@@ -18,7 +18,6 @@ Notes:
 
 --*/
 
-#include "util/cooperate.h"
 #include "ast/bv_decl_plugin.h"
 #include "ast/array_decl_plugin.h"
 #include "util/params.h"
@@ -37,11 +36,10 @@ bvarray2uf_rewriter_cfg::bvarray2uf_rewriter_cfg(ast_manager & m, params_ref con
     m_bindings(m),
     m_bv_util(m),
     m_array_util(m),
-    m_emc(nullptr),
     m_fmc(nullptr),
     extra_assertions(m) {
     updt_params(p);
-    // We need to make sure that the mananger has the BV and array plugins loaded.
+    // We need to make sure that the manager has the BV and array plugins loaded.
     symbol s_bv("bv");
     if (!m_manager.has_plugin(s_bv))
         m_manager.register_plugin(s_bv, alloc(bv_decl_plugin));
@@ -57,7 +55,7 @@ bvarray2uf_rewriter_cfg::~bvarray2uf_rewriter_cfg() {
 void bvarray2uf_rewriter_cfg::reset() {}
 
 sort * bvarray2uf_rewriter_cfg::get_index_sort(expr * e) {
-    return get_index_sort(m_manager.get_sort(e));
+    return get_index_sort(e->get_sort());
 }
 
 sort * bvarray2uf_rewriter_cfg::get_index_sort(sort * s) {
@@ -73,7 +71,7 @@ sort * bvarray2uf_rewriter_cfg::get_index_sort(sort * s) {
 }
 
 sort * bvarray2uf_rewriter_cfg::get_value_sort(expr * e) {
-    return get_value_sort(m_manager.get_sort(e));
+    return get_value_sort(e->get_sort());
 }
 
 sort * bvarray2uf_rewriter_cfg::get_value_sort(sort * s) {
@@ -84,7 +82,7 @@ sort * bvarray2uf_rewriter_cfg::get_value_sort(sort * s) {
 }
 
 bool bvarray2uf_rewriter_cfg::is_bv_array(expr * e) {
-    return is_bv_array(m_manager.get_sort(e));
+    return is_bv_array(e->get_sort());
 }
 
 bool bvarray2uf_rewriter_cfg::is_bv_array(sort * s) {
@@ -113,20 +111,18 @@ func_decl_ref bvarray2uf_rewriter_cfg::mk_uf_for_array(expr * e) {
             sort * domain = get_index_sort(e);
             sort * range = get_value_sort(e);
             bv_f = m_manager.mk_fresh_func_decl("f_t", "", 1, &domain, range);
-            TRACE("bvarray2uf_rw", tout << "for " << mk_ismt2_pp(e, m_manager) << " new func_decl is " << mk_ismt2_pp(bv_f, m_manager) << std::endl; );
-            if (is_uninterp_const(e)) {
-                if (m_emc)
-                    m_emc->insert(to_app(e)->get_decl(),
-                                  m_array_util.mk_as_array(bv_f));
+            TRACE(bvarray2uf_rw, tout << "for " << mk_ismt2_pp(e, m_manager) << " new func_decl is " << mk_ismt2_pp(bv_f, m_manager) << std::endl; );
+            if (m_fmc) {
+              m_fmc->hide(bv_f);
+              if (is_uninterp_const(e))
+                m_fmc->add(e, m_array_util.mk_as_array(bv_f));
             }
-            else if (m_fmc)
-                m_fmc->insert(bv_f);
             m_arrays_fs.insert(e, bv_f);
             m_manager.inc_ref(e);
             m_manager.inc_ref(bv_f);
         }
         else {
-            TRACE("bvarray2uf_rw", tout << "for " << mk_ismt2_pp(e, m_manager) << " found " << mk_ismt2_pp(bv_f, m_manager) << std::endl; );
+            TRACE(bvarray2uf_rw, tout << "for " << mk_ismt2_pp(e, m_manager) << " found " << mk_ismt2_pp(bv_f, m_manager) << std::endl; );
         }
 
         return func_decl_ref(bv_f, m_manager);
@@ -148,7 +144,7 @@ br_status bvarray2uf_rewriter_cfg::reduce_app(func_decl * f, unsigned num, expr 
             func_decl_ref f_t(mk_uf_for_array(args[0]), m_manager);
             func_decl_ref f_s(mk_uf_for_array(args[1]), m_manager);
 
-            sort * sorts[1] = { get_index_sort(m_manager.get_sort(args[0])) };
+            sort * sorts[1] = { get_index_sort(args[0]->get_sort()) };
             symbol names[1] = { symbol("x") };
             var_ref x(m_manager.mk_var(0, sorts[0]), m_manager);
 
@@ -168,10 +164,10 @@ br_status bvarray2uf_rewriter_cfg::reduce_app(func_decl * f, unsigned num, expr 
         func_decl_ref f_t(mk_uf_for_array(args[1]), m_manager);
         func_decl_ref f_f(mk_uf_for_array(args[2]), m_manager);
 
-        TRACE("bvarray2uf_rw", tout << "(ite " << c << ", " << f_t->get_name()
+        TRACE(bvarray2uf_rw, tout << "(ite " << c << ", " << f_t->get_name()
             << ", " << f_f->get_name() << ")" << std::endl;);
 
-        sort * sorts[1] = { get_index_sort(m_manager.get_sort(args[1])) };
+        sort * sorts[1] = { get_index_sort(args[1]->get_sort()) };
         symbol names[1] = { symbol("x") };
         var_ref x(m_manager.mk_var(0, sorts[0]), m_manager);
 
@@ -184,23 +180,7 @@ br_status bvarray2uf_rewriter_cfg::reduce_app(func_decl * f, unsigned num, expr 
         func_decl_ref itefd(m_manager);
         e = m_manager.mk_ite(c, f_ta, f_fa);
 
-        func_decl * bv_f = nullptr;
-        if (!m_arrays_fs.find(f_a, bv_f)) {
-            sort * domain = get_index_sort(args[1]);
-            sort * range = get_value_sort(args[1]);
-            bv_f = m_manager.mk_fresh_func_decl("f_t", "", 1, &domain, range);
-            TRACE("bvarray2uf_rw", tout << mk_ismt2_pp(e, m_manager) << " -> " << bv_f->get_name() << std::endl; );
-            if (is_uninterp_const(e)) {
-                if (m_emc)
-                    m_emc->insert(e->get_decl(),
-                        m_array_util.mk_as_array(bv_f));
-            }
-            else if (m_fmc)
-                m_fmc->insert(bv_f);
-            m_arrays_fs.insert(e, bv_f);
-            m_manager.inc_ref(e);
-            m_manager.inc_ref(bv_f);
-        }
+        func_decl * bv_f = mk_uf_for_array(e);
 
         expr_ref q(m_manager), body(m_manager);
         body = m_manager.mk_eq(m_manager.mk_app(bv_f, x), e);
@@ -209,15 +189,15 @@ br_status bvarray2uf_rewriter_cfg::reduce_app(func_decl * f, unsigned num, expr 
 
         result = m_array_util.mk_as_array(bv_f);
 
-        TRACE("bvarray2uf_rw", tout << "result: " << mk_ismt2_pp(result, m_manager) << ")" << std::endl;);
+        TRACE(bvarray2uf_rw, tout << "result: " << mk_ismt2_pp(result, m_manager) << ")" << std::endl;);
         res = BR_DONE;
-        
+
     }
     else if (f->get_family_id() == m_manager.get_basic_family_id() && is_bv_array(f->get_range())) {
-        NOT_IMPLEMENTED_YET();
+        throw default_exception("not handled by bvarray2uf");
     }
     else if (f->get_family_id() == null_family_id) {
-        TRACE("bvarray2uf_rw", tout << "UF APP: " << f->get_name() << std::endl; );
+        TRACE(bvarray2uf_rw, tout << "UF APP: " << f->get_name() << std::endl; );
 
         bool has_bv_arrays = false;
         func_decl_ref f_t(m_manager);
@@ -245,18 +225,18 @@ br_status bvarray2uf_rewriter_cfg::reduce_app(func_decl * f, unsigned num, expr 
             res = BR_FAILED;
     }
     else if (m_array_util.get_family_id() == f->get_family_id()) {
-        TRACE("bvarray2uf_rw", tout << "APP: " << f->get_name() << std::endl; );
+        TRACE(bvarray2uf_rw, tout << "APP: " << f->get_name() << std::endl; );
 
         if (m_array_util.is_select(f)) {
             SASSERT(num == 2);
             expr * t = args[0];
             expr * i = args[1];
-            TRACE("bvarray2uf_rw", tout <<
+            TRACE(bvarray2uf_rw, tout <<
                 "select; array: " << mk_ismt2_pp(t, m()) <<
                 " index: " << mk_ismt2_pp(i, m()) << std::endl;);
 
             if (!is_bv_array(t))
-                res = BR_FAILED;
+                throw default_exception("not handled by bvarray2uf");
             else {
                 // From [1]: Then, we replace terms of the form select(t, i) with f_t(i).
                 func_decl_ref f_t(mk_uf_for_array(t), m_manager);
@@ -266,7 +246,7 @@ br_status bvarray2uf_rewriter_cfg::reduce_app(func_decl * f, unsigned num, expr 
         }
         else {
             if (!is_bv_array(f->get_range()))
-                res = BR_FAILED;
+                throw default_exception("not handled by bvarray2uf");
             else {
                 if (m_array_util.is_const(f)) {
                     SASSERT(num == 1);
@@ -316,7 +296,7 @@ br_status bvarray2uf_rewriter_cfg::reduce_app(func_decl * f, unsigned num, expr 
 
                     expr_ref body(m_manager);
                     body = m_manager.mk_eq(m_manager.mk_app(f_t, x.get()),
-                                           m_manager.mk_app(map_f, num, new_args.c_ptr()));
+                                           m_manager.mk_app(map_f, num, new_args.data()));
 
                     expr_ref frllx(m_manager.mk_forall(1, sorts, names, body), m_manager);
                     extra_assertions.push_back(frllx);
@@ -329,12 +309,12 @@ br_status bvarray2uf_rewriter_cfg::reduce_app(func_decl * f, unsigned num, expr 
                     expr * s = args[0];
                     expr * i = args[1];
                     expr * v = args[2];
-                    TRACE("bvarray2uf_rw", tout <<
+                    TRACE(bvarray2uf_rw, tout <<
                         "store; array: " << mk_ismt2_pp(s, m()) <<
                         " index: " << mk_ismt2_pp(i, m()) <<
                         " value: " << mk_ismt2_pp(v, m()) << std::endl;);
                     if (!is_bv_array(s))
-                        res = BR_FAILED;
+                        throw default_exception("not handled by bvarray2uf");
                     else {
                         expr_ref t(m_manager.mk_app(f, num, args), m_manager);
                         // From [1]: For every term t of the form store(s, i, v), we add the universal
@@ -360,28 +340,27 @@ br_status bvarray2uf_rewriter_cfg::reduce_app(func_decl * f, unsigned num, expr 
                         expr_ref ground_atom(m_manager);
                         ground_atom = m_manager.mk_eq(m_manager.mk_app(f_t, i), v);
                         extra_assertions.push_back(ground_atom);
-                        TRACE("bvarray2uf_rw", tout << "ground atom: " << mk_ismt2_pp(ground_atom, m()) << std::endl; );
+                        TRACE(bvarray2uf_rw, tout << "ground atom: " << mk_ismt2_pp(ground_atom, m()) << std::endl; );
                     }
                 }
                 else {
-                    NOT_IMPLEMENTED_YET();
-                    res = BR_FAILED;
+                    throw default_exception("not handled by bvarray2uf");
                 }
             }
         }
     }
 
-    CTRACE("bvarray2uf_rw", res == BR_DONE, tout << "result: " << mk_ismt2_pp(result, m()) << std::endl; );
+    CTRACE(bvarray2uf_rw, res == BR_DONE, tout << "result: " << mk_ismt2_pp(result, m()) << std::endl; );
     return res;
 }
 
 bool bvarray2uf_rewriter_cfg::pre_visit(expr * t)
 {
-    TRACE("bvarray2uf_rw_q", tout << "pre_visit: " << mk_ismt2_pp(t, m()) << std::endl;);
+    TRACE(bvarray2uf_rw_q, tout << "pre_visit: " << mk_ismt2_pp(t, m()) << std::endl;);
 
     if (is_quantifier(t)) {
         quantifier * q = to_quantifier(t);
-        TRACE("bvarray2uf_rw_q", tout << "pre_visit quantifier [" << q->get_id() << "]: " << mk_ismt2_pp(q->get_expr(), m()) << std::endl;);
+        TRACE(bvarray2uf_rw_q, tout << "pre_visit quantifier [" << q->get_id() << "]: " << mk_ismt2_pp(q->get_expr(), m()) << std::endl;);
         sort_ref_vector new_bindings(m_manager);
         for (unsigned i = 0; i < q->get_num_decls(); i++)
             new_bindings.push_back(q->get_decl_sort(i));
@@ -397,15 +376,13 @@ bool bvarray2uf_rewriter_cfg::reduce_quantifier(quantifier * old_q,
     expr * const * new_no_patterns,
     expr_ref & result,
     proof_ref & result_pr) {
-    NOT_IMPLEMENTED_YET();
-    return true;
+    throw default_exception("not handled by bvarray2uf");
 }
 
 bool bvarray2uf_rewriter_cfg::reduce_var(var * t, expr_ref & result, proof_ref & result_pr) {
     if (t->get_idx() >= m_bindings.size())
         return false;
-    NOT_IMPLEMENTED_YET();
-    return true;
+    throw default_exception("not handled by bvarray2uf");
 }
 
 template class rewriter_tpl<bvarray2uf_rewriter_cfg>;

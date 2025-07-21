@@ -52,7 +52,6 @@ namespace smt {
         app * m_parent;
     public:
         and_relevancy_eh(app * p):m_parent(p) {}
-        ~and_relevancy_eh() override {}
         void operator()(relevancy_propagator & rp) override;
     };
 
@@ -60,7 +59,6 @@ namespace smt {
         app * m_parent;
     public:
         or_relevancy_eh(app * p):m_parent(p) {}
-        ~or_relevancy_eh() override {}
         void operator()(relevancy_propagator & rp) override;
     };
 
@@ -68,7 +66,6 @@ namespace smt {
         app * m_parent;
     public:
         ite_relevancy_eh(app * p):m_parent(p) {}
-        ~ite_relevancy_eh() override {}
         void operator()(relevancy_propagator & rp) override;
     };
 
@@ -78,7 +75,6 @@ namespace smt {
         app  * m_else_eq;
     public:
         ite_term_relevancy_eh(app * p, app * then_eq, app * else_eq):m_parent(p), m_then_eq(then_eq), m_else_eq(else_eq) {}
-        ~ite_term_relevancy_eh() override {}
         void operator()(relevancy_propagator & rp) override;
     };
 
@@ -127,18 +123,18 @@ namespace smt {
     }
     
     struct relevancy_propagator_imp : public relevancy_propagator {
-        unsigned                       m_qhead;
+        unsigned                       m_qhead = 0;
         expr_ref_vector                m_relevant_exprs; 
-        obj_hashtable<expr>            m_is_relevant;
+        uint_set                       m_is_relevant;
         typedef list<relevancy_eh *>   relevancy_ehs;
         obj_map<expr, relevancy_ehs *> m_relevant_ehs;
         obj_map<expr, relevancy_ehs *> m_watches[2];
         struct eh_trail {
-            enum kind { POS_WATCH, NEG_WATCH, HANDLER };
+            enum class kind { POS_WATCH, NEG_WATCH, HANDLER };
             kind   m_kind;
             expr * m_node;
-            eh_trail(expr * n):m_kind(HANDLER), m_node(n) {}
-            eh_trail(expr * n, bool val):m_kind(val ? POS_WATCH : NEG_WATCH), m_node(n) {}
+            eh_trail(expr * n):m_kind(kind::HANDLER), m_node(n) {}
+            eh_trail(expr * n, bool val):m_kind(val ? kind::POS_WATCH : kind::NEG_WATCH), m_node(n) {}
             kind get_kind() const { return m_kind; }
             expr * get_node() const { return m_node; }
         };
@@ -148,14 +144,18 @@ namespace smt {
             unsigned m_trail_lim;
         };
         svector<scope>                 m_scopes;
-        bool                           m_propagating;
+        bool                           m_propagating = false;
 
         relevancy_propagator_imp(context & ctx):
-            relevancy_propagator(ctx), m_qhead(0), m_relevant_exprs(ctx.get_manager()),
-            m_propagating(false) {}
+            relevancy_propagator(ctx), m_relevant_exprs(ctx.get_manager()) {}
 
         ~relevancy_propagator_imp() override {
-            undo_trail(0);
+            ast_manager & m = get_manager();
+            unsigned i = m_trail.size();
+            while (i != 0) {
+                --i;
+                m.dec_ref(m_trail[i].get_node());
+            }
         }
 
         relevancy_ehs * get_handlers(expr * n) {
@@ -242,7 +242,7 @@ namespace smt {
             }
         }
         
-        bool is_relevant_core(expr * n) const { return m_is_relevant.contains(n); }
+        bool is_relevant_core(expr * n) const { return m_is_relevant.contains(n->get_id()); }
         
         bool is_relevant(expr * n) const override {
             return !enabled() || is_relevant_core(n);
@@ -275,8 +275,8 @@ namespace smt {
             while (i != old_lim) {
                 --i;
                 expr * n = m_relevant_exprs.get(i);
-                m_is_relevant.erase(n);
-                TRACE("propagate_relevancy", tout << "unmarking:\n" << mk_ismt2_pp(n, get_manager()) << "\n";);
+                m_is_relevant.remove(n->get_id());
+                TRACE(propagate_relevancy, tout << "unmarking:\n" << mk_ismt2_pp(n, get_manager()) << "\n";);
             }
             m_relevant_exprs.shrink(old_lim);
             m_qhead = m_relevant_exprs.size();
@@ -292,9 +292,9 @@ namespace smt {
                 expr * n = t.get_node();
                 relevancy_ehs * ehs;
                 switch (t.get_kind()) {
-                case eh_trail::POS_WATCH: ehs = get_watches(n, true); SASSERT(ehs); set_watches(n, true, ehs->tail()); break;
-                case eh_trail::NEG_WATCH: ehs = get_watches(n, false); SASSERT(ehs); set_watches(n, false, ehs->tail()); break;
-                case eh_trail::HANDLER:   ehs = get_handlers(n); SASSERT(ehs); set_handlers(n, ehs->tail()); break;
+                case eh_trail::kind::POS_WATCH: ehs = get_watches(n, true); SASSERT(ehs); set_watches(n, true, ehs->tail()); break;
+                case eh_trail::kind::NEG_WATCH: ehs = get_watches(n, false); SASSERT(ehs); set_watches(n, false, ehs->tail()); break;
+                case eh_trail::kind::HANDLER:   ehs = get_handlers(n); SASSERT(ehs); set_handlers(n, ehs->tail()); break;
                 default: UNREACHABLE(); break;
                 }
                 m.dec_ref(n);
@@ -303,7 +303,7 @@ namespace smt {
         }
 
         void set_relevant(expr * n) {
-            m_is_relevant.insert(n);
+            m_is_relevant.insert(n->get_id());
             m_relevant_exprs.push_back(n);
             m_context.relevant_eh(n);
         }
@@ -333,7 +333,8 @@ namespace smt {
                 if (e != nullptr) {
                     enode * curr = e;
                     do {
-                        set_relevant(curr->get_owner());
+                        if (!is_relevant_core(curr->get_expr()))
+                            set_relevant(curr->get_expr());
                         curr = curr->get_next();
                     }
                     while (curr != e);
@@ -377,9 +378,7 @@ namespace smt {
                 break;
             case l_true: {
                 expr * true_arg = nullptr;
-                unsigned num_args = n->get_num_args();
-                for (unsigned i = 0; i < num_args; i++) {
-                    expr * arg  = n->get_arg(i);
+                for (expr* arg : *n) {
                     if (m_context.find_assignment(arg) == l_true) {
                         if (is_relevant_core(arg))
                             return;
@@ -401,9 +400,7 @@ namespace smt {
             switch (val) {
             case l_false: {
                 expr * false_arg = nullptr;
-                unsigned num_args = n->get_num_args();
-                for (unsigned i = 0; i < num_args; i++) {
-                    expr * arg  = n->get_arg(i);
+                for (expr* arg : *n) {
                     if (m_context.find_assignment(arg) == l_false) {
                         if (is_relevant_core(arg))
                             return; 
@@ -427,18 +424,18 @@ namespace smt {
            \brief Propagate relevancy for an ite-expression.
         */
         void propagate_relevant_ite(app * n) {
-            TRACE("propagate_relevant_ite", tout << "propagating relevancy for #" << n->get_id() << "\n" << mk_pp(n, get_manager()) << "\n";);
+            TRACE(propagate_relevant_ite, tout << "propagating relevancy for #" << n->get_id() << "\n" << mk_pp(n, get_manager()) << "\n";);
             mark_as_relevant(n->get_arg(0));
             switch (m_context.find_assignment(n->get_arg(0))) {
             case l_false:
-                TRACE("propagate_relevant_ite", tout << "marking as relevant: " << mk_pp(n->get_arg(2), get_manager()) << "\n";);
+                TRACE(propagate_relevant_ite, tout << "marking as relevant: " << mk_pp(n->get_arg(2), get_manager()) << "\n";);
                 mark_as_relevant(n->get_arg(2));
                 break;
             case l_undef:
-                TRACE("propagate_relevant_ite", tout << "ite c is unassigned\n";);
+                TRACE(propagate_relevant_ite, tout << "ite c is unassigned\n";);
                 break;
             case l_true:
-                TRACE("propagate_relevant_ite", tout << "marking as relevant: " << mk_pp(n->get_arg(1), get_manager()) << "\n";);
+                TRACE(propagate_relevant_ite, tout << "marking as relevant: " << mk_pp(n->get_arg(1), get_manager()) << "\n";);
                 mark_as_relevant(n->get_arg(1));
                 break;
             }
@@ -459,8 +456,8 @@ namespace smt {
             ast_manager & m = get_manager();
             while (m_qhead < m_relevant_exprs.size()) {
                 expr * n = m_relevant_exprs.get(m_qhead);
-                TRACE("propagate_relevancy_to_args", tout << "propagating relevancy to args of #" << n->get_id() << "\n";);
-                TRACE("propagate_relevancy", tout << "marking as relevant:\n" << mk_bounded_pp(n, m) << "\n";);
+                TRACE(propagate_relevancy_to_args, tout << "propagating relevancy to args of #" << n->get_id() << "\n";);
+                TRACE(propagate_relevancy, tout << "marking as relevant:\n" << mk_bounded_pp(n, m) << "\n";);
                 SASSERT(is_relevant_core(n));
                 m_qhead++;
                 if (is_app(n)) {
@@ -531,7 +528,7 @@ namespace smt {
             SASSERT(is_relevant(n));
             unsigned num_args = n->get_num_args();
             for (unsigned i = 0; i < num_args; i++) {
-                CTRACE("relevancy_bug", !is_relevant(n->get_arg(i)), tout << "n: " << mk_ismt2_pp(n, get_manager()) << "\ni: " << i << "\n";);
+                CTRACE(relevancy_bug, !is_relevant(n->get_arg(i)), tout << "n: " << mk_ismt2_pp(n, get_manager()) << "\ni: " << i << "\n";);
                 SASSERT(is_relevant(n->get_arg(i)));
             }
             return true;
@@ -548,7 +545,7 @@ namespace smt {
                     if (m_context.find_assignment(arg) == l_true && is_relevant(arg))
                         return true;
                 }
-                TRACE("check_relevancy", tout << "failed:\n" << mk_ll_pp(n, get_manager()); display(tout););
+                TRACE(check_relevancy, tout << "failed:\n" << mk_ll_pp(n, get_manager()); display(tout););
                 UNREACHABLE();
             }
             return true;
@@ -575,7 +572,7 @@ namespace smt {
             switch (m_context.find_assignment(n->get_arg(0))) {
             case l_false:
                 if (get_manager().is_bool(n)) {
-                    TRACE("ite_bug", tout << mk_bounded_pp(n, get_manager()) << "\n";);
+                    TRACE(ite_bug, tout << mk_bounded_pp(n, get_manager()) << "\n";);
                     SASSERT(is_relevant(n->get_arg(2)));
                 }
                 else {
@@ -607,7 +604,7 @@ namespace smt {
             for (unsigned i = 0; i < sz; i++) {
                 expr * n    = v.get(i);
                 if (is_relevant(n)) {
-                    TRACE("check_relevancy", tout << "checking:\n" << mk_ll_pp(n, get_manager()) << "internalized: " << m_context.find_enode(n) << "\n";);
+                    TRACE(check_relevancy, tout << "checking:\n" << mk_ll_pp(n, get_manager()) << "internalized: " << m_context.find_enode(n) << "\n";);
                     if (m.is_or(n)) {
                         SASSERT(check_relevancy_or(to_app(n), false));
                     }
@@ -625,7 +622,7 @@ namespace smt {
                         if (n0 != 0) {
                             enode * n = n0->get_next();
                             while (n0 != n) {
-                                SASSERT(is_relevant(n->get_owner()));
+                                SASSERT(is_relevant(n->get_expr()));
                                 n = n->get_next();
                             }
                         }
@@ -659,13 +656,13 @@ namespace smt {
         rp.mark_as_relevant(m_parent->get_arg(0));
         switch (rp.get_context().get_assignment(m_parent->get_arg(0))) {
         case l_false:
-            TRACE("ite_term_relevancy", tout << "marking else: #" << m_else_eq->get_id() << "\n";);
+            TRACE(ite_term_relevancy, tout << "marking else: #" << m_else_eq->get_id() << "\n";);
             rp.mark_as_relevant(m_else_eq);
             break;
         case l_undef:
             break;
         case l_true:
-            TRACE("ite_term_relevancy", tout << "marking then: #" << m_then_eq->get_id() << "\n";);
+            TRACE(ite_term_relevancy, tout << "marking then: #" << m_then_eq->get_id() << "\n";);
             rp.mark_as_relevant(m_then_eq);
             break;
         }

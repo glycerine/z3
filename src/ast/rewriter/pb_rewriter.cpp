@@ -96,7 +96,7 @@ expr_ref pb_rewriter::translate_pb2lia(obj_map<expr,expr*>& vars, expr* fml) {
             tmp = a.mk_numeral(rational(0), true);
         }
         else {
-            tmp = a.mk_add(es.size(), es.c_ptr());
+            tmp = a.mk_add(es.size(), es.data());
         }
         if (util.is_at_most_k(fml)) {
             result = a.mk_le(tmp, a.mk_numeral(util.get_k(fml), false));
@@ -113,16 +113,17 @@ expr_ref pb_rewriter::translate_pb2lia(obj_map<expr,expr*>& vars, expr* fml) {
             tmp = a.mk_numeral(rational(0), true);
         }
         else {
-            tmp = a.mk_add(es.size(), es.c_ptr());
+            tmp = a.mk_add(es.size(), es.data());
         }
+        rational k = util.get_k(fml);
         if (util.is_le(fml)) {
-            result = a.mk_le(tmp, a.mk_numeral(util.get_k(fml), false));
+            result = a.mk_le(tmp, a.mk_numeral(k, false));
         }
         else if (util.is_ge(fml)) {
-            result = a.mk_ge(tmp, a.mk_numeral(util.get_k(fml), false));
+            result = a.mk_ge(tmp, a.mk_numeral(k, false));
         }
         else {
-            result = m().mk_eq(tmp, a.mk_numeral(util.get_k(fml), false));
+            result = m().mk_eq(tmp, a.mk_numeral(k, false));
         }
     }
     else {
@@ -156,9 +157,7 @@ expr_ref pb_rewriter::mk_validate_rewrite(app_ref& e1, app_ref& e2) {
             continue;
         }
 
-        std::ostringstream strm;
-        strm << "x" << i;
-        name = symbol(strm.str().c_str());
+        name = symbol('x' + std::to_string(i));
         trail.push_back(m.mk_const(name, a.mk_int()));
         expr* x = trail.back();
         m.is_not(e,e);
@@ -171,7 +170,7 @@ expr_ref pb_rewriter::mk_validate_rewrite(app_ref& e1, app_ref& e2) {
     expr_ref fml2 = translate_pb2lia(vars, e2);    
     tmp = m.mk_not(m.mk_eq(fml1, fml2));
     fmls.push_back(tmp);
-    tmp = m.mk_and(fmls.size(), fmls.c_ptr());
+    tmp = m.mk_and(fmls.size(), fmls.data());
     return tmp;
 }
 
@@ -187,9 +186,7 @@ void pb_rewriter::validate_rewrite(func_decl* f, unsigned sz, expr*const* args, 
 }
 
 void pb_rewriter::dump_pb_rewrite(expr* fml) {
-    std::ostringstream strm;
-    strm << "pb_rewrite_" << (s_lemma++) << ".smt2";
-    std::ofstream out(strm.str().c_str());    
+    std::ofstream out("pb_rewrite_" + std::to_string(s_lemma++) + ".smt2");
     ast_smt_pp pp(m());
     pp.display_smt2(out, fml);    
     out.close();
@@ -233,6 +230,7 @@ br_status pb_rewriter::mk_app_core(func_decl * f, unsigned num_args, expr * cons
     }    
 
     bool is_eq = f->get_decl_kind() == OP_PB_EQ;
+    br_status st = BR_DONE;
     
     pb_ast_rewriter_util pbu(m);
     pb_rewriter_util<pb_ast_rewriter_util> util(pbu);
@@ -250,44 +248,88 @@ br_status pb_rewriter::mk_app_core(func_decl * f, unsigned num_args, expr * cons
     default: {
         bool all_unit = true;
         unsigned sz = vec.size();
+        rational slack(0);
         m_args.reset();
         m_coeffs.reset();
-        for (unsigned i = 0; i < sz; ++i) {
-            m_args.push_back(vec[i].first);
-            m_coeffs.push_back(vec[i].second);
+        for (auto const& kv : vec) {
+            m_args.push_back(kv.first);
+            m_coeffs.push_back(kv.second);
+            SASSERT(kv.second.is_pos());
+            slack += kv.second;
             all_unit &= m_coeffs.back().is_one();
         }
         if (is_eq) {
             if (sz == 0) {
                 result = k.is_zero()?m.mk_true():m.mk_false();
             }
+            else if (k.is_zero()) {
+                result = mk_not(m, mk_or(m, sz, m_args.data()));
+            }
+            else if (k.is_one() && all_unit && m_args.size() == 1) {
+                result = m_args.back();
+            }
+            else if (slack == k) {
+                result = mk_and(m, sz, m_args.data());
+            }
             else {
-                result = m_util.mk_eq(sz, m_coeffs.c_ptr(), m_args.c_ptr(), k);
+                result = m_util.mk_eq(sz, m_coeffs.data(), m_args.data(), k);
             }
         }
-        else if (all_unit && k.is_one()) {
-            result = mk_or(m, sz, m_args.c_ptr());
+        else if (all_unit && k.is_one() && sz < 10) {
+            result = mk_or(m, sz, m_args.data());
         }
         else if (all_unit && k == rational(sz)) {
-            result = mk_and(m, sz, m_args.c_ptr());
+            result = mk_and(m, sz, m_args.data());
         }
         else {
-            result = m_util.mk_ge(sz, m_coeffs.c_ptr(), m_args.c_ptr(), k);
+            expr_ref_vector conj(m), disj(m);
+            unsigned j = 0; 
+            sz = m_args.size();
+            for (unsigned i = 0; i < sz; ++i) {
+                rational& c = m_coeffs[i];
+                if (slack < c + k) {
+                    conj.push_back(m_args[i]);
+                    slack -= c;
+                    k -= c;
+                }
+                else if (c >= k && k.is_pos()) {
+                    disj.push_back(m_args[i]);
+                }
+                else {
+                    m_args[j] = m_args[i];
+                    m_coeffs[j] = m_coeffs[i];
+                    ++j;
+                }
+            }
+            m_args.shrink(j);
+            m_coeffs.shrink(j);
+            sz = j;
+            if (sz > 0) {
+                disj.push_back(m_util.mk_ge(sz, m_coeffs.data(), m_args.data(), k));
+            }
+            if (!disj.empty()) {
+                conj.push_back(mk_or(disj));
+            }
+            result = mk_and(conj);
+
+            if (disj.size() > 1 || conj.size() > 1) {               
+                st = BR_REWRITE3;
+            }            
         }
         break;
     }
     }
-    TRACE("pb",
+    TRACE(pb_verbose,
           expr_ref tmp(m);
           tmp = m.mk_app(f, num_args, args);
           tout << tmp << "\n";
           tout << result << "\n";
           );
-
-    TRACE("pb_validate",
+    
+    TRACE(pb_validate,
           validate_rewrite(f, num_args, args, result););
           
-    return BR_DONE;
+    return st;
 }
 
 

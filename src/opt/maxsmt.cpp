@@ -18,26 +18,28 @@ Notes:
 --*/
 
 #include <typeinfo>
-#include "opt/maxsmt.h"
-#include "opt/maxres.h"
-#include "opt/wmax.h"
-#include "ast/ast_pp.h"
 #include "util/uint_set.h"
-#include "opt/opt_context.h"
-#include "smt/theory_wmaxsat.h"
-#include "smt/theory_pb.h"
+#include "ast/ast_pp.h"
 #include "ast/ast_util.h"
 #include "ast/pb_decl_plugin.h"
+#include "opt/maxsmt.h"
+#include "opt/maxcore.h"
+#include "opt/maxlex.h"
+#include "opt/wmax.h"
+#include "opt/opt_params.hpp"
+#include "opt/opt_context.h"
+#include "opt/opt_preprocess.h"
+#include "smt/theory_wmaxsat.h"
+#include "smt/theory_pb.h"
 
 
 namespace opt {
 
-    maxsmt_solver_base::maxsmt_solver_base(
-        maxsat_context& c, vector<rational> const& ws, expr_ref_vector const& soft):
+    maxsmt_solver_base::maxsmt_solver_base(maxsat_context& c, vector<soft>& s, unsigned index):
         m(c.get_manager()), 
         m_c(c),
-        m_soft(soft),
-        m_weights(ws),
+        m_index(index),
+        m_soft(s),
         m_assertions(m),
         m_trail(m) {
         c.get_base_model(m_model);
@@ -47,7 +49,13 @@ namespace opt {
     
     void maxsmt_solver_base::updt_params(params_ref& p) {
         m_params.copy(p);
-    }       
+    }
+
+    void maxsmt_solver_base::reset_upper() {
+        m_upper = m_lower;
+        for (soft& s : m_soft) 
+            m_upper += s.weight;
+    }
 
     solver& maxsmt_solver_base::s() {
         return m_c.get_solver(); 
@@ -55,41 +63,48 @@ namespace opt {
 
     void maxsmt_solver_base::commit_assignment() {
         expr_ref tmp(m);
+        expr_ref_vector fmls(m);
         rational k(0), cost(0);
-        for (unsigned i = 0; i < m_soft.size(); ++i) {
-            if (get_assignment(i)) {
-                k += m_weights[i];
+        vector<rational> weights;
+        for (soft const& s : m_soft) {
+            if (s.is_true()) {
+                k += s.weight;
             }
             else {
-                cost += m_weights[i];
+                cost += s.weight;
             }
+            weights.push_back(s.weight);
+            fmls.push_back(s.s);
         }       
         pb_util pb(m);
-        tmp = pb.mk_ge(m_weights.size(), m_weights.c_ptr(), m_soft.c_ptr(), k);
-        TRACE("opt", tout << "cost: " << cost << "\n" << tmp << "\n";);
+        tmp = pb.mk_ge(weights.size(), weights.data(), fmls.data(), k);
+        TRACE(opt, tout << "cost: " << cost << "\n" << tmp << "\n";);
         s().assert_expr(tmp);
     }
 
     bool maxsmt_solver_base::init() {
         m_lower.reset();
         m_upper.reset();
-        m_assignment.reset();
-        for (unsigned i = 0; i < m_weights.size(); ++i) {
-            expr_ref val(m);
-            if (!m_model->eval(m_soft[i], val)) return false;
-            m_assignment.push_back(m.is_true(val));
-            if (!m_assignment.back()) {
-                m_upper += m_weights[i];
-            }
+        for (soft& s : m_soft) {
+            s.set_value(m.is_true(s.s));
+            if (!s.is_true())
+                m_upper += s.weight;
         }
+
+        // return true;
+
+        preprocess pp(s());
+        rational lower(0);
+        bool r = pp(m_soft, lower);
+
+        m_c.add_offset(m_index, lower);
+        m_upper -= lower;
         
-        TRACE("opt", 
-              tout << "upper: " << m_upper << " assignments: ";
-              for (unsigned i = 0; i < m_weights.size(); ++i) {
-                  tout << (m_assignment[i]?"T":"F");
-              }
+        TRACE(opt, 
+              tout << "lower " << lower << " upper: " << m_upper << " assignments: ";
+              for (soft& s : m_soft) tout << (s.is_true()?"T":"F");              
               tout << "\n";);
-        return true;
+        return r;
     }
 
     void maxsmt_solver_base::set_mus(bool f) {
@@ -105,7 +120,7 @@ namespace opt {
 
     app* maxsmt_solver_base::mk_fresh_bool(char const* name) {
         app* result = m.mk_fresh_const(name, m.mk_bool_sort());
-        m_c.fm().insert(result->get_decl());
+        m_c.fm().hide(result);
         return result;
     }
 
@@ -126,14 +141,14 @@ namespace opt {
             wth->reset_local();
         }
         else {
-            wth = alloc(smt::theory_wmaxsat, m, m_c.fm());
+            wth = alloc(smt::theory_wmaxsat, m_c.smt_context(), m, m_c.fm());
             m_c.smt_context().register_plugin(wth);
         }
         smt::theory_id th_pb = m.get_family_id("pb");
         smt::theory_pb* pb = dynamic_cast<smt::theory_pb*>(m_c.smt_context().get_theory(th_pb));
         if (!pb) {
             theory_pb_params params;
-            pb = alloc(smt::theory_pb, m, params);
+            pb = alloc(smt::theory_pb, m_c.smt_context());
             m_c.smt_context().register_plugin(pb);
         }
         return wth;
@@ -142,6 +157,7 @@ namespace opt {
     maxsmt_solver_base::scoped_ensure_theory::scoped_ensure_theory(maxsmt_solver_base& s) {
         m_wth = s.ensure_wmax_theory();
     }
+
     maxsmt_solver_base::scoped_ensure_theory::~scoped_ensure_theory() {
         if (m_wth) {
             m_wth->reset_local();
@@ -152,113 +168,53 @@ namespace opt {
 
     void maxsmt_solver_base::trace_bounds(char const * solver) {
         IF_VERBOSE(1, 
-                   rational l = m_adjust_value(m_lower);
-                   rational u = m_adjust_value(m_upper);
+                   rational l = m_c.adjust(m_index, m_lower);
+                   rational u = m_c.adjust(m_index, m_upper);
                    if (l > u) std::swap(l, u);
                    verbose_stream() << "(opt." << solver << " [" << l << ":" << u << "])\n";);                
     }
 
-    lbool maxsmt_solver_base::find_mutexes(obj_map<expr, rational>& new_soft) {
-        m_lower.reset();
-        for (unsigned i = 0; i < m_soft.size(); ++i) {
-            new_soft.insert(m_soft[i], m_weights[i]);
-        }
-        vector<expr_ref_vector> mutexes;
-        lbool is_sat = s().find_mutexes(m_soft, mutexes);
-        if (is_sat != l_true) {
-            return is_sat;
-        }
-        for (unsigned i = 0; i < mutexes.size(); ++i) {
-            process_mutex(mutexes[i], new_soft);
-        }
-        return l_true;
-    }
-
-    struct maxsmt_compare_soft {
-        obj_map<expr, rational> const& m_soft;
-        maxsmt_compare_soft(obj_map<expr, rational> const& soft): m_soft(soft) {}
-        bool operator()(expr* a, expr* b) const {
-            return m_soft.find(a) > m_soft.find(b);
-        }
-    };
-
-    void maxsmt_solver_base::process_mutex(expr_ref_vector& mutex, obj_map<expr, rational>& new_soft) {
-        TRACE("opt", 
-              for (unsigned i = 0; i < mutex.size(); ++i) {
-                  tout << mk_pp(mutex[i].get(), m) << " |-> " << new_soft.find(mutex[i].get()) << "\n";
-              });
-        if (mutex.size() <= 1) {
-            return;
-        }
-        maxsmt_compare_soft cmp(new_soft);
-        ptr_vector<expr> _mutex(mutex.size(), mutex.c_ptr());
-        std::sort(_mutex.begin(), _mutex.end(), cmp);
-        mutex.reset();
-        mutex.append(_mutex.size(), _mutex.c_ptr());
-
-        rational weight(0), sum1(0), sum2(0);
-        vector<rational> weights;
-        for (unsigned i = 0; i < mutex.size(); ++i) {
-            rational w = new_soft.find(mutex[i].get());
-            weights.push_back(w);
-            sum1 += w;
-            new_soft.remove(mutex[i].get());
-        }
-        for (unsigned i = mutex.size(); i > 0; ) {
-            --i;
-            expr_ref soft(m.mk_or(i+1, mutex.c_ptr()), m);
-            m_trail.push_back(soft);
-            rational w = weights[i];
-            weight = w - weight;
-            m_lower += weight*rational(i);
-            IF_VERBOSE(1, verbose_stream() << "(opt.maxsat mutex size: " << i + 1 << " weight: " << weight << ")\n";);
-            sum2 += weight*rational(i+1);
-            new_soft.insert(soft, weight);
-            for (; i > 0 && weights[i-1] == w; --i) {} 
-            weight = w;
-        }        
-        SASSERT(sum1 == sum2);        
-    }
-
-
 
     maxsmt::maxsmt(maxsat_context& c, unsigned index):
-        m(c.get_manager()), m_c(c), m_index(index), 
-        m_soft_constraints(m), m_answer(m) {}
+        m(c.get_manager()), m_c(c), m_index(index), m_answer(m) {}
 
-    lbool maxsmt::operator()() {
+    lbool maxsmt::operator()(bool committed) {
         lbool is_sat = l_undef;
         m_msolver = nullptr;
+        opt_params optp(m_params);
         symbol const& maxsat_engine = m_c.maxsat_engine();
         IF_VERBOSE(1, verbose_stream() << "(maxsmt)\n";);
-        TRACE("opt", tout << "maxsmt\n";
-              s().display(tout); tout << "\n";
-              );
-        if (m_soft_constraints.empty() || maxsat_engine == symbol("maxres") || maxsat_engine == symbol::null) {            
-            m_msolver = mk_maxres(m_c, m_index, m_weights, m_soft_constraints);
-        }
-        else if (maxsat_engine == symbol("pd-maxres")) {            
-            m_msolver = mk_primal_dual_maxres(m_c, m_index, m_weights, m_soft_constraints);
-        }
-        else if (maxsat_engine == symbol("wmax")) {
-            m_msolver = mk_wmax(m_c, m_weights, m_soft_constraints);
-        }
-        else if (maxsat_engine == symbol("sortmax")) {
-            m_msolver = mk_sortmax(m_c, m_weights, m_soft_constraints);
-        }
+        TRACE(opt_verbose, s().display(tout << "maxsmt\n") << "\n";);
+        if (!committed && optp.maxlex_enable() && is_maxlex(m_soft)) 
+            m_msolver = mk_maxlex(m_c, m_index, m_soft);            
+        else if (m_soft.empty() || maxsat_engine == symbol("maxres") || maxsat_engine == symbol::null)             
+            m_msolver = mk_maxres(m_c, m_index, m_soft);            
+        else if (maxsat_engine == symbol("maxres-bin"))             
+            m_msolver = mk_maxres_binary(m_c, m_index, m_soft);
+        else if (maxsat_engine == symbol("rc2"))             
+            m_msolver = mk_rc2(m_c, m_index, m_soft);
+        else if (maxsat_engine == symbol("rc2bin"))             
+            m_msolver = mk_rc2bin(m_c, m_index, m_soft);
+        else if (maxsat_engine == symbol("pd-maxres"))             
+            m_msolver = mk_primal_dual_maxres(m_c, m_index, m_soft);
+        else if (maxsat_engine == symbol("wmax")) 
+            m_msolver = mk_wmax(m_c, m_soft, m_index);
+        else if (maxsat_engine == symbol("sortmax")) 
+            m_msolver = mk_sortmax(m_c, m_soft, m_index);
         else {
-            warning_msg("solver %s is not recognized, using default 'maxres'", maxsat_engine.str().c_str());
-            m_msolver = mk_maxres(m_c, m_index, m_weights, m_soft_constraints);
+            auto str = maxsat_engine.str();
+            warning_msg("solver %s is not recognized, using default 'maxres'", str.c_str());
+            m_msolver = mk_maxres(m_c, m_index, m_soft);
         }
 
         if (m_msolver) {
             m_msolver->updt_params(m_params);
-            m_msolver->set_adjust_value(m_adjust_value);
             is_sat = l_undef;
             try {
                 is_sat = (*m_msolver)();
             }
-            catch (z3_exception&) {
+            catch (z3_exception& ex) {
+                IF_VERBOSE(1, verbose_stream() << ex.what() << "\n");
                 is_sat = l_undef;
             }
             if (is_sat != l_false) {
@@ -266,7 +222,7 @@ namespace opt {
             }
         }
 
-        IF_VERBOSE(1, verbose_stream() << "is-sat: " << is_sat << "\n";
+        IF_VERBOSE(5, verbose_stream() << "is-sat: " << is_sat << "\n";
                    if (is_sat == l_true) {
                        verbose_stream() << "Satisfying soft constraints\n";
                        display_answer(verbose_stream());
@@ -277,13 +233,12 @@ namespace opt {
         return is_sat;
     }
 
-    void maxsmt::set_adjust_value(adjust_value& adj) { 
-        m_adjust_value = adj; 
+    void maxsmt::reset_upper() {
         if (m_msolver) {
-            m_msolver->set_adjust_value(m_adjust_value);
+            m_msolver->reset_upper();
+            m_upper = m_msolver->get_upper();
         }
     }
-
 
     void maxsmt::verify_assignment() {
         // TBD: have to use a different solver 
@@ -306,7 +261,7 @@ namespace opt {
             rational q = m_msolver->get_lower();
             if (q > r) r = q;
         }
-        return m_adjust_value(r);
+        return m_c.adjust(m_index, r);
     }
 
     rational maxsmt::get_upper() const {
@@ -315,7 +270,7 @@ namespace opt {
             rational q = m_msolver->get_upper();
             if (q < r) r = q; 
         }
-        return m_adjust_value(r);
+        return m_c.adjust(m_index, r);
     }
 
     void maxsmt::update_lower(rational const& r) {
@@ -338,30 +293,37 @@ namespace opt {
     }
 
     void maxsmt::add(expr* f, rational const& w) {
-        TRACE("opt", tout << mk_pp(f, m) << " weight: " << w << "\n";);
+        TRACE(opt, tout << mk_pp(f, m) << " weight: " << w << "\n";);
         SASSERT(m.is_bool(f));
         SASSERT(w.is_pos());
         unsigned index = 0;
         if (m_soft_constraint_index.find(f, index)) {
-            m_weights[index] += w;
+            m_soft[index].weight += w;
         }
         else {
-            m_soft_constraint_index.insert(f, m_weights.size());
-            m_soft_constraints.push_back(f);
-            m_weights.push_back(w);
+            m_soft_constraint_index.insert(f, m_soft.size());
+            m_soft.push_back(soft(expr_ref(f, m), w, false));
         }
         m_upper += w;
     }
 
-    void maxsmt::display_answer(std::ostream& out) const {
-        for (unsigned i = 0; i < m_soft_constraints.size(); ++i) {
-            expr* e = m_soft_constraints[i];
-            bool is_not = m.is_not(e, e);
-            out << m_weights[i] << ": " << mk_pp(e, m)
-                << ((is_not != get_assignment(i))?" |-> true ":" |-> false ")
-                << "\n";
-            
+    struct cmp_first {
+        bool operator()(std::pair<unsigned, rational> const& x, std::pair<unsigned, rational> const& y) const {
+            return x.second < y.second;
         }
+    };
+
+    void maxsmt::display_answer(std::ostream& out) const {
+
+        unsigned idx = 0;
+        for (auto const & [_e, w, t] : m_soft) {
+            expr* e = _e.get();
+            bool is_not = m.is_not(e, e);
+            out << w << ": " << mk_pp(e, m)
+                << ((is_not != get_assignment(idx))?" |-> true ":" |-> false ")
+                << "\n";
+            ++idx;
+        }       
     }
     
     
@@ -376,15 +338,13 @@ namespace opt {
 
     void maxsmt::updt_params(params_ref& p) {
         m_params.append(p);
-        if (m_msolver) {
+        if (m_msolver) 
             m_msolver->updt_params(p);
-        }
     }
 
     void maxsmt::collect_statistics(statistics& st) const {
-        if (m_msolver) {
+        if (m_msolver) 
             m_msolver->collect_statistics(st);
-        }
     }
 
     solver& maxsmt::s() {
@@ -395,6 +355,66 @@ namespace opt {
         m_c.model_updated(mdl);
     }
 
+    class solver_maxsat_context : public maxsat_context {
+        params_ref m_params;
+        solver_ref m_solver;
+        model_ref  m_model;
+        ref<generic_model_converter> m_fm; 
+        symbol m_maxsat_engine;
+        vector<rational> m_offsets;
+    public:
+        solver_maxsat_context(params_ref& p, solver* s, model * m): 
+            m_params(p), 
+            m_solver(s),
+            m_model(m),
+            m_fm(alloc(generic_model_converter, s->get_manager(), "maxsmt")) {
+            opt_params _p(p);
+            m_maxsat_engine = _p.maxsat_engine();            
+        }
+        generic_model_converter& fm() override { return *m_fm.get(); }
+        bool sat_enabled() const override { return false; }
+        solver& get_solver() override { return *m_solver.get(); }
+        ast_manager& get_manager() const override { return m_solver->get_manager(); }
+        params_ref& params() override { return m_params; }
+        void enable_sls(bool force) override { } // no op
+        symbol const& maxsat_engine() const override { return m_maxsat_engine; }
+        void get_base_model(model_ref& _m) override { _m = m_model; };  
+        smt::context& smt_context() override { 
+            throw default_exception("stand-alone maxsat context does not support wmax"); 
+        }
+        unsigned num_objectives() override { return 1; }
+        bool verify_model(unsigned id, model* mdl, rational const& v) override { return true; };
+        void set_model(model_ref& _m) override { m_model = _m; }
+        void model_updated(model* mdl) override { } // no-op
+        rational adjust(unsigned id, rational const& r) override {
+            m_offsets.reserve(id+1);
+            return r + m_offsets[id];
+        }
+        void add_offset(unsigned id, rational const& r) override {
+            m_offsets.reserve(id+1);
+            m_offsets[id] += r;
+        }
+    };
 
-
+    lbool maxsmt_wrapper::operator()(vector<std::pair<expr*,rational>>& soft) {
+        solver_maxsat_context ctx(m_params, m_solver.get(), m_model.get());
+        maxsmt maxsmt(ctx, 0);
+        for (auto const& p : soft) {
+            maxsmt.add(p.first, p.second);
+        }
+        lbool r = maxsmt(true);
+        if (r == l_true) {
+            svector<symbol> labels;
+            maxsmt.get_model(m_model, labels);
+            // TBD: is m_fm applied or not?
+            unsigned j = 0;
+            for (auto const& p : soft) {
+                if (m_model->is_true(p.first)) {
+                    soft[j++] = p;
+                }
+            }
+            soft.shrink(j);
+        }
+        return r;
+    }
 };

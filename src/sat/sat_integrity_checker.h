@@ -17,14 +17,15 @@ Author:
 Revision History:
 
 --*/
-#ifndef SAT_INTEGRITY_CHECKER_H_
-#define SAT_INTEGRITY_CHECKER_H_
+#pragma once
 
 #include "sat/sat_types.h"
+#include "sat/sat_watched.h"
 
 namespace sat {
     class integrity_checker {
         solver const & s;
+        bool contains_watched(watch_list const & wlist, clause const & c, clause_offset cls_off) const;
     public:
         integrity_checker(solver const & s);
         
@@ -35,9 +36,10 @@ namespace sat {
         bool check_assignment() const;
         bool check_bool_vars() const;
         bool check_watches() const;
+        bool check_watches(literal l, watch_list const& wlist) const;
+        bool check_watches(literal l) const;
         bool check_reinit_stack() const;
         bool check_disjoint_clauses() const;
         bool operator()() const;
     };
 };
-#endif

@@ -23,7 +23,6 @@ Notes:
 #include "util/id_gen.h"
 #include "util/buffer.h"
 #include "util/scoped_ptr_vector.h"
-#include "util/cooperate.h"
 #include "math/polynomial/upolynomial_factorization.h"
 #include "math/polynomial/polynomial_primes.h"
 #include "util/permutation.h"
@@ -34,6 +33,7 @@ Notes:
 #include "util/scoped_numeral_buffer.h"
 #include "util/ref_buffer.h"
 #include "util/common_msgs.h"
+#include <memory>
 
 namespace polynomial {
 
@@ -67,7 +67,7 @@ namespace polynomial {
         bool first = true;
         out << "[";
         for (unsigned i = 0; i < m_var2degree.size(); ++ i) {
-            if (m_var2degree.size() > 0) {
+            if (!m_var2degree.empty()) {
                 if (!first) {
                     out << ",";
                 }
@@ -91,7 +91,7 @@ namespace polynomial {
     */
     class power : public std::pair<var, unsigned> {
     public:
-        power():std::pair<var, unsigned>() {}
+        power() = default;
         power(var v, unsigned d):std::pair<var, unsigned>(v, d) {}
         var get_var() const { return first; }
         unsigned degree() const { return second; }
@@ -100,7 +100,7 @@ namespace polynomial {
 
         struct lt_var {
             bool operator()(power const & p1, power const & p2) {
-                // CMW: The assertion below does not hold on OSX, because
+                // CMW: The assertion below does not hold on macOS, because
                 // their implementation of std::sort will try to compare
                 // two items at the same index instead of comparing
                 // the indices directly. I suspect that the purpose of
@@ -189,6 +189,10 @@ namespace polynomial {
                 return true;
             }
         };
+
+        bool operator==(monomial const& other) const {
+            return eq_proc()(this, &other);
+        }
 
         static unsigned get_obj_size(unsigned sz) { return sizeof(monomial) + sz * sizeof(power); }
         
@@ -359,7 +363,7 @@ namespace polynomial {
                 bool found = false;
                 for (unsigned i = 0; i < m_size; i++) {
                     if (get_var(i) < x) {
-                        CTRACE("poly_bug", !(y != null_var && get_var(i) <= y),
+                        CTRACE(poly_bug, !(y != null_var && get_var(i) <= y),
                                tout << "m: "; display(tout); tout << "\n";
                                tout << "x: " << x << "\n";
                                tout << "y: " << y << "\n";
@@ -375,10 +379,10 @@ namespace polynomial {
             return y;
         }
 
-        void display(std::ostream & out, display_var_proc const & proc = display_var_proc(), bool use_star = false) const {
+        std::ostream& display(std::ostream & out, display_var_proc const & proc = display_var_proc(), bool use_star = false) const {
             if (m_size == 0) {
                 out << "1";
-                return;
+                return out;
             }
             for (unsigned i = 0; i < m_size; i++) {
                 if (i > 0) {
@@ -391,6 +395,7 @@ namespace polynomial {
                 if (degree(i) > 1)
                     out << "^" << degree(i);
             }
+            return out;
         }
 
         void display_smt2(std::ostream & out, display_var_proc const & proc = display_var_proc()) const {
@@ -411,8 +416,8 @@ namespace polynomial {
                         proc(out, x);
                     }
                 }
+                out << ")";
             }
-            out << ")";
         }
 
         bool is_unit() const { return m_size == 0; }
@@ -446,7 +451,7 @@ namespace polynomial {
         }
     };
 
-    inline void swap(monomial * & m1, monomial * & m2) { std::swap(m1, m2); }
+    inline void swap(monomial * & m1, monomial * & m2) noexcept { std::swap(m1, m2); }
 
     typedef chashtable<monomial*, monomial::hash_proc, monomial::eq_proc> monomial_table;
 
@@ -528,7 +533,7 @@ namespace polynomial {
             SASSERT(new_capacity > m_capacity);
             monomial * new_ptr  = allocate(new_capacity);
             new_ptr->m_size = m_ptr->m_size;
-            memcpy(new_ptr->m_powers, m_ptr->m_powers, sizeof(power)*m_ptr->m_size);
+            std::uninitialized_copy(m_ptr->m_powers, m_ptr->m_powers + m_ptr->m_size, new_ptr->m_powers);
             deallocate(m_ptr, m_capacity);
             m_ptr      = new_ptr;
             m_capacity = new_capacity;
@@ -548,8 +553,7 @@ namespace polynomial {
                 increase_capacity(sz * 2);
             SASSERT(sz < m_capacity);
             m_ptr->m_size = sz;
-            if (sz == 0) return;
-            memcpy(m_ptr->m_powers, pws, sizeof(power) * sz);
+            std::uninitialized_copy(pws, pws + sz, m_ptr->m_powers);
         }
 
         void reset() {
@@ -681,7 +685,7 @@ namespace polynomial {
         var m_min;
         lex_lt2(var m):m_min(m) {}
         bool operator()(monomial * m1, monomial * m2) const {
-            TRACE("lex_bug", tout << "min: x" << m_min << "\n"; m1->display(tout); tout << "\n"; m2->display(tout); tout << "\n";);
+            TRACE(lex_bug, tout << "min: x" << m_min << "\n"; m1->display(tout); tout << "\n"; m2->display(tout); tout << "\n";);
             return lex_compare2(m1, m2, m_min) < 0;
         }
     };
@@ -793,12 +797,16 @@ namespace polynomial {
 
         ~monomial_manager() {
             dec_ref(m_unit);
-            CTRACE("polynomial", !m_monomials.empty(),
-                   tout << "monomials leaked\n";
+            CTRACE(polynomial, !m_monomials.empty(),
+                   tout << "monomials leaked (can happen during cancelation)\n";
                    for (auto * m : m_monomials) {
-                       m->display(tout); tout << "\n";
+                       m->display(tout << m->id() << " " << m->ref_count() << " ") << "\n";
                    });
-            SASSERT(m_monomials.empty());
+            for (monomial* m : m_monomials) {
+                unsigned obj_sz = monomial::get_obj_size(m->size());
+                m_allocator->deallocate(obj_sz, m);                
+            }
+            m_monomials.reset();
             if (m_own_allocator)
                 dealloc(m_allocator);
         }
@@ -913,7 +921,7 @@ namespace polynomial {
                 else
                     m_powers_tmp.push_back(power(x, 1));
             }
-            return mk_monomial(m_powers_tmp.size(), m_powers_tmp.c_ptr());
+            return mk_monomial(m_powers_tmp.size(), m_powers_tmp.data());
         }
 
         monomial * mul(unsigned sz1, power const * pws1, unsigned sz2, power const * pws2) {
@@ -957,14 +965,14 @@ namespace polynomial {
                 j++;
             }
             product_tmp.set_size(j);
-            TRACE("monomial_mul_bug",
+            TRACE(monomial_mul_bug,
                   tout << "before mk_monomial\n";
                   tout << "pws1: "; for (unsigned i = 0; i < sz1; i++) tout << pws1[i] << " "; tout << "\n";
                   tout << "pws2: "; for (unsigned i = 0; i < sz2; i++) tout << pws2[i] << " "; tout << "\n";
                   tout << "product_tmp: "; for (unsigned i = 0; i < product_tmp.size(); i++) tout << product_tmp.get_power(i) << " ";
                   tout << "\n";);
             monomial * r = mk_monomial(product_tmp);
-            TRACE("monomial_mul_bug",
+            TRACE(monomial_mul_bug,
                   tout << "j: " << j << "\n";
                   tout << "r: "; r->display(tout); tout << "\n";
                   tout << "pws1: "; for (unsigned i = 0; i < sz1; i++) tout << pws1[i] << " "; tout << "\n";
@@ -1045,7 +1053,7 @@ namespace polynomial {
             return div_core<false>(m1->size(), m1->get_powers(), m2->size(), m2->get_powers(), m_tmp1);
         }
 
-        bool div(monomial const * m1, monomial const * m2, monomial * & r) {
+        bool div(monomial const * m1, monomial const * m2, monomial_ref & r) {
             if (m1->total_degree() < m2->total_degree())
                 return false;
             if (m1 == m2) {
@@ -1068,12 +1076,12 @@ namespace polynomial {
             g.reserve(std::min(sz1, sz2));
             r1.reserve(sz2); // r1 has at most num_args2 arguments
             r2.reserve(sz1); // r2 has at most num_args1 arguments
-            bool found   = false;
-            unsigned i1  = 0;
-            unsigned i2  = 0;
-            unsigned j1  = 0;
-            unsigned j2  = 0;
-            unsigned j3  = 0;
+            bool found  = false;
+            unsigned i1 = 0;
+            unsigned i2 = 0;
+            unsigned j1 = 0;
+            unsigned j2 = 0;
+            unsigned j3 = 0;
             while (true) {
                 if (i1 == sz1) {
                     if (found) {
@@ -1272,7 +1280,7 @@ namespace polynomial {
             SASSERT(sz == num_vars());
             DEBUG_CODE({
                 // check whether xs is really a permutation
-                svector<bool> found;
+                bool_vector found;
                 found.resize(num_vars(), false);
                 for (unsigned i = 0; i < sz; i++) {
                     SASSERT(xs[i] < num_vars());
@@ -1281,10 +1289,7 @@ namespace polynomial {
                 }
             });
             monomial_table new_table;
-            monomial_table::iterator it  = m_monomials.begin();
-            monomial_table::iterator end = m_monomials.end();
-            for (; it != end; ++it) {
-                monomial * m = *it;
+            for (monomial * m : m_monomials) {
                 m->rename(sz, xs);
                 SASSERT(!new_table.contains(m));
                 new_table.insert(m);
@@ -1331,8 +1336,8 @@ namespace polynomial {
                 buckets[i].reset();
             }
             SASSERT(p.size() == end - start);
-            apply_permutation(p.size(), m_as + start, p.c_ptr());
-            apply_permutation_core(p.size(), m_ms + start, p.c_ptr()); // p is not needed anymore after this command
+            apply_permutation(p.size(), m_as + start, p.data());
+            apply_permutation_core(p.size(), m_ms + start, p.data()); // p is not needed anymore after this command
             i = start;
             while (i < end) {
                 monomial * m = m_ms[i];
@@ -1448,7 +1453,7 @@ namespace polynomial {
             m_lex_sorted = true;
             DEBUG_CODE({
                 for (unsigned i = 0; i < m_size - 1; i++) {
-                    CTRACE("poly_bug", lex_compare(m_ms[i], m_ms[i+1]) <= 0,
+                    CTRACE(poly_bug, lex_compare(m_ms[i], m_ms[i+1]) <= 0,
                            tout << "i: " << i << "\npoly: "; display(tout, nm); tout << "\n";);
                     SASSERT(lex_compare(m_ms[i], m_ms[i+1]) > 0);
                 }
@@ -1514,10 +1519,10 @@ namespace polynomial {
 
         bool is_zero() const { return m_size == 0; }
 
-        void display(std::ostream & out, mpzzp_manager & nm, display_var_proc const & proc = display_var_proc(), bool use_star = false) const {
+        std::ostream& display(std::ostream & out, mpzzp_manager & nm, display_var_proc const & proc = display_var_proc(), bool use_star = false) const {
             if (is_zero()) {
                 out << "0";
-                return;
+                return out;
             }
 
             for (unsigned i = 0; i < m_size; i++) {
@@ -1553,6 +1558,7 @@ namespace polynomial {
                     m(i)->display(out, proc, use_star);
                 }
             }
+            return out;
         }
 
         static void display_num_smt2(std::ostream & out, mpzzp_manager & nm, numeral const & a) {
@@ -1577,12 +1583,18 @@ namespace polynomial {
                 display_num_smt2(out, nm, a_i);
             }
             else if (nm.is_one(a_i)) {
-                m_i->display(out, proc);
+                if (m_i->size() == 1) {
+                    m_i->display_smt2(out, proc);
+                }
+                else {
+                    m_i->display_smt2(out, proc);
+                }
             }
             else {
                 out << "(* ";
                 display_num_smt2(out, nm, a_i);
-                m_i->display(out, proc);
+                out << " ";
+                m_i->display_smt2(out, proc);
                 out << ")";
             }
         }
@@ -1865,7 +1877,7 @@ namespace polynomial {
              if (sz == 0)
                  return false;
              scoped_numeral g(m);
-             m.gcd(as.size(), as.c_ptr(), g);
+             m.gcd(as.size(), as.data(), g);
              if (m.is_one(g))
                  return false;
              SASSERT(m.is_pos(g));
@@ -1883,7 +1895,7 @@ namespace polynomial {
            Invoke add(...), addmul(...) several times, and then invoke mk() to obtain the final polynomial.
         */
         class som_buffer {
-            imp *              m_owner;
+            imp *              m_owner = nullptr;
             monomial2pos       m_m2pos;
             numeral_vector     m_tmp_as;
             monomial_vector    m_tmp_ms;
@@ -1927,8 +1939,6 @@ namespace polynomial {
             }
 
         public:
-            som_buffer():m_owner(nullptr) {}
-
             void reset() {
                 if (empty())
                     return;
@@ -2139,7 +2149,7 @@ namespace polynomial {
 
             polynomial * mk(bool normalize = false) {
                 remove_zeros(normalize);
-                polynomial * p = m_owner->mk_polynomial_core(m_tmp_as.size(), m_tmp_as.c_ptr(), m_tmp_ms.c_ptr());
+                polynomial * p = m_owner->mk_polynomial_core(m_tmp_as.size(), m_tmp_as.data(), m_tmp_ms.data());
                 m_tmp_as.reset();
                 m_tmp_ms.reset();
                 return p;
@@ -2177,10 +2187,16 @@ namespace polynomial {
             }
 
             ~som_buffer_vector() {
+                clear();
+            }
+
+            void clear() {
+                reset();
                 unsigned sz = m_buffers.size();
                 for (unsigned i = 0; i < sz; i++) {
                     dealloc(m_buffers[i]);
                 }
+                m_buffers.reset();
             }
 
             void set_owner(imp * owner) {
@@ -2218,12 +2234,10 @@ namespace polynomial {
            In this buffer, each monomial can be added at most once.
         */
         class cheap_som_buffer {
-            imp *              m_owner;
+            imp *              m_owner = nullptr;
             numeral_vector     m_tmp_as;
             monomial_vector    m_tmp_ms;
         public:
-            cheap_som_buffer():m_owner(nullptr) {}
-
             void set_owner(imp * o) { m_owner = o; }
             bool empty() const { return m_tmp_ms.empty(); }
 
@@ -2293,7 +2307,7 @@ namespace polynomial {
             }
 
             polynomial * mk() {
-                polynomial * new_p = m_owner->mk_polynomial_core(m_tmp_as.size(), m_tmp_as.c_ptr(), m_tmp_ms.c_ptr());
+                polynomial * new_p = m_owner->mk_polynomial_core(m_tmp_as.size(), m_tmp_as.data(), m_tmp_ms.data());
                 m_tmp_as.reset();
                 m_tmp_ms.reset();
                 return new_p;
@@ -2353,18 +2367,14 @@ namespace polynomial {
             m_manager.del(m_zero_numeral);
             m_mgcd_iterpolators.flush();
             m_mgcd_skeletons.reset();
-            DEBUG_CODE({
-                TRACE("polynomial",
-                      tout << "leaked polynomials\n";
-                      for (unsigned i = 0; i < m_polynomials.size(); i++) {
-                          if (m_polynomials[i] != 0) {
-                              m_polynomials[i]->display(tout, m_manager);
-                              tout << "\n";
-                          }
-                      });
-                m_polynomials.reset();
-            });
+            CTRACE(polynomial, !m_polynomials.empty(), 
+                   tout << "leaked polynomials\n";
+                   for (auto* p : m_polynomials) {
+                       if (p) p->display(tout, m_manager) << "\n";
+                   });
+            m_polynomials.reset();
             SASSERT(m_polynomials.empty());
+            m_iccp_ZpX_buffers.clear();
             m_monomial_manager->dec_ref();
         }
 
@@ -2372,7 +2382,6 @@ namespace polynomial {
             if (!m_limit.inc()) {
                 throw polynomial_exception(Z3_CANCELED_MSG);
             }
-            cooperate("polynomial");
         }
 
         mpzzp_manager & m() const { return const_cast<imp*>(this)->m_manager; }
@@ -2418,7 +2427,7 @@ namespace polynomial {
         }
 
         void del(polynomial * p) {
-            TRACE("polynomial", tout << "deleting: "; p->display(tout, m_manager); tout << "\n";);
+            TRACE(polynomial, tout << "deleting: "; p->display(tout, m_manager); tout << "\n";);
             if (m_del_eh != nullptr) {
                 del_eh * curr = m_del_eh;
                 do {
@@ -2489,6 +2498,141 @@ namespace polynomial {
             SASSERT(m_polynomials[id] == 0);
             m_polynomials[id] = p;
             return p;
+        }
+
+        void gcd_simplify(polynomial_ref& p, manager::ineq_type t) {
+            auto& m = m_manager.m();
+            unsigned sz = p->size();
+            if (sz == 0) 
+                return;
+            unsigned g = 0;
+            for (unsigned i = 0; i < sz; i++) {                
+                if (!m.is_int(p->a(i))) {
+                    gcd_simplify_slow(p, t);
+                    return;
+                }
+                if (t != EQ && is_unit(p->m(i)))
+                    continue;
+                int j = m.get_int(p->a(i));
+                if (j == INT_MIN) {
+                    gcd_simplify_slow(p, t);
+                    return;
+                }
+                if (j == 1 || j == -1)
+                    return;
+                g = u_gcd(abs(j), g);
+                if (g == 1) 
+                    return;
+            }
+            scoped_mpz gg(m);
+            m.set(gg, g);
+            apply_gcd_simplify(gg, p, t);            
+        }
+
+        void apply_gcd_simplify(mpz & g, polynomial_ref& p, manager::ineq_type t) {
+           
+            auto& m = m_manager.m();
+
+#if 0
+            m.display(verbose_stream() << "gcd ", g);
+            p->display(verbose_stream() << "\n", m_manager, false);
+            char const* tt = "";
+            switch (t) {
+            case ineq_type::GT: tt = ">"; break;
+            case ineq_type::LT: tt = "<"; break;
+            case ineq_type::EQ: tt = "="; break;
+            }
+            verbose_stream() << " " << tt << " 0\n ->\n";
+#endif
+            scoped_mpz r(m);
+            unsigned sz = p->size();
+            m_som_buffer.reset();
+            for (unsigned i = 0; i < sz; ++i) {
+                if (t != EQ && is_unit(p->m(i))) {
+                    scoped_mpz one(m);
+                    m.set(one, 1);
+                    if (t == GT) {
+                        // p - 2 - 1 >= 0
+                        // p div 2 + floor((-2 - 1 ) / 2) >= 0
+                        // p div 2 + floor(-3 / 2) >= 0
+                        // p div 2 - 2 >= 0
+                        // p div 2 - 1 > 0
+                        // 
+                        // p + k > 0
+                        // p + k - 1 >= 0
+                        // p div g + (k - 1) div g >= 0
+                        // p div g + (k - 1) div g + 1 > 0
+                        m.sub(p->a(i), one, r);
+                        bool is_neg = m.is_neg(r);
+                        if (is_neg) {
+                            m.neg(r);
+                            m.add(r, g, r);
+                            m.sub(r, one, r);
+                            m.div_gcd(r, g, r);
+                            m.neg(r);
+                        }
+                        else {
+                            m.div_gcd(r, g, r);
+                        }
+                        m.add(r, one, r);
+                    }
+                    else {
+                        // p + k < 0 
+                        // p + k + 1 <= 0
+                        // p div g + (k + 1 + g - 1) div g <= 0
+                        // p div g + (k + 1 + g - 1) div g - 1 < 0
+
+                        m.add(p->a(i), one, r);
+                        bool is_neg = m.is_neg(r);
+
+                        if (is_neg) {
+                            // p - k <= 0
+                            // p <= k
+                            // p div g <= k div g
+                            // p div g - k div g <= 0
+                            // p div g - k div g - 1 < 0
+                            m.neg(r);
+                            m.div_gcd(r, g, r);
+                            m.neg(r);
+                            m.sub(r, one, r);
+                        }
+                        else {
+                            m.div_gcd(p->a(i), g, r);
+                            m.add(p->a(i), g, r);
+                            m.div_gcd(r, g, r);
+                            m.sub(r, one, r);
+                        }
+
+                    }
+                }
+                else {
+                    m.div_gcd(p->a(i), g, r);                    
+                }
+                if (!m.is_zero(r))
+                    m_som_buffer.add(r, p->m(i));
+            }
+            p = m_som_buffer.mk();
+            
+            // p->display(verbose_stream(), m_manager, false);
+            // verbose_stream() << " " << tt << " 0\n";
+        }
+
+        void gcd_simplify_slow(polynomial_ref& p, manager::ineq_type t) {
+            auto& m = m_manager.m();
+            unsigned sz = p->size();
+            scoped_mpz g(m);
+            m.set(g, 0);
+            for (unsigned i = 0; i < sz; i++) {
+                auto const& a = p->a(i);
+                if (m.is_one(a) || m.is_minus_one(a))
+                    return;
+                if (t != EQ && is_unit(p->m(i)))
+                    continue;
+                m.gcd(a, g, g);
+                if (m.is_one(g))
+                    return;
+            }
+            apply_gcd_simplify(g, p, t);
         }
 
         polynomial * mk_zero() {
@@ -2574,7 +2718,7 @@ namespace polynomial {
 
         polynomial * mk_polynomial(unsigned sz, rational const * as, monomial * const * ms) {
             rational2numeral(sz, as);
-            polynomial * p = mk_polynomial(sz, m_rat2numeral.c_ptr(), ms);
+            polynomial * p = mk_polynomial(sz, m_rat2numeral.data(), ms);
             reset_tmp_as2();
             return p;
         }
@@ -2596,7 +2740,7 @@ namespace polynomial {
         polynomial * mk_univariate(var x, unsigned n, rational const * as) {
             SASSERT(is_valid(x));
             rational2numeral(n+1, as);
-            polynomial * p = mk_univariate(x, n, m_rat2numeral.c_ptr());
+            polynomial * p = mk_univariate(x, n, m_rat2numeral.data());
             reset_tmp_as2();
             return p;
         }
@@ -2616,7 +2760,10 @@ namespace polynomial {
                 swap(m_tmp_linear_as.back(), c);
                 m_tmp_linear_ms.push_back(mk_unit());
             }
-            polynomial * p = mk_polynomial(m_tmp_linear_as.size(), m_tmp_linear_as.c_ptr(), m_tmp_linear_ms.c_ptr());
+            polynomial * p = mk_polynomial(m_tmp_linear_as.size(), m_tmp_linear_as.data(), m_tmp_linear_ms.data());
+            for (auto& a : m_tmp_linear_as) {
+                m_manager.del(a);
+            }
             m_tmp_linear_as.reset();
             m_tmp_linear_ms.reset();
             return p;
@@ -2627,7 +2774,7 @@ namespace polynomial {
             rational2numeral(sz, as);
             numeral tmp_c;
             m_manager.set(tmp_c, c.to_mpq().numerator());
-            polynomial * p = mk_linear(sz, m_rat2numeral.c_ptr(), xs, tmp_c);
+            polynomial * p = mk_linear(sz, m_rat2numeral.data(), xs, tmp_c);
             SASSERT(m_manager.is_zero(tmp_c));
             reset_tmp_as2();
             return p;
@@ -2642,7 +2789,7 @@ namespace polynomial {
             return mm().div(m1, m2);
         }
 
-        bool div(monomial const * m1, monomial const * m2, monomial * & r) {
+        bool div(monomial const * m1, monomial const * m2, monomial_ref & r) {
             return mm().div(m1, m2, r);
         }
 
@@ -2830,7 +2977,7 @@ namespace polynomial {
                \brief Add a new datapoint
             */
             void add(numeral const & input, polynomial const * output) {
-                TRACE("newton", tout << m().to_string(input) << " -> "; output->display(tout, m()); tout << "\n";);
+                TRACE(newton, tout << m().to_string(input) << " -> "; output->display(tout, m()); tout << "\n";);
                 SASSERT(m().modular());
                 unsigned sz = num_sample_points();
                 if (sz > 0) {
@@ -2848,7 +2995,7 @@ namespace polynomial {
                     m().inv(product);
                     m_inputs.push_back(input);
                     m_invs.push_back(product);
-                    TRACE("newton", tout << "invs[" << k << "]: " << product << "\n";);
+                    TRACE(newton, tout << "invs[" << k << "]: " << product << "\n";);
                     SASSERT(m().eq(m_inputs[k], input));
                     // Compute newton's coefficient
                     polynomial_ref temp(pm.m_wrapper);
@@ -2868,7 +3015,7 @@ namespace polynomial {
                     aux_poly = pm.mul(m_invs[sz], aux_poly);
                     SASSERT(pm.is_p_normalized(aux_poly));
                     m_vs.push_back(aux_poly);
-                    TRACE("newton", tout << "vs[" << k << "]: " << aux_poly << "\n";);
+                    TRACE(newton, tout << "vs[" << k << "]: " << aux_poly << "\n";);
                 }
                 else {
                     m_inputs.push_back(input);
@@ -2887,18 +3034,18 @@ namespace polynomial {
                 u = m_vs.get(d);
                 scoped_numeral c(m());
                 for (int k = d - 1; k >= 0; k--) {
-                    TRACE("newton", tout << "u: " << u << "\n";);
+                    TRACE(newton, tout << "u: " << u << "\n";);
                     // create polynomial (x - inputs[k])
                     m().set(c, m_inputs[k]);
                     m().neg(c);
                     numeral one(1);
                     aux_poly = pm.mk_linear(1, &one, &x, c);
-                    TRACE("newton", tout << "(x - inputs[k]): " << aux_poly << "\n";);
+                    TRACE(newton, tout << "(x - inputs[k]): " << aux_poly << "\n";);
                     // u <- u * (x - inputs[k]) + vs[k]
                     aux_poly = pm.mul(u, aux_poly);
                     u        = pm.add(aux_poly, m_vs.get(k));
                 }
-                TRACE("newton", tout << "result u: " << u << "\n";);
+                TRACE(newton, tout << "result u: " << u << "\n";);
                 r = u;
             }
         };
@@ -2921,11 +3068,9 @@ namespace polynomial {
         }
 
         class newton_interpolator_vector {
-            imp *                           m_imp;
+            imp *                           m_imp = nullptr;
             ptr_vector<newton_interpolator> m_data;
         public:
-            newton_interpolator_vector():m_imp(nullptr) {}
-
             ~newton_interpolator_vector() {
                 flush();
             }
@@ -3009,7 +3154,7 @@ namespace polynomial {
                     m_orig_monomials.push_back(orig_m);
                     m_powers.push_back(k);
                 }
-                TRACE("skeleton",
+                TRACE(skeleton,
                       tout << "x: x" << m_x << "\n";
                       tout << "max: " << m_max_powers << "\n";
                       tout << "p: "; p->display(tout, pm.m()); tout << "\n";
@@ -3154,21 +3299,21 @@ namespace polynomial {
                             cs.push_back(aux);
                         }
                         unsigned output_idx = e.m_first_power_idx + i;
-                        TRACE("sparse_interpolator", tout << "adding new equation:\n";
+                        TRACE(sparse_interpolator, tout << "adding new equation:\n";
                               for (unsigned i = 0; i < num_pws; i++) {
                                   tout << m.to_string(cs[i]) << " ";
                               }
                               tout << "\n";);
-                        solver.add(i, cs.c_ptr(), m_outputs[output_idx]);
+                        solver.add(i, cs.data(), m_outputs[output_idx]);
                     }
-                    TRACE("sparse_interpolator",
+                    TRACE(sparse_interpolator,
                           tout << "find coefficients of:\n";
                           for (unsigned i = 0; i < num_pws; i++) {
                               m_skeleton->ith_orig_monomial(e, i)->display(tout); tout << "\n";
                           }
                           tout << "system of equations:\n";
                           solver.display(tout););
-                    if (!solver.solve(new_as.c_ptr()))
+                    if (!solver.solve(new_as.data()))
                         return false;
                     for (unsigned i = 0; i < num_pws; i++) {
                         if (!m.is_zero(new_as[i])) {
@@ -3177,15 +3322,22 @@ namespace polynomial {
                         }
                     }
                 }
-                r = m_skeleton->pm.mk_polynomial(as.size(), as.c_ptr(), mons.c_ptr());
+                r = m_skeleton->pm.mk_polynomial(as.size(), as.data(), mons.data());
                 return true;
             }
         };
 
-        svector<bool>  m_found_vars;
-        void vars(polynomial const * p, var_vector & xs) {
-            xs.reset();
+        bool_vector  m_found_vars;
+        void begin_vars_incremental() {
             m_found_vars.reserve(num_vars(), false);
+        }
+        void end_vars_incremental(var_vector& xs) {
+            // reset m_found_vars
+            unsigned sz = xs.size();
+            for (unsigned i = 0; i < sz; i++)
+                m_found_vars[xs[i]] = false;
+        }
+        void vars(polynomial const * p, var_vector & xs) {
             unsigned sz = p->size();
             for (unsigned i = 0; i < sz; i++) {
                 monomial * m = p->m(i);
@@ -3198,10 +3350,6 @@ namespace polynomial {
                     }
                 }
             }
-            // reset m_found_vars
-            sz = xs.size();
-            for (unsigned i = 0; i < sz; i++)
-                m_found_vars[xs[i]] = false;
         }
 
         typedef sbuffer<power, 32>    power_buffer;
@@ -3264,7 +3412,7 @@ namespace polynomial {
         polynomial * coeff(polynomial const * p, var x, unsigned k) {
             SASSERT(is_valid(x));
             SASSERT(m_cheap_som_buffer.empty());
-            TRACE("coeff_bug", tout << "p: "; p->display(tout, m_manager); tout << "\nx: " << x << ", k: " << k << "\n";);
+            TRACE(coeff_bug, tout << "p: "; p->display(tout, m_manager); tout << "\nx: " << x << ", k: " << k << "\n";);
             unsigned sz = p->size();
             for (unsigned i = 0; i < sz; i++) {
                 monomial * m = p->m(i);
@@ -3451,7 +3599,7 @@ namespace polynomial {
            variable x.
         */
         void iccp(polynomial const * p, var x, numeral & i, polynomial_ref & c, polynomial_ref & pp) {
-            TRACE("polynomial", tout << "iccp x" << x << "\n"; p->display(tout, m_manager); tout << "\n";);
+            TRACE(polynomial, tout << "iccp x" << x << "\n"; p->display(tout, m_manager); tout << "\n";);
             if (is_zero(p)) {
                 m_manager.set(i, 0);
                 c  = mk_one();
@@ -3490,7 +3638,7 @@ namespace polynomial {
             for (unsigned j = 0; j < sz; j++) {
                 monomial * m = p->m(j);
                 unsigned   k = m->degree_of(x);
-                TRACE("polynomial", tout << "degree of x" << x << " at "; m->display(tout); tout << " is " << k << "\n";);
+                TRACE(polynomial, tout << "degree of x" << x << " at "; m->display(tout); tout << " is " << k << "\n";);
                 if (iccp_filter[k] == 0)
                     iccp_powers.push_back(k);
                 if (m->size() == (k > 0 ? 1 : 0))
@@ -3510,7 +3658,7 @@ namespace polynomial {
             }
             // Extract integer content
             ic(p, i, pp);
-            TRACE("polynomial", tout << "p: "; p->display(tout, m_manager); tout << "\ni: " << m_manager.to_string(i) << "\npp: " << pp << "\n";);
+            TRACE(polynomial, tout << "p: "; p->display(tout, m_manager); tout << "\ni: " << m_manager.to_string(i) << "\npp: " << pp << "\n";);
             // Compute c using the gcd of coeffs of x^k for k's in iccp_powers
             polynomial_ref ci(pm());
             c = coeff(pp, x, iccp_powers[0]);
@@ -3525,7 +3673,7 @@ namespace polynomial {
             SASSERT(!is_const(c));
             // make sure the sign of the leading monomial is positive
             flip_sign_if_lm_neg(c);
-            TRACE("polynomial", tout << "pp: " << pp << "\nc: " << c << "\n";);
+            TRACE(polynomial, tout << "pp: " << pp << "\nc: " << c << "\n";);
             pp = exact_div(pp, c);
         }
 
@@ -3553,7 +3701,7 @@ namespace polynomial {
         }
 
         void gcd_prs(polynomial const * u, polynomial const * v, var x, polynomial_ref & r) {
-            TRACE("polynomial_gcd", tout << "gcd prs with x" << x << " for\nu: ";
+            TRACE(polynomial_gcd, tout << "gcd prs with x" << x << " for\nu: ";
                   u->display(tout, m_manager); tout << "\nv: "; v->display(tout, m_manager); tout << "\n";);
             if (degree(u, x) < degree(v, x))
                 std::swap(u, v);
@@ -3569,7 +3717,7 @@ namespace polynomial {
 
             gcd(c_u, c_v, d_r);
             m_manager.gcd(i_u, i_v, d_a);
-            TRACE("polynomial_gcd_detail",
+            TRACE(polynomial_gcd_detail,
                   tout << "After GCD of the content\n";
                   tout << "u: "; u->display(tout, m_manager); tout << "\n";
                   tout << "v: "; v->display(tout, m_manager); tout << "\n";
@@ -3586,22 +3734,23 @@ namespace polynomial {
 
             unsigned counter = 0;
             while (true) {
+                (void)counter;
                 SASSERT(degree(pp_u, x) >= degree(pp_v, x));
                 unsigned delta = degree(pp_u, x) - degree(pp_v, x);
-                TRACE("polynomial_gcd_detail",
+                TRACE(polynomial_gcd_detail,
                       tout << "iteration: " << counter << "\n";
                       tout << "gcd loop\npp_u: " << pp_u << "\npp_v: " << pp_v << "\ndelta: " << delta << "\n";);
                 counter++;
                 exact_pseudo_remainder(pp_u, pp_v, x, rem);
                 if (is_zero(rem)) {
-                    TRACE("polynomial", tout << "rem is zero...\npp_v: " << pp_v << "\n";);
+                    TRACE(polynomial, tout << "rem is zero...\npp_v: " << pp_v << "\n";);
                     flip_sign_if_lm_neg(pp_v);
                     r = pp(pp_v, x);
                     r = mul(d_a, d_r, r);
                     return;
                 }
                 if (is_const(rem)) {
-                    TRACE("polynomial", tout << "rem is a constant: " << rem << "\nr: " << d_r << "\nd_a: " << d_a << "\n";);
+                    TRACE(polynomial, tout << "rem is a constant: " << rem << "\nr: " << d_r << "\nd_a: " << d_a << "\n";);
                     r = mul(d_a, d_r);
                     return;
                 }
@@ -3638,7 +3787,7 @@ namespace polynomial {
         // TODO: implement euclid algorithm when m_manager in Zp mode
         void euclid_gcd(polynomial const * u, polynomial const * v, polynomial_ref & r) {
             SASSERT(m().modular());
-            CTRACE("mgcd", !is_univariate(u) || !is_univariate(v),
+            CTRACE(mgcd, !is_univariate(u) || !is_univariate(v),
                    tout << "euclid_gcd, polynomials are not univariate\n"; u->display(tout, m()); tout << "\n"; v->display(tout, m()); tout << "\n";);
             SASSERT(is_univariate(u));
             SASSERT(is_univariate(v));
@@ -3675,7 +3824,7 @@ namespace polynomial {
         void CRA_combine_images(polynomial const * C1, scoped_numeral const & b1, polynomial const * C2, scoped_numeral & b2, polynomial_ref & r) {
             lex_sort(C1);
             lex_sort(C2);
-            TRACE("CRA", tout << "C1: "; C1->display(tout, m()); tout << "\nC2: "; C2->display(tout, m()); tout << "\n";);
+            TRACE(CRA, tout << "C1: "; C1->display(tout, m()); tout << "\nC2: "; C2->display(tout, m()); tout << "\n";);
             SASSERT(m_cheap_som_buffer.empty());
             SASSERT(!m().m().is_even(b1));
             SASSERT(!m().m().is_even(b2));
@@ -3685,18 +3834,18 @@ namespace polynomial {
             scoped_numeral g(m());
             m().gcd(b1, b2, inv1, inv2, g);
             SASSERT(m().is_one(g));
-            TRACE("CRA", tout << "b1: " << b1 << ", b2: " << b2 << ", inv1: " << inv1 << ", inv2: " << inv2 << "\n";);
+            TRACE(CRA, tout << "b1: " << b1 << ", b2: " << b2 << ", inv1: " << inv1 << ", inv2: " << inv2 << "\n";);
             // b1*inv1 + b2.inv2 = 1
             // inv1 is the inverse of b1 mod b2
             // inv2 is the inverse of b2 mod b1
             m().m().mod(inv1, b2, inv1);
             m().m().mod(inv2, b1, inv2);
-            TRACE("CRA", tout << "inv1: " << inv1 << ", inv2: " << inv2 << "\n";);
+            TRACE(CRA, tout << "inv1: " << inv1 << ", inv2: " << inv2 << "\n";);
             scoped_numeral a1(m());
             scoped_numeral a2(m());
             m().mul(b2, inv2, a1); // a1 is the multiplicator for coefficients of C1
             m().mul(b1, inv1, a2); // a2 is the multiplicator for coefficients of C2
-            TRACE("CRA", tout << "a1: " << a1 << ", a2: " << a2 << "\n";);
+            TRACE(CRA, tout << "a1: " << a1 << ", a2: " << a2 << "\n";);
             // new bound
             scoped_numeral new_bound(m());
             m().mul(b1, b2, new_bound);
@@ -3706,7 +3855,7 @@ namespace polynomial {
             m().div(new_bound, 2, upper);
             m().set(lower, upper);
             m().neg(lower);
-            TRACE("CRA", tout << "lower: " << lower << ", upper: " << upper << "\n";);
+            TRACE(CRA, tout << "lower: " << lower << ", upper: " << upper << "\n";);
 
             #define ADD(A1, A2, M) {                    \
                 m().mul(A1, a1, tmp1);                  \
@@ -3726,7 +3875,7 @@ namespace polynomial {
             while (true) {
                 if (i1 == sz1) {
                     while (i2 < sz2) {
-                        TRACE("CRA", tout << "adding C2 rest\n";);
+                        TRACE(CRA, tout << "adding C2 rest\n";);
                         ADD(zero, C2->a(i2), C2->m(i2));
                         i2++;
                     }
@@ -3734,7 +3883,7 @@ namespace polynomial {
                 }
                 if (i2 == sz2) {
                     while (i1 < sz1) {
-                        TRACE("CRA", tout << "adding C1 rest\n";);
+                        TRACE(CRA, tout << "adding C1 rest\n";);
                         ADD(C1->a(i1), zero, C1->m(i1));
                         i1++;
                     }
@@ -3745,19 +3894,19 @@ namespace polynomial {
                 int s = lex_compare(m1, m2);
                 if (s == 0) {
                     ADD(C1->a(i1), C2->a(i2), m1);
-                    TRACE("CRA",
+                    TRACE(CRA,
                           tout << "C1->a(i1): " << m().to_string(C1->a(i1)) << ", C2->a(i2): " << m().to_string(C2->a(i2)) << ", new_a: " << new_a << "\n";
                           tout << "tmp1: " << tmp1 << ", tmp2: " << tmp2 << ", tmp3: " << tmp3 << "\n";);
                     i1++;
                     i2++;
                 }
                 else if (s > 0) {
-                    TRACE("CRA", tout << "C1 mon biggerr, adding it...\n";);
+                    TRACE(CRA, tout << "C1 mon biggerr, adding it...\n";);
                     ADD(C1->a(i1), zero, m1);
                     i1++;
                 }
                 else {
-                    TRACE("CRA", tout << "C2 mon bigger, adding it...\n";);
+                    TRACE(CRA, tout << "C2 mon bigger, adding it...\n";);
                     ADD(zero, C2->a(i2), m2);
                     i2++;
                 }
@@ -3767,7 +3916,7 @@ namespace polynomial {
         }
 
         void uni_mod_gcd(polynomial const * u, polynomial const * v, polynomial_ref & r) {
-            TRACE("mgcd", tout << "univ_modular_gcd\nu: "; u->display(tout, m_manager); tout << "\nv: "; v->display(tout, m_manager); tout << "\n";);
+            TRACE(mgcd, tout << "univ_modular_gcd\nu: "; u->display(tout, m_manager); tout << "\nv: "; v->display(tout, m_manager); tout << "\n";);
             SASSERT(!m().modular());
             SASSERT(is_univariate(u));
             SASSERT(!is_const(u) && !is_const(v));
@@ -3802,17 +3951,17 @@ namespace polynomial {
             scoped_numeral p(m());
             for (unsigned i = 0; i < NUM_BIG_PRIMES; i++) {
                 m().set(p, g_big_primes[i]);
-                TRACE("mgcd", tout << "trying prime: " << p << "\n";);
+                TRACE(mgcd, tout << "trying prime: " << p << "\n";);
                 {
                     scoped_set_zp setZp(m_wrapper, p);
                     u_Zp = normalize(pp_u);
                     v_Zp = normalize(pp_v);
                     if (degree(u_Zp, x) < d_u) {
-                        TRACE("mgcd", tout << "bad prime, leading coefficient vanished\n";);
+                        TRACE(mgcd, tout << "bad prime, leading coefficient vanished\n";);
                         continue; // bad prime
                     }
                     if (degree(v_Zp, x) < d_v) {
-                        TRACE("mgcd", tout << "bad prime, leading coefficient vanished\n";);
+                        TRACE(mgcd, tout << "bad prime, leading coefficient vanished\n";);
                         continue; // bad prime
                     }
                     euclid_gcd(u_Zp, v_Zp, q);
@@ -3822,9 +3971,9 @@ namespace polynomial {
                     m().set(c, lc_g);
                     q = mul(c, q);
                 }
-                TRACE("mgcd", tout << "new q:\n" << q << "\n";);
+                TRACE(mgcd, tout << "new q:\n" << q << "\n";);
                 if (is_const(q)) {
-                    TRACE("mgcd", tout << "done, modular gcd is one\n";);
+                    TRACE(mgcd, tout << "done, modular gcd is one\n";);
                     if (m().is_one(d_a))
                         r = q; // GCD is one
                     else
@@ -3838,26 +3987,26 @@ namespace polynomial {
                 else {
                     if (degree(q, x) < degree(C_star, x)) {
                         // discard accumulated image, it was affected by unlucky primes
-                        TRACE("mgcd", tout << "discarding image\n";);
+                        TRACE(mgcd, tout << "discarding image\n";);
                         C_star = q;
                         m().set(bound, p);
                     }
                     else {
                         CRA_combine_images(q, p, C_star, bound, C_star);
-                        TRACE("mgcd", tout << "new combined:\n" << C_star << "\n";);
+                        TRACE(mgcd, tout << "new combined:\n" << C_star << "\n";);
                     }
                 }
                 candidate = pp(C_star, x);
-                TRACE("mgcd", tout << "candidate:\n" << candidate << "\n";);
+                TRACE(mgcd, tout << "candidate:\n" << candidate << "\n";);
                 scoped_numeral lc_candidate(m());
                 lc_candidate = univ_coeff(candidate, degree(candidate, x));
                 if (m().divides(lc_candidate, lc_g) &&
                     divides(candidate, pp_u) &&
                     divides(candidate, pp_v)) {
-                    TRACE("mgcd", tout << "found GCD\n";);
+                    TRACE(mgcd, tout << "found GCD\n";);
                     r = mul(d_a, candidate);
                     flip_sign_if_lm_neg(r);
-                    TRACE("mgcd", tout << "r: " << r << "\n";);
+                    TRACE(mgcd, tout << "r: " << r << "\n";);
                     return;
                 }
             }
@@ -3875,16 +4024,16 @@ namespace polynomial {
         som_buffer_vector m_iccp_ZpX_buffers;
         void iccp_ZpX(polynomial const * p, var x, numeral & ci, polynomial_ref & c, polynomial_ref & pp) {
             SASSERT(m().modular());
-            TRACE("mgcd_detail", tout << "iccp_ZpX, p: "; p->display(tout, m()); tout << "\nvar x" << x << "\n";);
+            TRACE(mgcd_detail, tout << "iccp_ZpX, p: "; p->display(tout, m()); tout << "\nvar x" << x << "\n";);
             if (is_zero(p)) {
-                TRACE("mgcd_detail", tout << "iccp_ZpX, p is zero\n";);
+                TRACE(mgcd_detail, tout << "iccp_ZpX, p is zero\n";);
                 m_manager.set(ci, 0);
                 c  = mk_one();
                 pp = const_cast<polynomial*>(p);
                 return;
             }
             if (is_const(p)) {
-                TRACE("mgcd_detail", tout << "iccp_ZpX, p is constant\n";);
+                TRACE(mgcd_detail, tout << "iccp_ZpX, p is constant\n";);
                 m_manager.set(ci, p->a(0));
                 c  = mk_one();
                 pp = mk_one();
@@ -3892,7 +4041,7 @@ namespace polynomial {
             }
             unsigned d = degree(p, x);
             if (d == 0) {
-                TRACE("mgcd_detail", tout << "iccp_ZpX, degree(p, x) == 0\n";);
+                TRACE(mgcd_detail, tout << "iccp_ZpX, degree(p, x) == 0\n";);
                 ic(p, ci, pp);
                 c = mk_one();
                 return;
@@ -3919,7 +4068,7 @@ namespace polynomial {
                 SASSERT(no_x_ms.empty());
                 // nothing was marked.
                 // divide by x^min_degree
-                TRACE("mgcd_detail", tout << "iccp_ZpX, all monomials contain x" << x << ", dividing by x" << x << "^" << min_degree << "\n";);
+                TRACE(mgcd_detail, tout << "iccp_ZpX, all monomials contain x" << x << ", dividing by x" << x << "^" << min_degree << "\n";);
                 polynomial_ref xmin(m_wrapper);
                 polynomial_ref new_p(m_wrapper);
                 xmin  = mk_polynomial(x, min_degree);
@@ -3951,7 +4100,7 @@ namespace polynomial {
                 // reset remaining marks
                 for (unsigned i = 0; i < num_marked; i++)
                     m_m2pos.reset(no_x_ms[i]);
-                TRACE("mgcd_detail", tout << "iccp_ZpX, cheap case... invoking ic\n";);
+                TRACE(mgcd_detail, tout << "iccp_ZpX, cheap case... invoking ic\n";);
                 ic(p, ci, pp);
                 c  = mk_one();
                 return;
@@ -3999,7 +4148,7 @@ namespace polynomial {
                     break;
             }
             if (!is_const(g)) {
-                CTRACE("content_bug", !divides(g, pp),
+                CTRACE(content_bug, !divides(g, pp),
                        tout << "GF(" << m().m().to_string(m().p()) << ")\n";
                        tout << "pp: "; pp->display(tout, m()); tout << "\n"; tout << "var: x" << x << "\n";
                        tout << "content: " << g << "\n";);
@@ -4039,7 +4188,7 @@ namespace polynomial {
                 }
             }
             SASSERT(!m_som_buffer.empty());
-            TRACE("mgcd_detail", tout << "maximal monomial: "; max_m->display(tout); tout << "\n";);
+            TRACE(mgcd_detail, tout << "maximal monomial: "; max_m->display(tout); tout << "\n";);
             return m_som_buffer.mk();
         }
 
@@ -4052,8 +4201,8 @@ namespace polynomial {
 
         // select a new random value in GF(p) that is not in vals, and store it in r
         void peek_fresh(scoped_numeral_vector const & vals, unsigned p, scoped_numeral & r) {
-            SASSERT(vals.size() < p); // otherwise we cant keep the fresh value
-            unsigned sz = vals.size();
+            SASSERT(vals.size() < p); // otherwise we can't keep the fresh value
+            auto sz = vals.size();
             while (true) {
                 m().set(r, rand() % p);
                 // check if fresh value...
@@ -4075,14 +4224,14 @@ namespace polynomial {
         // Auxiliary recursive function used in multivariate modular GCD
         void mod_gcd_rec(polynomial const * u, polynomial const * v, unsigned p,
                          unsigned idx, var_buffer const & vars, polynomial_ref & r) {
-            TRACE("mgcd", tout << "mod_gcd_rec\nu: "; u->display(tout, m_manager, true); tout << "\nv: "; v->display(tout, m_manager, true); tout << "\n";);
+            TRACE(mgcd, tout << "mod_gcd_rec\nu: "; u->display(tout, m_manager, true); tout << "\nv: "; v->display(tout, m_manager, true); tout << "\n";);
             unsigned num_vars = vars.size();
             SASSERT(num_vars > 0);
             if (idx == num_vars - 1) {
                 SASSERT(is_univariate(u));
                 SASSERT(is_univariate(v));
                 euclid_gcd(u, v, r);
-                TRACE("mgcd", tout << "mod_gcd_rec result: "; r->display(tout, m_manager, true); tout << "\n";);
+                TRACE(mgcd, tout << "mod_gcd_rec result: "; r->display(tout, m_manager, true); tout << "\n";);
                 return;
             }
 
@@ -4097,7 +4246,7 @@ namespace polynomial {
             scoped_numeral ci_g(m());
             polynomial_ref c_g(m_wrapper);
             polynomial_ref lc_g(m_wrapper);
-            TRACE("mgcd_detail",
+            TRACE(mgcd_detail,
                   tout << "idx: " << idx << "\n";
                   tout << "x" << x << "\n";
                   tout << "pp_u = "; pp_u->display(tout, m_manager, true); tout << "\n";
@@ -4111,7 +4260,7 @@ namespace polynomial {
             m().gcd(ci_u, ci_v, ci_g);
             euclid_gcd(c_u, c_v, c_g);
             euclid_gcd(lc_u, lc_v, lc_g);
-            TRACE("mgcd_detail",
+            TRACE(mgcd_detail,
                   tout << "c_g = "; c_g->display(tout, m_manager, true); tout << "\n";
                   tout << "lc_g = "; lc_g->display(tout, m_manager, true); tout << "\n";
                   tout << "ci_g = " << ci_g << "\n";);
@@ -4131,6 +4280,7 @@ namespace polynomial {
             unsigned counter   = 0;
 
             for (;; counter++) {
+                (void) counter;
                 while (true) {
                     peek_fresh(interpolator.inputs(), p, val);
                     // the selected value must satisfy lc_g(val) != 0
@@ -4138,7 +4288,7 @@ namespace polynomial {
                     if (!m().is_zero(lc_g_val))
                         break;
                 }
-                TRACE("mgcd", tout << "x" << x << " -> " << val << "\n";);
+                TRACE(mgcd, tout << "x" << x << " -> " << val << "\n";);
                 u1 = substitute(pp_u, 1, &x, &(val.get()));
                 v1 = substitute(pp_v, 1, &x, &(val.get()));
                 mod_gcd_rec(u1, v1, p, idx+1, vars, q);
@@ -4146,10 +4296,10 @@ namespace polynomial {
                 q = mul(lc_g_val, q);
                 var q_var      = max_var(q);
                 unsigned deg_q = q_var == null_var ? 0 : degree(q, q_var);
-                TRACE("mgcd_detail", tout << "counter: " << counter << "\nidx: " << idx << "\nq: " << q << "\ndeg_q: " << deg_q << "\nmin_deg_q: " <<
+                TRACE(mgcd_detail, tout << "counter: " << counter << "\nidx: " << idx << "\nq: " << q << "\ndeg_q: " << deg_q << "\nmin_deg_q: " <<
                       min_deg_q << "\nnext_x: x" << vars[idx+1] << "\nmax_var(q): " << q_var << "\n";);
                 if (deg_q < min_deg_q) {
-                    TRACE("mgcd_detail", tout << "reseting...\n";);
+                    TRACE(mgcd_detail, tout << "resetting...\n";);
                     counter   = 0;
                     min_deg_q = deg_q;
                     // start from scratch
@@ -4164,7 +4314,7 @@ namespace polynomial {
                     }
                 }
                 else if (deg_q == min_deg_q) {
-                    TRACE("mgcd_detail", tout << "adding sample point...\n";);
+                    TRACE(mgcd_detail, tout << "adding sample point...\n";);
                     if (sk == nullptr) {
                         interpolator.add(val, q);
                     }
@@ -4174,16 +4324,16 @@ namespace polynomial {
                     }
                 }
                 else {
-                    TRACE("mgcd", tout << "skipping q...\n";);
+                    TRACE(mgcd, tout << "skipping q...\n";);
                     continue;
                 }
                 bool found_candidate = false;
                 if (sk == nullptr) {
                     SASSERT(interpolator.num_sample_points() > 0);
                     interpolator.mk(x, H);
-                    TRACE("mgcd_detail", tout << "idx: " << idx << "\ncandidate H: " << H << "\n";);
+                    TRACE(mgcd_detail, tout << "idx: " << idx << "\ncandidate H: " << H << "\n";);
                     lc_H = lc_glex_ZpX(H, x);
-                    TRACE("mgcd_detail", tout << "idx: " << idx << "\nlc_H: " << lc_H << "\nlc_g: " << lc_g << "\n";);
+                    TRACE(mgcd_detail, tout << "idx: " << idx << "\nlc_H: " << lc_H << "\nlc_g: " << lc_g << "\n";);
                     if (eq(lc_H, lc_g)) {
                         found_candidate = true;
                     }
@@ -4202,7 +4352,7 @@ namespace polynomial {
                         primitive_ZpX(H, x, C);
                     else
                         C = normalize(H);
-                    TRACE("mgcd_detail", tout << "C: " << C << "\npp_u: " << pp_u << "\npp_v: " << pp_v << "\ndivides(C, pp_u): " <<
+                    TRACE(mgcd_detail, tout << "C: " << C << "\npp_u: " << pp_u << "\npp_v: " << pp_v << "\ndivides(C, pp_u): " <<
                           divides(C, pp_u) << "\ndivides(C, pp_v): " << divides(C, pp_v) << "\n";);
                     if (divides(C, pp_u) && divides(C, pp_v)) {
                         r = mul(c_g, C);
@@ -4220,7 +4370,7 @@ namespace polynomial {
                 }
 
                 if (done) {
-                    TRACE("mgcd", tout << "idx: " << idx << "\nresult: " << r << "\n";);
+                    TRACE(mgcd, tout << "idx: " << idx << "\nresult: " << r << "\n";);
                     if (sk == nullptr && m_use_sparse_gcd) {
                         // save skeleton
                         skeleton * new_sk = alloc(skeleton, *this, H, x);
@@ -4236,8 +4386,8 @@ namespace polynomial {
                      power_buffer const & u_var_degrees, power_buffer const & v_var_degrees,
                      polynomial_ref & r) {
             m_mgcd_iterpolators.set_owner(this);
-            TRACE("mgcd", tout << "mod_gcd\nu: "; u->display(tout, m_manager, true); tout << "\nv: "; v->display(tout, m_manager, true); tout << "\n";);
-            TRACE("mgcd_call", tout << "mod_gcd\nu: "; u->display(tout, m_manager, true); tout << "\nv: "; v->display(tout, m_manager, true); tout << "\n";);
+            TRACE(mgcd, tout << "mod_gcd\nu: "; u->display(tout, m_manager, true); tout << "\nv: "; v->display(tout, m_manager, true); tout << "\n";);
+            TRACE(mgcd_call, tout << "mod_gcd\nu: "; u->display(tout, m_manager, true); tout << "\nv: "; v->display(tout, m_manager, true); tout << "\n";);
             SASSERT(!m().modular());
             // u and v contain the same set of variables
             SASSERT(u_var_degrees.size() == v_var_degrees.size());
@@ -4285,29 +4435,29 @@ namespace polynomial {
 
             for (unsigned i = 0; i < NUM_BIG_PRIMES; i++) {
                 m().set(p, g_big_primes[i]);
-                TRACE("mgcd", tout << "trying prime: " << p << "\n";);
+                TRACE(mgcd, tout << "trying prime: " << p << "\n";);
                 {
                     scoped_set_zp setZp(m_wrapper, p);
                     u_Zp = normalize(pp_u);
                     if (u_Zp->size() != pp_u->size()) {
-                        TRACE("mgcd", tout << "bad prime, coefficient(s) vanished\n";);
+                        TRACE(mgcd, tout << "bad prime, coefficient(s) vanished\n";);
                         continue; // bad prime some monomial vanished
                     }
                     v_Zp = normalize(pp_v);
                     if (v_Zp->size() != pp_v->size()) {
-                        TRACE("mgcd", tout << "bad prime, coefficient(s) vanished\n";);
+                        TRACE(mgcd, tout << "bad prime, coefficient(s) vanished\n";);
                         continue; // bad prime some monomial vanished
                     }
-                    TRACE("mgcd", tout << "u_Zp: " << u_Zp << "\nv_Zp: " << v_Zp << "\n";);
+                    TRACE(mgcd, tout << "u_Zp: " << u_Zp << "\nv_Zp: " << v_Zp << "\n";);
                     mod_gcd_rec(u_Zp, v_Zp, g_big_primes[i], 0, vars, q);
                     q = mk_glex_monic(q);
                     scoped_numeral c(m());
                     m().set(c, lc_g);
                     q = mul(c, q);
                 }
-                TRACE("mgcd", tout << "new q:\n" << q << "\n";);
+                TRACE(mgcd, tout << "new q:\n" << q << "\n";);
                 if (is_const(q)) {
-                    TRACE("mgcd", tout << "done, modular gcd is one\n";);
+                    TRACE(mgcd, tout << "done, modular gcd is one\n";);
                     r = mk_const(d_a);
                     return;
                 }
@@ -4321,26 +4471,26 @@ namespace polynomial {
                     if (graded_lex_compare(max_q, max_C_star) < 0) {
                         // Discard accumulated image, it was affected by unlucky primes
                         // maximal monomial of q is smaller than maximal monomial of C_star
-                        TRACE("mgcd", tout << "discarding image\n";);
+                        TRACE(mgcd, tout << "discarding image\n";);
                         C_star = q;
                         m().set(bound, p);
                     }
                     else {
                         CRA_combine_images(q, p, C_star, bound, C_star);
-                        TRACE("mgcd", tout << "new combined:\n" << C_star << "\n";);
+                        TRACE(mgcd, tout << "new combined:\n" << C_star << "\n";);
                     }
                 }
                 candidate = normalize(C_star);
-                TRACE("mgcd", tout << "candidate:\n" << candidate << "\n";);
+                TRACE(mgcd, tout << "candidate:\n" << candidate << "\n";);
                 scoped_numeral lc_candidate(m());
                 lc_candidate = candidate->a(candidate->graded_lex_max_pos());
                 if (m().divides(lc_candidate, lc_g) &&
                     divides(candidate, pp_u) &&
                     divides(candidate, pp_v)) {
-                    TRACE("mgcd", tout << "found GCD\n";);
+                    TRACE(mgcd, tout << "found GCD\n";);
                     r = mul(d_a, candidate);
                     flip_sign_if_lm_neg(r);
-                    TRACE("mgcd", tout << "r: " << r << "\n";);
+                    TRACE(mgcd, tout << "r: " << r << "\n";);
                     return;
                 }
             }
@@ -4352,8 +4502,8 @@ namespace polynomial {
         void gcd(polynomial const * u, polynomial const * v, polynomial_ref & r) {
             power_buffer u_var_degrees;
             power_buffer v_var_degrees;
-            TRACE("gcd_calls", tout << "gcd\nu: "; u->display(tout, m_manager); tout << "\nv: "; v->display(tout, m_manager); tout << "\n";);
-            TRACE("polynomial_gcd",
+            TRACE(gcd_calls, tout << "gcd\nu: "; u->display(tout, m_manager); tout << "\nv: "; v->display(tout, m_manager); tout << "\n";);
+            TRACE(polynomial_gcd,
                   tout << "gcd\nu: "; u->display(tout, m_manager); tout << "\nv: "; v->display(tout, m_manager);
                   tout << "\nis_zero(u): " << is_zero(u) << ", is_const(u): " << is_const(u) << "\n";
                   tout << "is_zero(v): " << is_zero(v) << ", is_const(v): " << is_const(v) << "\n";
@@ -4387,7 +4537,7 @@ namespace polynomial {
             var_max_degrees(u, u_var_degrees); std::sort(u_var_degrees.begin(), u_var_degrees.end(), power::lt_var());
             var_max_degrees(v, v_var_degrees); std::sort(v_var_degrees.begin(), v_var_degrees.end(), power::lt_var());
 
-            TRACE("polynomial_gcd",
+            TRACE(polynomial_gcd,
                   tout << "u var info\n"; for (unsigned i = 0; i < u_var_degrees.size(); i++) tout << u_var_degrees[i] << " "; tout << "\n";
                   tout << "v var info\n"; for (unsigned i = 0; i < v_var_degrees.size(); i++) tout << v_var_degrees[i] << " "; tout << "\n";);
             var x        = null_var;
@@ -4488,12 +4638,12 @@ namespace polynomial {
                             polynomial_ref r2(m_wrapper);
                             flet<bool> use_prs(m_use_prs_gcd, false);
                             gcd_prs(orig_u, orig_v, x, r2);
-                            CTRACE("mgcd_bug", !eq(r, r2), tout << "u: " << orig_u << "\nv: " << orig_v << "\nr1: " << r << "\nr2: " << r2 << "\n";);
+                            CTRACE(mgcd_bug, !eq(r, r2), tout << "u: " << orig_u << "\nv: " << orig_v << "\nr1: " << r << "\nr2: " << r2 << "\n";);
                             SASSERT(eq(r, r2));
                         }
                         #endif
                     }
-                    catch (sparse_mgcd_failed) {
+                    catch (const sparse_mgcd_failed &) {
                         flet<bool> use_prs(m_use_prs_gcd, false);
                         gcd_prs(u, v, x, r);
                     }
@@ -4515,7 +4665,7 @@ namespace polynomial {
             for (unsigned i = 0; i < sz; i++) {
                 monomial * m = p->m(i);
                 unsigned   d = m->degree_of(x);
-                TRACE("polynomial", m->display(tout); tout << " degree_of x" << x << ": " << d << "\n";);
+                TRACE(polynomial, m->display(tout); tout << " degree_of x" << x << ": " << d << "\n";);
                 if (d > 0) {
                     scoped_numeral n(m_manager);
                     m_manager.set(n, d);
@@ -4694,7 +4844,7 @@ namespace polynomial {
                     push_power(pws, y, n - k);
                     push_power(pws, x, k);
                 }
-                monomial * new_m = mk_monomial(pws.size(), pws.c_ptr());
+                monomial * new_m = mk_monomial(pws.size(), pws.data());
                 m_cheap_som_buffer.add(p->a(i), new_m);
             }
             return m_cheap_som_buffer.mk();
@@ -4862,7 +5012,7 @@ namespace polynomial {
             m_manager.set(as[1], 1);
             m_manager.neg(as[0]);
             polynomial * p = mk_univariate(x, 1, as);
-            TRACE("polynomial", tout << "x - c: "; p->display(tout, m_manager); tout << "\n";);
+            TRACE(polynomial, tout << "x - c: "; p->display(tout, m_manager); tout << "\n";);
             m_manager.del(as[0]);
             m_manager.del(as[1]);
             return p;
@@ -4906,7 +5056,7 @@ namespace polynomial {
                                   var2degree const * x2d = nullptr) {
             SASSERT(is_valid(x));
             SASSERT(!ModD || x2d != 0);
-            TRACE("polynomial", tout << "pseudo_division\np: "; p->display(tout, m_manager);
+            TRACE(polynomial, tout << "pseudo_division\np: "; p->display(tout, m_manager);
                   tout << "\nq: "; q->display(tout, m_manager); tout << "\nx: " << x << "\n";);
             polynomial * A = const_cast<polynomial*>(p);
             polynomial * B = const_cast<polynomial*>(q);
@@ -4952,7 +5102,7 @@ namespace polynomial {
             Q = m_zero;
             while (true) {
                 checkpoint();
-                TRACE("polynomial",
+                TRACE(polynomial,
                       tout << "A: "; A->display(tout, m_manager); tout << "\n";
                       tout << "B: "; B->display(tout, m_manager); tout << "\n";
                       tout << "l_B: "; l_B->display(tout, m_manager); tout << "\n";
@@ -4970,7 +5120,7 @@ namespace polynomial {
                             unsigned e = exact_d - d;
                             polynomial_ref l_B_e(pm());
                             pw(l_B, e, l_B_e);
-                            TRACE("polynomial", tout << "l_B_e: " << l_B_e << "\n";);
+                            TRACE(polynomial, tout << "l_B_e: " << l_B_e << "\n";);
                             if (Quotient) {
                                 Q = mul(l_B_e, Q);
                                 if (ModD)
@@ -5008,7 +5158,7 @@ namespace polynomial {
                     if (m->degree_of(x) == deg_R) {
                         monomial_ref m_prime(pm());
                         m_prime = div_x_k(m, x, deg_B);
-                        CTRACE("polynomial", m->degree_of(x) != deg_R - deg_B,
+                        CTRACE(polynomial, m->degree_of(x) != deg_R - deg_B,
                                tout << "deg_R: " << deg_R << ", deg_B: " << deg_B << ", x: " << x << "\n";
                                m->display(tout); tout << ", "; m_prime->display(tout); tout << "\n";);
                         SASSERT(m->degree_of(x) == deg_R);
@@ -5069,7 +5219,7 @@ namespace polynomial {
             rhs = mul(Q, old_q);
             rhs = add(rhs, R);
             bool is_eq = eq(lhs, rhs);
-            TRACE("pseudo_remainder",
+            TRACE(pseudo_remainder,
                   tout << "pseudo_division bug\n";
                   tout << "p:   "; old_p->display(tout, m_manager); tout << "\n";
                   tout << "q:   "; old_q->display(tout, m_manager); tout << "\n";
@@ -5114,7 +5264,7 @@ namespace polynomial {
         }
 
         polynomial * exact_div(polynomial const * p, polynomial const * q) {
-            TRACE("polynomial", tout << "exact division\np: "; p->display(tout, m_manager); tout << "\nq: "; q->display(tout, m_manager); tout << "\n";);
+            TRACE(polynomial, tout << "exact division\np: "; p->display(tout, m_manager); tout << "\nq: "; q->display(tout, m_manager); tout << "\n";);
             if (is_zero(p))
                 return const_cast<polynomial*>(p);
             SASSERT(!is_zero(q));
@@ -5138,9 +5288,9 @@ namespace polynomial {
                 }
                 monomial const * m_r = R.m(max_R);
                 numeral const & a_r  = R.a(max_R);
-                monomial * m_r_q = nullptr;
+                monomial_ref m_r_q(pm());
                 VERIFY(div(m_r, m_q, m_r_q));
-                TRACE("polynomial", tout << "m_r: "; m_r->display(tout); tout << "\nm_q: "; m_q->display(tout); tout << "\n";
+                TRACE(polynomial, tout << "m_r: "; m_r->display(tout); tout << "\nm_q: "; m_q->display(tout); tout << "\n";
                       if (m_r_q) { tout << "m_r_q: "; m_r_q->display(tout); tout << "\n"; });
                 m_r_q_ref = m_r_q;
                 m_manager.div(a_r, a_q, a_r_q);
@@ -5152,8 +5302,8 @@ namespace polynomial {
 
         // Return true if q divides p.
         bool divides(polynomial const * q, polynomial const * p) {
-            TRACE("polynomial", tout << "divides\nq: "; q->display(tout, m_manager); tout << "\np: "; p->display(tout, m_manager); tout << "\n";);
-            TRACE("divides", tout << "divides\nq: "; q->display(tout, m_manager); tout << "\np: "; p->display(tout, m_manager); tout << "\n";);
+            TRACE(polynomial, tout << "divides\nq: "; q->display(tout, m_manager); tout << "\np: "; p->display(tout, m_manager); tout << "\n";);
+            TRACE(divides, tout << "divides\nq: "; q->display(tout, m_manager); tout << "\np: "; p->display(tout, m_manager); tout << "\n";);
             if (is_zero(p))
                 return true;
             SASSERT(!is_zero(q));
@@ -5175,10 +5325,10 @@ namespace polynomial {
                 }
                 monomial const * m_r = R.m(max_R);
                 numeral const & a_r  = R.a(max_R);
-                monomial * m_r_q = nullptr;
+                monomial_ref m_r_q(pm());
                 bool q_div_r = div(m_r, m_q, m_r_q);
                 m_r_q_ref = m_r_q;
-                TRACE("polynomial", tout << "m_r: "; m_r->display(tout); tout << "\nm_q: "; m_q->display(tout); tout << "\n";
+                TRACE(polynomial, tout << "m_r: "; m_r->display(tout); tout << "\nm_q: "; m_q->display(tout); tout << "\n";
                       if (m_r_q) { tout << "m_r_q: "; m_r_q->display(tout); tout << "\n"; });
                 if (!q_div_r)
                     return false;
@@ -5253,7 +5403,7 @@ namespace polynomial {
             while (true) {
                 SASSERT(degree(h_1, x) <= degree(h_0, x));
                 pseudo_remainder(h_0, h_1, x, d, h_2);
-                TRACE("polynomial", tout << "h_0: " << h_0 << "\nh_1: " << h_1 << "\nh_2: " << h_2 << "\n";);
+                TRACE(polynomial, tout << "h_0: " << h_0 << "\nh_1: " << h_1 << "\nh_2: " << h_2 << "\n";);
                 SASSERT(degree(h_2, x) < degree(h_1, x));
                 // We have that
                 // l(h_1)^d h_0 = Q h_1 + h_2.
@@ -5359,7 +5509,7 @@ namespace polynomial {
             polynomial_ref B(pm());
             A = const_cast<polynomial*>(p);
             B = const_cast<polynomial*>(q);
-            TRACE("resultant", tout << "resultant(A, B, x)\nA: " << A << "\nB: " << B << "\nx: " << x << "\n";);
+            TRACE(resultant, tout << "resultant(A, B, x)\nA: " << A << "\nB: " << B << "\nx: " << x << "\n";);
             // Res(0, B) = Res(A, 0) = 0
             if (is_zero(A) || is_zero(B)) {
                 result = mk_zero();
@@ -5399,7 +5549,7 @@ namespace polynomial {
             A = ppA;
             B = ppB;
             //
-            TRACE("resultant", tout << "resultant(A, B, x) after normalization\nA: " << A << "\nB: " << B << "\nx: " << x << "\n";
+            TRACE(resultant, tout << "resultant(A, B, x) after normalization\nA: " << A << "\nB: " << B << "\nx: " << x << "\n";
                   tout << "t: " << t << "\n";);
 
             int s = 1;
@@ -5421,7 +5571,7 @@ namespace polynomial {
             h = mk_one();
 
             while (true) {
-                TRACE("resultant", tout << "A: " << A << "\nB: " << B << "\n";);
+                TRACE(resultant, tout << "A: " << A << "\nB: " << B << "\n";);
                 degA = degree(A, x);
                 degB = degree(B, x);
                 SASSERT(degA >= degB);
@@ -5480,7 +5630,7 @@ namespace polynomial {
             p_prime = derivative(p, x);
             resultant(p, p_prime, x, r);
             bool sign = (static_cast<uint64_t>(m) * static_cast<uint64_t>(m-1))%4 != 0;
-            TRACE("resultant", tout << "discriminant sign: " << sign << "\n";);
+            TRACE(resultant, tout << "discriminant sign: " << sign << "\n";);
             scoped_numeral lc(m_manager);
             if (const_coeff(p, x, m, lc)) {
                 if (sign)
@@ -5527,7 +5677,7 @@ namespace polynomial {
                     // sRes_j is regular
 
                     exact_pseudo_remainder(sRes.get(j+1), sRes.get(j), x, prem);
-                    TRACE("psc", tout << "j: " << j << "\nsRes_j+1: "; sRes.get(j+1)->display(tout, m_manager);
+                    TRACE(psc, tout << "j: " << j << "\nsRes_j+1: "; sRes.get(j+1)->display(tout, m_manager);
                           tout << "\nsRes_j: "; sRes.get(j)->display(tout, m_manager);
                           tout << "\nprem: " << prem << "\n";);
                     // sRes_{j-1} = prem/R_j_plus_1^2
@@ -5571,94 +5721,10 @@ namespace polynomial {
             }
         }
 
-        void psc_chain1(polynomial const * p, polynomial const * q, var x, polynomial_ref_vector & S) {
-            subresultant_chain(p, q, x, S);
-            unsigned sz = S.size();
-            TRACE("psc", tout << "subresultant_chain\n";
-                  for (unsigned i = 0; i < sz; i++) { tout << "i: " << i << " "; S.get(i)->display(tout, m_manager); tout << "\n"; });
-            for (unsigned i = 0; i < sz - 1; i++) {
-                S.set(i, coeff(S.get(i), x, i));
-            }
-            S.set(sz-1, mk_one());
-        }
-
-        // Store in S a list of the non-zero principal subresultant coefficients of A and B
-        // If i < j then psc_{i}(A,B) precedes psc_{j}(A,B) in S.
-        // The leading coefficients of A and B are not included in S.
-        void psc_chain2(polynomial const * A, polynomial const * B, var x, polynomial_ref_vector & S) {
-            polynomial_ref G1(pm());
-            polynomial_ref G2(pm());
-            polynomial_ref G3(pm());
-            polynomial_ref Gh3(pm());
-            polynomial_ref g1(pm()), h0(pm()), hs0(pm()), h1(pm()), hs1(pm());
-            unsigned n1 = degree(A, x);
-            unsigned n2 = degree(B, x);
-            if (n1 > n2) {
-                G1 = const_cast<polynomial*>(A);
-                G2 = const_cast<polynomial*>(B);
-            }
-            else {
-                G1 = const_cast<polynomial*>(B);
-                G2 = const_cast<polynomial*>(A);
-                std::swap(n1, n2);
-            }
-            unsigned d0 = 0;
-            unsigned d1 = n1 - n2;
-            unsigned i  = 1;
-            unsigned n3;
-            S.reset();
-            while (true) {
-                // Compute Gh_{i+2}
-                if (!is_zero(G2)) {
-                    exact_pseudo_remainder(G1, G2, x, Gh3);
-                    n3 = degree(Gh3, x);
-                    if (!is_zero(Gh3) && d1%2 == 0)
-                        Gh3 = neg(Gh3);
-                }
-
-                // Compute hi
-                if (i > 1) {
-                    g1 = lc(G1, x);
-                    pw(g1, d0, h1);
-                    if (i > 2) {
-                        pw(h0, d0 - 1, hs0);
-                        h1 = exact_div(h1, hs0);
-                        S.push_back(h1);
-                        if (is_zero(G2)) {
-                            std::reverse(S.c_ptr(), S.c_ptr() + S.size());
-                            return;
-                        }
-                    }
-                }
-
-                // Compute G_{i+2}
-                if (i == 1 || is_zero(Gh3)) {
-                    G3 = Gh3;
-                }
-                else {
-                    pw(h1, d1, hs1);
-                    hs1 = mul(g1, hs1);
-                    G3  = exact_div(Gh3, hs1);
-                    hs1 = nullptr;
-                }
-
-                // prepare for next iteration
-                n1 = n2;
-                n2 = n3;
-                d0 = d1;
-                d1 = n1 - n2;
-                G1 = G2;
-                G2 = G3;
-                if (i > 1)
-                    h0 = h1;
-                i = i + 1;
-            }
-        }
-
         // Optimized calculation of S_e using "Dichotomous Lazard"
         void Se_Lazard(unsigned d, polynomial const * lc_S_d, polynomial const * S_d_1, var x, polynomial_ref & S_e) {
             unsigned n = d - degree(S_d_1, x) - 1;
-            TRACE("Lazard", tout << "lc_S_d: "; lc_S_d->display(tout, m_manager); tout << "\nS_d_1: "; S_d_1->display(tout, m_manager);
+            TRACE(Lazard, tout << "lc_S_d: "; lc_S_d->display(tout, m_manager); tout << "\nS_d_1: "; S_d_1->display(tout, m_manager);
                   tout << "\nn: " << n << "\n";);
             if (n == 0) {
                 S_e = const_cast<polynomial*>(S_d_1);
@@ -5668,7 +5734,7 @@ namespace polynomial {
             X = lc(S_d_1, x);
             polynomial const * Y = lc_S_d;
             unsigned a = 1 << log2(n);
-            TRACE("Lazard", tout << "a: " << a << "\n";);
+            TRACE(Lazard, tout << "a: " << a << "\n";);
             SASSERT(a <= n);
             SASSERT(n < 2*a);
             polynomial_ref C(pm());
@@ -5679,16 +5745,16 @@ namespace polynomial {
                 // C <- C^2/Y
                 C = mul(C, C);
                 C = exact_div(C, Y);
-                TRACE("Lazard", tout << "loop a: " << a << "\nC : " << C << "\n";);
+                TRACE(Lazard, tout << "loop a: " << a << "\nC : " << C << "\n";);
                 if (n >= a) {
                     // C <- C*X/Y
                     C = mul(C, X);
                     C = exact_div(C, Y);
                     n = n - a;
-                    TRACE("Lazard", tout << "if, C: " << C << "\n";);
+                    TRACE(Lazard, tout << "if, C: " << C << "\n";);
                 }
             }
-            TRACE("Lazard", tout << "C: " << C << "\nY: " << Y << "\n";);
+            TRACE(Lazard, tout << "C: " << C << "\nY: " << Y << "\n";);
             S_e = mul(C, S_d_1);
             S_e = exact_div(S_e, Y);
         }
@@ -5749,7 +5815,7 @@ namespace polynomial {
         }
 
         void psc_chain_optimized_core(polynomial const * P, polynomial const * Q, var x, polynomial_ref_vector & S) {
-            TRACE("psc_chain_classic", tout << "P: "; P->display(tout, m_manager); tout << "\nQ: "; Q->display(tout, m_manager); tout << "\n";);
+            TRACE(psc_chain_classic, tout << "P: "; P->display(tout, m_manager); tout << "\nQ: "; Q->display(tout, m_manager); tout << "\n";);
             unsigned degP = degree(P, x);
             unsigned degQ = degree(Q, x);
             SASSERT(degP >= degQ);
@@ -5769,11 +5835,12 @@ namespace polynomial {
                 unsigned e = degree(B, x);
                 if (is_zero(B))
                     return;
-                TRACE("psc_chain_classic", tout << "A: " << A << "\nB: " << B << "\ns: " << s << "\nd: " << d << ", e: " << e << "\n";);
+                TRACE(psc_chain_classic, tout << "A: " << A << "\nB: " << B << "\ns: " << s << "\nd: " << d << ", e: " << e << "\n";);
                 // B is S_{d-1}
                 ps = coeff(B, x, d-1);
                 if (!is_zero(ps))
                     S.push_back(ps);
+                SASSERT(d >= e);
                 unsigned delta = d - e;
                 if (delta > 1) {
                     // C <- S_e
@@ -5811,93 +5878,10 @@ namespace polynomial {
                 psc_chain_optimized_core(Q, P, x, S);
             if (S.empty())
                 S.push_back(mk_zero());
-            std::reverse(S.c_ptr(), S.c_ptr() + S.size());
-        }
-
-        void psc_chain_classic_core(polynomial const * P, polynomial const * Q, var x, polynomial_ref_vector & S) {
-            TRACE("psc_chain_classic", tout << "P: "; P->display(tout, m_manager); tout << "\nQ: "; Q->display(tout, m_manager); tout << "\n";);
-            unsigned degP = degree(P, x);
-            unsigned degQ = degree(Q, x);
-            SASSERT(degP >= degQ);
-            polynomial_ref A(pm()), B(pm()), C(pm()), minus_Q(pm()), lc_Q(pm()), lc_B(pm()), lc_A(pm());
-            polynomial_ref tmp1(pm()), tmp2(pm()), s_delta(pm()), minus_B(pm()), ps(pm());
-
-            lc_Q = lc(Q, x);
-            polynomial_ref s(pm());
-            // s <- lc(Q)^(deg(P)-deg(Q))
-            pw(lc_Q, degP - degQ, s);
-            minus_Q = neg(Q);
-            // A <- Q
-            A = const_cast<polynomial*>(Q);
-            // B <- prem(P, -Q)
-            exact_pseudo_remainder(P, minus_Q, x, B);
-            while (true) {
-                unsigned d = degree(A, x);
-                unsigned e = degree(B, x);
-                if (is_zero(B))
-                    return;
-                TRACE("psc_chain_classic", tout << "A: " << A << "\nB: " << B << "\ns: " << s << "\nd: " << d << ", e: " << e << "\n";);
-                // B is S_{d-1}
-                ps = coeff(B, x, d-1);
-                if (!is_zero(ps))
-                    S.push_back(ps);
-                unsigned delta = d - e;
-                if (delta > 1) {
-                    // C <- S_e
-                    // Standard S_e calculation
-                    // C <- (lc(B)^(delta-1) B) / s^(delta-1)
-                    lc_B = lc(B, x);
-                    pw(lc_B, delta-1, lc_B);
-                    lc_B = mul(lc_B, B);
-                    pw(s, delta - 1, s_delta); // s_delta <- s^(delta-1)
-                    C = exact_div(lc_B, s_delta);
-
-                    // s_delta <- s^delta
-                    s_delta = mul(s_delta, s);
-                    // C is S_e
-                    ps = coeff(C, x, e);
-                    if (!is_zero(ps))
-                        S.push_back(ps);
-
-                }
-                else {
-                    SASSERT(delta == 0 || delta == 1);
-                    C = B;
-                    // s_delta <- s^delta
-                    pw(s, delta, s_delta);
-                }
-                if (e == 0)
-                    return;
-                // B <- prem(A, -B)/(s^delta * lc(A)
-                lc_A = lc(A, x);
-                minus_B = neg(B);
-                exact_pseudo_remainder(A, minus_B, x, tmp1);
-                tmp2 = mul(lc_A, s_delta);
-                B = exact_div(tmp1, tmp2);
-                // A <- C
-                A = C;
-                // s <- lc(A)
-                s = lc(A, x);
-            }
-        }
-
-        void psc_chain_classic(polynomial const * P, polynomial const * Q, var x, polynomial_ref_vector & S) {
-            SASSERT(degree(P, x) > 0);
-            SASSERT(degree(Q, x) > 0);
-            S.reset();
-            if (degree(P, x) >= degree(Q, x))
-                psc_chain_classic_core(P, Q, x, S);
-            else
-                psc_chain_classic_core(Q, P, x, S);
-            if (S.empty())
-                S.push_back(mk_zero());
-            std::reverse(S.c_ptr(), S.c_ptr() + S.size());
+            std::reverse(S.data(), S.data() + S.size());
         }
 
         void psc_chain(polynomial const * A, polynomial const * B, var x, polynomial_ref_vector & S) {
-            // psc_chain1(A, B, x, S);
-            // psc_chain2(A, B, x, S);
-            // psc_chain_classic(A, B, x, S);
             psc_chain_optimized(A, B, x, S);
         }
 
@@ -5968,7 +5952,7 @@ namespace polynomial {
                 return true;
             }
             scoped_numeral a(m_manager);
-            TRACE("sqrt_bug",
+            TRACE(sqrt_bug,
                   tout << "sqrt:    "; p->display(tout, m_manager); tout << "\n";
                   tout << "min pos: " <<  p->graded_lex_min_pos() << "\n";
                   tout << "max pos: " <<  p->graded_lex_max_pos() << "\n";);
@@ -6006,6 +5990,9 @@ namespace polynomial {
             SASSERT(m1 != 0);
             som_buffer & R = m_som_buffer;
             som_buffer & C = m_som_buffer2;
+            struct scoped_reset { som_buffer& b; scoped_reset(som_buffer& b) :b(b) {} ~scoped_reset() { b.reset(); } };
+            scoped_reset _rs1(R);
+            scoped_reset _rs2(C);
             R.reset();
             C.reset();
             numeral two;
@@ -6026,25 +6013,23 @@ namespace polynomial {
             monomial_ref m_aux(pm());
             while (true) {
                 checkpoint();
-                TRACE("sqrt_bug", tout << "R: "; R.display(tout); tout << "C: "; C.display(tout););
+                TRACE(sqrt_bug, tout << "R: "; R.display(tout); tout << "C: "; C.display(tout););
                 unsigned curr_max = C.graded_lex_max_pos();
                 if (curr_max == UINT_MAX) {
                     // C is empty
-                    C.reset();
                     r = R.mk();
                     return true;
                 }
                 monomial * m = C.m(curr_max);
-                monomial * m_i;
-                if (!div(m, m1, m_i)) {
-                    // m1 does not divide maximal monomial of C.
-                    R.reset();
-                    C.reset();
+                monomial_ref m_i(pm());
+                // m1 does not divide maximal monomial of C.
+                if (!div(m, m1, m_i))                     
                     return false;
-                }
+                
                 // 2*a does not divide maximal coefficient of C
-                if (!m_manager.divides(two_a, C.a(curr_max)))
+                if (!m_manager.divides(two_a, C.a(curr_max))) 
                     return false;
+                
                 m_manager.div(C.a(curr_max), two_a, a_i);
 
                 // C  <- C - 2*R*a_i*m_i - a_i*a_i*m_i*m_i
@@ -6068,7 +6053,7 @@ namespace polynomial {
         }
 
         void rename(unsigned sz, var const * xs) {
-            TRACE("rename", for (unsigned i = 0; i < sz; i++) tout << xs[i] << " "; tout << "\n";
+            TRACE(rename, for (unsigned i = 0; i < sz; i++) tout << xs[i] << " "; tout << "\n";
                   tout << "polynomials before rename\n";
                   for (unsigned i = 0; i < m_polynomials.size(); i++) {
                       if (m_polynomials[i] == 0)
@@ -6079,16 +6064,12 @@ namespace polynomial {
             mm().rename(sz, xs);
             // we must traverse the polynomial vector, and update the first monomial,
             // since it may not contain anymore the maximal variable with maximal degree.
-            polynomial_vector::iterator it2  = m_polynomials.begin();
-            polynomial_vector::iterator end2 = m_polynomials.end();
-            for (; it2 != end2; ++it2) {
-                polynomial * p = *it2;
-                if (p == nullptr)
-                    continue;
-                p->make_first_maximal();
-                SASSERT(p->size() <= 1 || !p->lex_sorted());
+            for (polynomial* p : m_polynomials) {
+                if (p != nullptr)
+                    p->make_first_maximal();
+                SASSERT(!p || p->size() <= 1 || !p->lex_sorted());
             }
-            TRACE("rename",
+            TRACE(rename,
                   tout << "polynomials after rename\n";
                   for (unsigned i = 0; i < m_polynomials.size(); i++) {
                       if (m_polynomials[i] == 0)
@@ -6174,6 +6155,49 @@ namespace polynomial {
             }
             return true;
         }
+       
+        bool ge(polynomial const* p, polynomial const* q) {
+            unsigned sz1 = p->size();
+            unsigned sz2 = q->size();
+            unsigned i = 0, j = 0;
+            while (i < sz1 || j < sz2) {
+                auto * m1 = i < sz1 ? p->m(i) : q->m(j);
+                auto & a1 = i < sz1 ? p->a(i) : q->a(j);
+                auto * m2 = j < sz2 ? q->m(j) : p->m(i);
+                auto & a2 = j < sz2 ? q->a(j) : p->a(i);
+
+                if (i < sz1 && j == sz2 && m1->is_unit()) {
+                    if (!m_manager.is_pos(a1))
+                        return false;
+                    ++i;
+                    continue;
+                }
+
+                if (i == sz1 && j < sz2 && m2->is_unit()) {
+                    if (!m_manager.is_neg(a2))
+                        return false;
+                    ++j;
+                    continue;
+                }
+
+                if (i == sz1 || j == sz2)
+                    break;
+
+                if (!(*m1 == *m2)) {
+                    if (m_manager.is_pos(a1) && m1->is_square()) {
+                        ++i;
+                        continue;
+                    }
+                    return false;
+                }
+                if (m_manager.eq(a1, a2) || (m1->is_square() && m_manager.ge(a1, a2))) {
+                    ++i, ++j;
+                    continue;
+                }
+                return false;               
+            }
+            return i == sz1 && j == sz2;           
+        }
 
         // Functor used to compute the maximal degree of each variable in a polynomial p.
         class var_max_degree {
@@ -6199,7 +6223,7 @@ namespace polynomial {
             }
 
             void reset() {
-                unsigned sz = m_xs.size();
+                auto sz = m_xs.size();
                 for (unsigned i = 0; i < sz; i++) {
                     m_max_degree[m_xs[i]] = 0;
                 }
@@ -6212,7 +6236,7 @@ namespace polynomial {
 
             unsigned num_vars() const { return m_xs.size(); }
 
-            var const * vars() const { return m_xs.c_ptr(); }
+            var const * vars() const { return m_xs.data(); }
         };
 
         struct scoped_var_max_degree {
@@ -6361,7 +6385,7 @@ namespace polynomial {
         }
 
         polynomial * substitute(polynomial const * p, unsigned xs_sz, var const * xs, numeral const * vs) {
-            TRACE("polynomial", tout << "substitute num_vars: " << xs_sz << "\n";
+            TRACE(polynomial, tout << "substitute num_vars: " << xs_sz << "\n";
                   for (unsigned i = 0; i < xs_sz; i++) { tout << "x" << xs[i] << " -> " << m_manager.to_string(vs[i]) << "\n"; });
             scoped_var_pos var2pos(m_var_pos, xs_sz, xs);
             scoped_numeral new_a(m_manager);
@@ -6391,13 +6415,34 @@ namespace polynomial {
                     }
                 }
                 new_m.set_size(new_msz);
-                TRACE("polynomial", tout << "processing " << m_manager.to_string(p->a(i)) << " "; m->display(tout); tout << "\n";
+                TRACE(polynomial, tout << "processing " << m_manager.to_string(p->a(i)) << " "; m->display(tout); tout << "\n";
                       tout << "new_a: " << m_manager.to_string(new_a) << " "; mk_monomial(new_m)->display(tout); tout << "\n";);
                 R.add(new_a, mk_monomial(new_m));
             }
             return R.mk();
         }        
 
+        // x*q = p
+        // 
+        // md = degree of x in p
+        // P = m0 + ...
+        // m0 = x^dm*m1
+        // m1 * p^dm * q^{md - dm}  
+        // P' = m1 + ...
+        // property would be that x*q = p => P > 0 <=> P' > 0
+        // requires that q > 0
+        // Reasoning:
+        //    P > 0 
+        // <=> { since q > 0 }
+        //    q^md * P > 0
+        // <=>
+        //    q^md*x^dm*m0 + .. > 0
+        // <=>
+        //    q^{md-dm}*(xq)^dm*m0 + ... > 0
+        // <=>
+        //    q^{md-dm}*p^dm + .. > 0
+        // <=>
+        //    P' > 0
         void substitute(polynomial const* r, var x, polynomial const* p, polynomial const* q, polynomial_ref& result) {
             unsigned md = degree(r, x);
             if (md == 0) {
@@ -6435,7 +6480,7 @@ namespace polynomial {
         template<typename ValManager>
         void t_eval_core(polynomial * p, ValManager & vm, var2value<ValManager> const & x2v,
                          unsigned start, unsigned end, var x, typename ValManager::numeral & r) {
-            TRACE("eval_bug", tout << "p: "; p->display(tout, m()); tout << "\n";
+            TRACE(eval_bug, tout << "p: "; p->display(tout, m()); tout << "\n";
                   tout << "start: " << start << ", end: " << end << ", x: " << x << "\n";);
             SASSERT(start < end);
             SASSERT(end <= p->size());
@@ -6501,7 +6546,7 @@ namespace polynomial {
                     i = j;
                 }
             }
-            TRACE("eval_bug", tout << "result for start: " << start << ", end: " << end << ", x: " << x << "\n";
+            TRACE(eval_bug, tout << "result for start: " << start << ", end: " << end << ", x: " << x << "\n";
                   tout << "r: "; vm.display(tout, r); tout << "\n";);
         }
 
@@ -6575,7 +6620,7 @@ namespace polynomial {
         }
 
         void acc_constant(factors & r, numeral const & c) {
-            TRACE("factor_bug", tout << "acc_constant, c: "; m_manager.display(tout, c); tout << "\n";);
+            TRACE(factor_bug, tout << "acc_constant, c: "; m_manager.display(tout, c); tout << "\n";);
             scoped_numeral new_c(m_manager);
             m_manager.mul(r.get_constant(), c, new_c);
             r.set_constant(new_c);
@@ -6592,7 +6637,7 @@ namespace polynomial {
             SASSERT(degree(p, x) == 1);
             SASSERT(is_primitive(p, x));
             SASSERT(is_square_free(p, x));
-            TRACE("factor", tout << "factor square free (degree == 1):\n"; p->display(tout, m_manager); tout << "\n";);
+            TRACE(factor, tout << "factor square free (degree == 1):\n"; p->display(tout, m_manager); tout << "\n";);
             // easy case
             r.push_back(const_cast<polynomial*>(p), k);
         }
@@ -6601,7 +6646,7 @@ namespace polynomial {
             SASSERT(degree(p, x) == 2);
             SASSERT(is_primitive(p, x));
             SASSERT(is_square_free(p, x));
-            TRACE("factor", tout << "factor square free (degree == 2):\n"; p->display(tout, m_manager); tout << "\n";);
+            TRACE(factor, tout << "factor square free (degree == 2):\n"; p->display(tout, m_manager); tout << "\n";);
 
             polynomial_ref a(pm());
             polynomial_ref b(pm());
@@ -6609,7 +6654,7 @@ namespace polynomial {
             a = coeff(p, x, 2);
             b = coeff(p, x, 1);
             c = coeff(p, x, 0);
-            TRACE("factor", tout << "a: " << a << "\nb: " << b << "\nc: " << c << "\n";);
+            TRACE(factor, tout << "a: " << a << "\nb: " << b << "\nc: " << c << "\n";);
             // make sure the leading monomoal of a is positive
             bool flipped_coeffs = false;
             SASSERT(!is_zero(a));
@@ -6633,7 +6678,7 @@ namespace polynomial {
             // discriminant must be different from 0, since p is square free
             SASSERT(!is_zero(disc));
             polynomial_ref disc_sqrt(pm());
-            TRACE("factor", tout << "disc: " << disc << "\n";);
+            TRACE(factor, tout << "disc: " << disc << "\n";);
             if (!sqrt(disc, disc_sqrt)) {
                 // p is irreducible
                 r.push_back(const_cast<polynomial*>(p), k);
@@ -6649,7 +6694,7 @@ namespace polynomial {
                 tmp = mul(disc_sqrt, disc_sqrt);
                 SASSERT(eq(disc, tmp));
             });
-            TRACE("factor", tout << "disc_sqrt: " << disc_sqrt << "\n";);
+            TRACE(factor, tout << "disc_sqrt: " << disc_sqrt << "\n";);
             // p = cont*(2*a*x + b - disc_sqrt)*(2*a*x + b + disc_sqrt)
             numeral two;
             m_manager.set(two, 2);
@@ -6663,13 +6708,13 @@ namespace polynomial {
             f2 = f1;
             f1 = sub(f1, disc_sqrt);
             f2 = add(f2, disc_sqrt);
-            TRACE("factor", tout << "before pp\nf1: " << f1 << "\nf2: " << f2 << "\n";
+            TRACE(factor, tout << "before pp\nf1: " << f1 << "\nf2: " << f2 << "\n";
                   polynomial_ref cf1(pm()); m_wrapper.content(f1, x, cf1);
                   polynomial_ref cf2(pm()); m_wrapper.content(f2, x, cf2);
                   tout << "content(f1): " << cf1 << "\ncontent(f2): " << cf2 << "\n";);
             f1 = pp(f1, x);
             f2 = pp(f2, x);
-            TRACE("factor", tout << "f1: " << f1 << "\nf2: " << f2 << "\n";);
+            TRACE(factor, tout << "f1: " << f1 << "\nf2: " << f2 << "\n";);
             DEBUG_CODE({
                 polynomial_ref f1f2(pm());
                 f1f2 = mul(f1, f2);
@@ -6686,7 +6731,7 @@ namespace polynomial {
             SASSERT(is_square_free(p, max_var(p)));
             SASSERT(is_primitive(p, max_var(p)));
             SASSERT(!is_zero(p));
-            TRACE("factor", tout << "factor square free univariate:\n"; p->display(tout, m_manager); tout << "\n";);
+            TRACE(factor, tout << "factor square free univariate:\n"; p->display(tout, m_manager); tout << "\n";);
 
             // Convert polynomial into a upolynomial, and execute univariate factorization.
             var x = max_var(p);
@@ -6704,20 +6749,20 @@ namespace polynomial {
             }
             else {
                 // Convert factors back into polynomial objects
-                TRACE("factor_bug", tout << "factoring fs constant: " << m().to_string(fs.get_constant()) << "\np:\n";
+                TRACE(factor_bug, tout << "factoring fs constant: " << m().to_string(fs.get_constant()) << "\np:\n";
                       p->display(tout, m()); tout << "\n";);
                 polynomial_ref f(pm());
                 unsigned num_factors = fs.distinct_factors();
                 for (unsigned i = 0; i < num_factors; i++) {
                     numeral_vector const & f1 = fs[i];
                     unsigned k1 = fs.get_degree(i);
-                    f = to_polynomial(f1.size(), f1.c_ptr(), x);
-                    TRACE("factor_bug",
+                    f = to_polynomial(f1.size(), f1.data(), x);
+                    TRACE(factor_bug,
                           tout << "uni-factor:\n"; upm().display(tout, f1); tout << "\n";
                           tout << "factor:\n" << f << "\n";);
                     r.push_back(f, k*k1);
                 }
-                TRACE("factor_bug", tout << "end-factors...\n";);
+                TRACE(factor_bug, tout << "end-factors...\n";);
                 SASSERT(m().is_one(fs.get_constant()) || m().is_minus_one(fs.get_constant()));
                 if (m().is_minus_one(fs.get_constant()) && k % 2 == 1)
                     flip_sign(r);
@@ -6728,7 +6773,7 @@ namespace polynomial {
             SASSERT(degree(p, x) > 2);
             SASSERT(is_primitive(p, x));
             SASSERT(is_square_free(p, x));
-            TRACE("factor", tout << "factor square free (degree > 2):\n"; p->display(tout, m_manager); tout << "\n";);
+            TRACE(factor, tout << "factor square free (degree > 2):\n"; p->display(tout, m_manager); tout << "\n";);
 
             // TODO: invoke Dejan's procedure
             r.push_back(const_cast<polynomial*>(p), k);
@@ -6752,8 +6797,8 @@ namespace polynomial {
         }
 
         void factor_core(polynomial const * p, factors & r, factor_params const & params) {
-            TRACE("factor", tout << "factor_core\np: "; p->display(tout, m_manager); tout << "\n";);
-            TRACE("factor_bug", tout << "factors r.get_constant(): " << m_manager.to_string(r.get_constant()) << "\n";);
+            TRACE(factor, tout << "factor_core\np: "; p->display(tout, m_manager); tout << "\n";);
+            TRACE(factor_bug, tout << "factors r.get_constant(): " << m_manager.to_string(r.get_constant()) << "\n";);
             SASSERT(!is_zero(p));
             if (is_const(p)) {
                 SASSERT(!is_zero(p));
@@ -6766,7 +6811,7 @@ namespace polynomial {
             scoped_numeral i(m_manager);
             polynomial_ref c(pm()), pp(pm());
             iccp(p, x, i, c, pp);
-            TRACE("factor", tout << "i: " << i << "\n";);
+            TRACE(factor, tout << "i: " << i << "\n";);
             acc_constant(r, i);
             factor_core(c, r, params);
 
@@ -6792,7 +6837,7 @@ namespace polynomial {
                     SASSERT(is_square_free(A, x));
                     SASSERT(degree(A, x) > 0);
                     checkpoint();
-                    TRACE("factor", tout << "factor_core main loop j: " << j << "\nA: " << A << "\nB: " << B << "\n";);
+                    TRACE(factor, tout << "factor_core main loop j: " << j << "\nA: " << A << "\nB: " << B << "\n";);
                     // A is of the form       P_j * P_{j+1} * P_{j+2}   * ... * P_k
                     // B is of the form             P_{j+1} * P_{j+2}^2 * ... * P_k^{k - j - 2}
                     gcd(A, B, D);
@@ -6804,7 +6849,7 @@ namespace polynomial {
                         factor_sqf_pp(C, r, x, j, params);
                     }
                     else {
-                        TRACE("factor", tout << "const C: " << C << "\n";);
+                        TRACE(factor, tout << "const C: " << C << "\n";);
                         SASSERT(C->size() == 1);
                         SASSERT(m_manager.is_one(C->a(0)) || m_manager.is_minus_one(C->a(0)));
                         if (m_manager.is_minus_one(C->a(0)) && j % 2 == 1)
@@ -6826,7 +6871,7 @@ namespace polynomial {
                 return;
             }
             factor_core(p, r, params);
-            TRACE("factor_bug", tout << "[factor] end, r.get_constant(): " << m_manager.to_string(r.get_constant()) << "\n";);
+            TRACE(factor_bug, tout << "[factor] end, r.get_constant(): " << m_manager.to_string(r.get_constant()) << "\n";);
         }
 
         polynomial * to_polynomial(unsigned sz, numeral const * p, var x) {
@@ -6837,7 +6882,7 @@ namespace polynomial {
                 coeffs.push_back(numeral());
                 m_manager.set(coeffs.back(), p[i]);
             }
-            return mk_univariate(x, sz-1, coeffs.c_ptr());
+            return mk_univariate(x, sz-1, coeffs.data());
         }
 
         polynomial * mk_glex_monic(polynomial const * p) {
@@ -7031,6 +7076,10 @@ namespace polynomial {
         return m_imp->hash(p);
     }
 
+    void manager::gcd_simplify(polynomial_ref& p, ineq_type t) {
+        m_imp->gcd_simplify(p, t);
+    }
+
     polynomial * manager::coeff(polynomial const * p, var x, unsigned k) {
         return m_imp->coeff(p, x, k);
     }
@@ -7075,7 +7124,7 @@ namespace polynomial {
         return m_imp->div(m1, m2);
     }
 
-    bool manager::div(monomial const * m1, monomial const * m2, monomial * & r) {
+    bool manager::div(monomial const * m1, monomial const * m2, monomial_ref & r) {
         return m_imp->div(m1, m2, r);
     }
 
@@ -7353,13 +7402,33 @@ namespace polynomial {
         return m_imp->is_nonneg(p);
     }
 
+    bool manager::ge(polynomial const* p, polynomial const* q) {
+        return m_imp->ge(p, q);
+    }
+
+
     void manager::rename(unsigned sz, var const * xs) {
         return m_imp->rename(sz, xs);
     }
 
     void manager::vars(polynomial const * p, var_vector & xs) {
+        xs.reset();
+        m_imp->begin_vars_incremental();
+        m_imp->vars(p, xs);
+        m_imp->end_vars_incremental(xs);
+    }
+
+    void manager::vars_incremental(polynomial const * p, var_vector & xs) {
         m_imp->vars(p, xs);
     }
+    void manager::begin_vars_incremental() {
+        m_imp->begin_vars_incremental();
+    }
+    
+    void manager::end_vars_incremental(var_vector & xs) {
+        m_imp->end_vars_incremental(xs);        
+    }
+
 
     polynomial * manager::substitute(polynomial const * p, var2mpq const & x2v) {
         return m_imp->substitute(p, x2v);
@@ -7418,17 +7487,20 @@ namespace polynomial {
         return m_imp->eval(p, x2v, r);
     }
 
-    void manager::display(std::ostream & out, monomial const * m, display_var_proc const & proc, bool user_star) const {
+    std::ostream& manager::display(std::ostream & out, monomial const * m, display_var_proc const & proc, bool user_star) const {
         m->display(out, proc, user_star);
+        return out;
     }
 
-    void manager::display(std::ostream & out, polynomial const * p, display_var_proc const & proc, bool use_star) const {
+    std::ostream& manager::display(std::ostream & out, polynomial const * p, display_var_proc const & proc, bool use_star) const {
         SASSERT(m_imp->consistent_coeffs(p));
         p->display(out, m_imp->m_manager, proc, use_star);
+        return out;
     }
 
-    void manager::display_smt2(std::ostream & out, polynomial const * p, display_var_proc const & proc) const {
+    std::ostream& manager::display_smt2(std::ostream & out, polynomial const * p, display_var_proc const & proc) const {
         p->display_smt2(out, m_imp->m_manager, proc);
+        return out;
     }
 };
 
@@ -7465,7 +7537,7 @@ polynomial::polynomial * convert(polynomial::manager & sm, polynomial::polynomia
             }
         }
     }
-    return tm.mk_polynomial(as.size(), as.c_ptr(), ms.c_ptr());
+    return tm.mk_polynomial(as.size(), as.data(), ms.data());
 }
 
 std::ostream & operator<<(std::ostream & out, polynomial_ref_vector const & seq) {

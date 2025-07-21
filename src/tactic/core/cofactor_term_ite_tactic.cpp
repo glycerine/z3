@@ -29,14 +29,13 @@ class cofactor_term_ite_tactic : public tactic {
 
     void process(goal & g) {
         ast_manager & m = g.m();
-        unsigned sz = g.size();
-        for (unsigned i = 0; i < sz; i++) {
+        unsigned idx = 0;
+        for (const auto& [f, dep, pr] : g) {
             if (g.inconsistent())
                 break;
-            expr * f = g.form(i);
             expr_ref new_f(m);
             m_elim_ite(f, new_f);
-            g.update(i, new_f, nullptr, g.dep(i));
+            g.update(idx++, new_f, nullptr, dep);            
         }
     }
 
@@ -50,25 +49,17 @@ public:
         return alloc(cofactor_term_ite_tactic, m, m_params);
     }
 
-    ~cofactor_term_ite_tactic() override {}
-    void updt_params(params_ref const & p) override { m_params = p; m_elim_ite.updt_params(p); }
+    char const* name() const override { return "cofactor"; }
+    void updt_params(params_ref const & p) override { m_params.append(p); m_elim_ite.updt_params(m_params); }
     void collect_param_descrs(param_descrs & r) override { m_elim_ite.collect_param_descrs(r); }
     
-    void operator()(goal_ref const & g,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
-        SASSERT(g->is_well_sorted());
+    void  operator()(goal_ref const & g, goal_ref_buffer& result) override {
         fail_if_proof_generation("cofactor-term-ite", g);
         fail_if_unsat_core_generation("cofactor-term-ite", g);
         tactic_report report("cofactor-term-ite", *g);
-        mc = nullptr; pc = nullptr; core = nullptr;
         process(*(g.get()));
         g->inc_depth();
         result.push_back(g.get());
-        TRACE("cofactor-term-ite", g->display(tout););
-        SASSERT(g->is_well_sorted());
     }
     
     void cleanup() override { return m_elim_ite.cleanup(); }

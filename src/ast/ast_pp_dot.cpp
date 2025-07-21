@@ -9,7 +9,8 @@ Abstract: Pretty-printer for proofs in Graphviz format
 #include "ast/ast_pp_dot.h"
 
 // string escaping for DOT
-std::string escape_dot(std::string const & s) {
+std::string escape_dot(const std::string &s)
+{
     std::string res;
     res.reserve(s.size()); // preallocate
     for (auto c : s) {
@@ -44,8 +45,6 @@ struct ast_pp_dot_st {
         m_printed(),
         m_to_print(),
         m_first(true) {}
-
-    ~ast_pp_dot_st() {};
     
     void push_term(const expr * a) { m_to_print.push_back(a); }        
 
@@ -82,7 +81,7 @@ private:
     }
     
     void pp_step(const proof * p) {
-        TRACE("pp_ast_dot_step", tout << " :kind " << p->get_kind() << " :num-args " << p->get_num_args() << "\n";);
+        TRACE(pp_ast_dot_step, tout << " :kind " << p->get_kind() << " :num-args " << p->get_num_args() << "\n";);
         if (m().has_fact(p)) {
             // print result
             expr* p_res = m().get_fact(p); // result of proof step

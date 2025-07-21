@@ -1,44 +1,68 @@
-
 /*++
 Copyright (c) 2015 Microsoft Corporation
 
 --*/
 
 #include<fstream>
+#include<iostream>
 #include<signal.h>
 #include<time.h>
-#include "opt/opt_context.h"
-#include "ast/ast_util.h"
-#include "ast/arith_decl_plugin.h"
 #include "util/gparams.h"
 #include "util/timeout.h"
+#include "util/cancel_eh.h"
+#include "util/scoped_timer.h"
+#include "util/mutex.h"
+#include "ast/ast_util.h"
+#include "ast/arith_decl_plugin.h"
+#include "ast/ast_pp.h"
 #include "ast/reg_decl_plugins.h"
+#include "model/model_smt2_pp.h"
+#include "opt/opt_context.h"
+#include "shell/opt_frontend.h"
 #include "opt/opt_parse.h"
 
 extern bool g_display_statistics;
+extern bool g_display_model;
 static bool g_first_interrupt = true;
 static opt::context* g_opt = nullptr;
 static double g_start_time = 0;
 static unsigned_vector g_handles;
+static mutex *display_stats_mux = new mutex;
 
+static void display_model(std::ostream& out) {
+    if (!g_opt)
+        return;
+    model_ref mdl;
+    g_opt->get_model(mdl);
+    if (mdl) 
+        model_smt2_pp(out, g_opt->get_manager(), *mdl, 0);
+}
 
-
-static void display_results() {
-    if (g_opt) {
-        for (unsigned i = 0; i < g_handles.size(); ++i) {
-            expr_ref lo = g_opt->get_lower(g_handles[i]);
-            expr_ref hi = g_opt->get_upper(g_handles[i]);
-            if (lo == hi) {
-                std::cout << "   " << lo << "\n";
-            }
-            else {
-                std::cout << "  [" << lo << ":" << hi << "]\n";
-            }
+static void display_objective() {
+    if (!g_opt)
+        return;
+    std::ostream& out = std::cout;
+    for (unsigned h : g_handles) {
+        expr_ref lo = g_opt->get_lower(h);
+        expr_ref hi = g_opt->get_upper(h);
+        if (lo == hi) {
+            out << "   " << lo << "\n";
+        }
+        else {
+            out << "  [" << lo << ":" << hi << "]\n";
         }
     }
 }
 
+
+static void display_model() {    
+    if (g_display_model) 
+        display_model(std::cout);
+}
+
+
 static void display_statistics() {
+    lock_guard lock(*display_stats_mux);
     if (g_display_statistics && g_opt) {
         ::statistics stats;
         g_opt->collect_statistics(stats);
@@ -46,8 +70,6 @@ static void display_statistics() {
         double end_time = static_cast<double>(clock());
         std::cout << "time:                " << (end_time - g_start_time)/CLOCKS_PER_SEC << " secs\n";
     }    
-
-    display_results();
 }
 
 static void STD_CALL on_ctrl_c(int) {
@@ -57,71 +79,71 @@ static void STD_CALL on_ctrl_c(int) {
     }
     else {
         signal (SIGINT, SIG_DFL);
-        #pragma omp critical (g_display_stats) 
-        {
-            display_statistics();
-        }
+        display_statistics();
         raise(SIGINT);
     }
 }
 
 static void on_timeout() {
-    #pragma omp critical (g_display_stats) 
-    {
-        display_statistics();
-        exit(0);
-    }
+    display_statistics();
+    _Exit(0);
 }
 
-static unsigned parse_opt(std::istream& in, bool is_wcnf) {
+static unsigned parse_opt(std::istream& in, opt_format f) {
     ast_manager m;
     reg_decl_plugins(m);
     opt::context opt(m);
     g_opt = &opt;
     params_ref p = gparams::get_module("opt");
     opt.updt_params(p);
-    if (is_wcnf) {
+    switch (f) {
+    case wcnf_t:
         parse_wcnf(opt, in, g_handles);
-    }
-    else {
+        break;
+    case opb_t:
         parse_opb(opt, in, g_handles);
+        break;
+    case lp_t:
+        parse_lp(opt, in, g_handles);
+        break;
     }
     try {
-        lbool r = opt.optimize();
+        cancel_eh<reslimit> eh(m.limit());
+        unsigned timeout = std::stoul(gparams::get_value("timeout"));
+        unsigned rlimit = std::stoi(gparams::get_value("rlimit"));
+        scoped_timer timer(timeout, &eh);
+        scoped_rlimit _rlimit(m.limit(), rlimit);
+        expr_ref_vector asms(m);
+        lbool r = opt.optimize(asms);
         switch (r) {
         case l_true:  std::cout << "sat\n"; break;
         case l_false: std::cout << "unsat\n"; break;
         case l_undef: std::cout << "unknown\n"; break;
         }
-        DEBUG_CODE(
-            if (false && r == l_true) {
-                model_ref mdl;
-                opt.get_model(mdl);
-                expr_ref_vector hard(m);
-                opt.get_hard_constraints(hard);
-                for (unsigned i = 0; i < hard.size(); ++i) {
-                    std::cout << "validate: " << i << "\n";
-                    expr_ref tmp(m);
-                    VERIFY(mdl->eval(hard[i].get(), tmp));
-                    if (!m.is_true(tmp)) {
-                        std::cout << tmp << "\n";
-                    }
+        
+        if (r != l_false && gparams::get_ref().get_bool("model_validate", false)) {
+            model_ref mdl;
+            opt.get_model(mdl);
+            expr_ref_vector hard(m);
+            opt.get_hard_constraints(hard);
+            for (expr* h : hard) {
+                if (!mdl->is_true(h)) {
+                    std::cout << mk_pp(h, m) << " evaluates to: " << (*mdl)(h) << "\n";
                 }
-            });
+            }
+        }
     }
     catch (z3_exception & ex) {
-        std::cerr << ex.msg() << "\n";
+        std::cerr << ex.what() << "\n";
     }
-    #pragma omp critical (g_display_stats) 
-    {
-        display_statistics();
-        register_on_timeout_proc(nullptr);
-        g_opt = nullptr;
-    }    
+    display_statistics();
+    display_model();
+    display_objective();
+    g_opt = nullptr;
     return 0;
 }
 
-unsigned parse_opt(char const* file_name, bool is_wcnf) {
+unsigned parse_opt(char const* file_name, opt_format f) {
     g_first_interrupt = true;
     g_start_time = static_cast<double>(clock());
     register_on_timeout_proc(on_timeout);
@@ -132,10 +154,10 @@ unsigned parse_opt(char const* file_name, bool is_wcnf) {
             std::cerr << "(error \"failed to open file '" << file_name << "'\")" << std::endl;
             exit(ERR_OPEN_FILE);
         }
-        return parse_opt(in, is_wcnf);
+        return parse_opt(in, f);
     }
     else {
-        return parse_opt(std::cin, is_wcnf);
+        return parse_opt(std::cin, f);
     }
 }
 

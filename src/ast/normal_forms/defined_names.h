@@ -17,8 +17,7 @@ Author:
 Revision History:
 
 --*/
-#ifndef DEFINED_NAMES_H_
-#define DEFINED_NAMES_H_
+#pragma once
 
 #include "ast/ast.h"
 
@@ -77,6 +76,11 @@ public:
     */
     bool mk_pos_name(expr * e, expr_ref & new_def, proof_ref & new_def_pr, app_ref & n, proof_ref & pr);
 
+    /**
+       \brief Create a definition for 'n' using 'e'.
+     */
+    expr_ref mk_definition(expr * e, app * n);
+
     void push();
     void pop(unsigned num_scopes);
     void reset();
@@ -85,5 +89,4 @@ public:
     func_decl * get_name_decl(unsigned i) const;
 };
 
-#endif /* DEFINED_NAMES_H_ */
 

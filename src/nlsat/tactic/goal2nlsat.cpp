@@ -98,15 +98,15 @@ struct goal2nlsat::imp {
         ptr_buffer<polynomial::polynomial> ps;
         polynomial::factors fs(m_pm);
         m_pm.factor(p, fs, m_fparams);
-        TRACE("goal2nlsat_bug", tout << "factors:\n" << fs << "\n";); 
+        TRACE(goal2nlsat_bug, tout << "factors:\n" << fs << "\n";); 
         SASSERT(fs.distinct_factors() > 0);
         for (unsigned i = 0; i < fs.distinct_factors(); i++) {
             ps.push_back(fs[i]);
             is_even.push_back(fs.get_degree(i) % 2 == 0);
         }
-        if (m_qm.is_neg(fs.get_constant()))
-            k = flip(k);
-        return m_solver.mk_ineq_atom(k, ps.size(), ps.c_ptr(), is_even.c_ptr());
+        if (m_qm.is_neg(fs.get_constant()))             
+            k = flip(k);            
+        return m_solver.mk_ineq_atom(k, ps.size(), ps.data(), is_even.data());
     }
 
     nlsat::literal process_atom(app * f, nlsat::atom::kind k) {
@@ -126,7 +126,7 @@ struct goal2nlsat::imp {
         m_qm.neg(d2);
         polynomial_ref p(m_pm);
         p = m_pm.addmul(d1, m_pm.mk_unit(), p1, d2, m_pm.mk_unit(), p2);
-        TRACE("goal2nlsat_bug", tout << mk_pp(f, m) << " p: " << p << "\nk: " << k << "\n";);
+        TRACE(goal2nlsat_bug, tout << mk_pp(f, m) << " p: " << p << "\nk: " << k << "\n";);
         if (is_const(p)) {
             int sign;
             if (is_zero(p))
@@ -194,14 +194,14 @@ struct goal2nlsat::imp {
                 switch (to_app(f)->get_decl_kind()) {
                 case OP_TRUE:
                 case OP_FALSE:
-                    TRACE("goal2nlsat", tout << "f: " << mk_pp(f, m) << "\n";);
+                    TRACE(goal2nlsat, tout << "f: " << mk_pp(f, m) << "\n";);
                     throw tactic_exception("apply simplify before applying nlsat");
                 case OP_AND:
                 case OP_OR:
-                case OP_IFF:
                 case OP_XOR:
                 case OP_NOT:
                 case OP_IMPLIES:
+                case OP_ITE:
                     throw tactic_exception("convert goal into cnf before applying nlsat");
                 case OP_DISTINCT:
                     throw tactic_exception("eliminate distinct operator (use tactic '(using-params simplify :blast-distinct true)') before applying nlsat");
@@ -248,10 +248,11 @@ struct goal2nlsat::imp {
         for (unsigned i = 0; i < num_lits; i++) {
             ls.push_back(process_literal(lits[i]));
         }
-        m_solver.mk_clause(ls.size(), ls.c_ptr(), dep);
+        m_solver.mk_clause(ls.size(), ls.data(), dep);
     }
 
     void operator()(goal const & g) {
+        TRACE(goal2nlsat, g.display(tout););
         if (has_term_ite(g))
             throw tactic_exception("eliminate term-ite before applying nlsat");
         unsigned sz = g.size();
@@ -364,7 +365,7 @@ public:
                 //expr*    x = m_x2t->find(ra->x());
                 std::ostringstream strm;
                 s.display(strm, l.sign()?~l:l);
-                result = m.mk_const(symbol(strm.str().c_str()), m.mk_bool_sort());
+                result = m.mk_const(symbol(strm.str()), m.mk_bool_sort());
             }
         }
 

@@ -17,8 +17,6 @@ Revision History:
 
 --*/
 #include "tactic/tactical.h"
-#include "tactic/filter_model_converter.h"
-#include "util/cooperate.h"
 #include "qe/qe.h"
 
 class qe_tactic : public tactic {
@@ -45,18 +43,11 @@ class qe_tactic : public tactic {
         }
 
         void checkpoint() {
-            if (m.canceled()) 
-                throw tactic_exception(m.limit().get_cancel_msg());
-            cooperate("qe");
+            tactic::checkpoint(m);
         }
 
         void operator()(goal_ref const & g, 
-                        goal_ref_buffer & result, 
-                        model_converter_ref & mc, 
-                        proof_converter_ref & pc,
-                        expr_dependency_ref & core) {
-            SASSERT(g->is_well_sorted());
-            mc = nullptr; pc = nullptr; core = nullptr;
+                        goal_ref_buffer & result) {
             tactic_report report("qe", *g);
             m_fparams.m_model = g->models_enabled();
             proof_ref new_pr(m);
@@ -74,6 +65,7 @@ class qe_tactic : public tactic {
                 m_qe(m.mk_true(), f, new_f);
                 new_pr = nullptr;
                 if (produce_proofs) {
+                    new_pr = m.mk_rewrite(f, new_f);
                     new_pr = m.mk_modus_ponens(g->pr(i), new_pr);
                 }
                 g->update(i, new_f, new_pr, g->dep(i));                
@@ -81,8 +73,6 @@ class qe_tactic : public tactic {
             g->inc_depth();
             g->elim_true();
             result.push_back(g.get());
-            TRACE("qe", g->display(tout););
-            SASSERT(g->is_well_sorted());
         }
 
         void collect_statistics(statistics & st) const {
@@ -110,9 +100,11 @@ public:
         dealloc(m_imp);
     }
 
+    char const* name() const override { return "qe"; }
+
     void updt_params(params_ref const & p) override {
-        m_params = p;
-        m_imp->updt_params(p);
+        m_params.append(p);
+        m_imp->updt_params(m_params);
     }
 
    
@@ -121,12 +113,9 @@ public:
         m_imp->collect_param_descrs(r);
     }
     
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
-        (*m_imp)(in, result, mc, pc, core);
+    void operator()(goal_ref const & in, 
+                    goal_ref_buffer & result) override {
+        (*m_imp)(in, result);
         m_st.reset();
         m_imp->collect_statistics(m_st);
         

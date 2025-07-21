@@ -178,7 +178,7 @@ namespace datalog {
         for(unsigned i=0; i<rel_cnt; i++) {
             inner_rels.push_back(get_manager().mk_empty_relation(s, spec[i]));
         }
-        return alloc(product_relation,*this, s, inner_rels.size(), inner_rels.c_ptr());
+        return alloc(product_relation,*this, s, inner_rels.size(), inner_rels.data());
     }
 
     relation_base * product_relation_plugin::mk_full(func_decl* p, const relation_signature & s, family_id kind) {
@@ -195,7 +195,7 @@ namespace datalog {
         for(unsigned i=0; i<rel_cnt; i++) {
             inner_rels.push_back(get_manager().mk_full_relation(s, p, spec[i]));
         }
-        return alloc(product_relation,*this, s, inner_rels.size(), inner_rels.c_ptr());
+        return alloc(product_relation,*this, s, inner_rels.size(), inner_rels.data());
     }
 
     relation_base * product_relation_plugin::mk_full(func_decl* p, const relation_signature & s) {
@@ -414,8 +414,8 @@ namespace datalog {
                 const unsigned * cols1, const unsigned * cols2) 
             : convenient_relation_join_fn(r1.get_signature(), r2.get_signature(), col_cnt, cols1, cols2),
               m_plugin(p) {
-            init(r1.get_signature(), r1.size(), r1.m_relations.c_ptr(), 
-                 r2.get_signature(), r2.size(), r2.m_relations.c_ptr(), col_cnt, cols1, cols2);
+            init(r1.get_signature(), r1.size(), r1.m_relations.data(), 
+                 r2.get_signature(), r2.size(), r2.m_relations.data(), col_cnt, cols1, cols2);
         }
 
         join_fn(product_relation_plugin& p, relation_base const& r1, product_relation const& r2, unsigned col_cnt,
@@ -423,7 +423,7 @@ namespace datalog {
             : convenient_relation_join_fn(r1.get_signature(), r2.get_signature(), col_cnt, cols1, cols2),
               m_plugin(p) {
             relation_base const* rels1[1] = { &r1 };
-            init(r1.get_signature(), 1, rels1, r2.get_signature(), r2.size(), r2.m_relations.c_ptr(), col_cnt, cols1, cols2);
+            init(r1.get_signature(), 1, rels1, r2.get_signature(), r2.size(), r2.m_relations.data(), col_cnt, cols1, cols2);
         }
 
         join_fn(product_relation_plugin& p, product_relation const& r1, relation_base const& r2, unsigned col_cnt,
@@ -431,7 +431,7 @@ namespace datalog {
             : convenient_relation_join_fn(r1.get_signature(), r2.get_signature(), col_cnt, cols1, cols2),
               m_plugin(p) {
             relation_base const* rels2[1] = { &r2 };
-            init(r1.get_signature(), r1.size(), r1.m_relations.c_ptr(), r2.get_signature(), 1, rels2, col_cnt, cols1, cols2);
+            init(r1.get_signature(), r1.size(), r1.m_relations.data(), r2.get_signature(), 1, rels2, col_cnt, cols1, cols2);
         }
 
         join_fn(product_relation_plugin& p, relation_base const& r1, relation_base const& r2, unsigned col_cnt,
@@ -450,7 +450,7 @@ namespace datalog {
         }
 
         relation_base * operator()(const relation_base & _r1, const relation_base & _r2) override {
-            TRACE("dl", _r1.display(tout); _r2.display(tout););
+            TRACE(dl, _r1.display(tout); _r2.display(tout););
             ptr_vector<relation_base> relations;
             unsigned sz = m_joins.size();
             relation_base* result = nullptr;
@@ -459,8 +459,8 @@ namespace datalog {
                 relation_base const& r2 = (m_kind2[i] == T_FULL)?(*m_full[m_offset2[i]]):access(m_offset2[i], _r2);
                 relations.push_back((*m_joins[i])(r1, r2));
             }
-            result = alloc(product_relation, m_plugin, get_result_signature(), sz, relations.c_ptr());
-            TRACE("dl",result->display(tout););
+            result = alloc(product_relation, m_plugin, get_result_signature(), sz, relations.data());
+            TRACE(dl,result->display(tout););
             return result;
         }
     };
@@ -501,8 +501,8 @@ namespace datalog {
             for (unsigned i = 0; i < r.size(); ++i) {
                 relations.push_back((*m_transforms[i])(r[i]));
             }
-            relation_base* result = alloc(product_relation, p, m_sig, relations.size(), relations.c_ptr());
-            TRACE("dl", _r.display(tout); result->display(tout););
+            relation_base* result = alloc(product_relation, p, m_sig, relations.size(), relations.data());
+            TRACE(dl, _r.display(tout); result->display(tout););
             return result;
         }
     };
@@ -517,7 +517,7 @@ namespace datalog {
             }
             relation_signature s;
             relation_signature::from_project(r.get_signature(), col_cnt, removed_cols, s);
-            return alloc(transform_fn, s, projs.size(), projs.c_ptr());
+            return alloc(transform_fn, s, projs.size(), projs.data());
         }
         return nullptr;
     }
@@ -532,7 +532,7 @@ namespace datalog {
             }
             relation_signature s;
             relation_signature::from_rename(r.get_signature(), cycle_len, permutation_cycle, s);
-            return alloc(transform_fn, s, trans.size(), trans.c_ptr());
+            return alloc(transform_fn, s, trans.size(), trans.data());
         }
         return nullptr;
     }
@@ -556,7 +556,7 @@ namespace datalog {
             else {
                 u = rmgr.mk_union_fn(r1, r2, delta);
             }
-            TRACE("dl_verbose", tout << r1.get_plugin().get_name() << " " << r2.get_plugin().get_name() << " " << (u?"found":"not found") << "\n";); 
+            TRACE(dl_verbose, tout << r1.get_plugin().get_name() << " " << r2.get_plugin().get_name() << " " << (u?"found":"not found") << "\n";); 
             m_unions.back().push_back(u);
         }
 
@@ -603,7 +603,7 @@ namespace datalog {
             scoped_ptr<relation_intersection_filter_fn> intersect_fun = 
                 m_rmgr.mk_filter_by_intersection_fn(tgt, src);
             if (!intersect_fun) {
-                TRACE("dl", tgt.display(tout << "tgt\n"); src.display(tout << "src\n");); 
+                TRACE(dl, tgt.display(tout << "tgt\n"); src.display(tout << "src\n");); 
                 warning_msg("intersection does not exist");
                 return;
             }
@@ -636,7 +636,7 @@ namespace datalog {
         }
 
         void operator()(relation_base& _tgt, const relation_base& _src, relation_base* _delta) override {
-            TRACE("dl", _tgt.display(tout << "dst:\n"); _src.display(tout  << "src:\n"););
+            TRACE(dl, _tgt.display(tout << "dst:\n"); _src.display(tout  << "src:\n"););
             SASSERT(m_plugin.check_kind(_tgt));
             SASSERT(m_plugin.check_kind(_src));
             SASSERT(!_delta || m_plugin.check_kind(*_delta));
@@ -662,15 +662,15 @@ namespace datalog {
                         continue; //this is the basic union which we will perform later
                     }
                     if (can_do_inner_union(i, j) && can_do_inner_union(j, i)) {
-                        TRACE("dl", itgt.display(tout << "tgt:\n"); src[j].display(tout << "src:\n"););
+                        TRACE(dl, itgt.display(tout << "tgt:\n"); src[j].display(tout << "src:\n"););
                         // union[i][j]
                         scoped_rel<relation_base> one_side_union = itgt.clone();
                         scoped_rel<relation_base> one_side_delta = fresh_delta ? fresh_delta->clone() : nullptr;
-                        TRACE("dl", one_side_union->display(tout << "union 1:\n"); src[j].display(tout););
+                        TRACE(dl, one_side_union->display(tout << "union 1:\n"); src[j].display(tout););
                         do_inner_union(i, j, *one_side_union, src[j], one_side_delta.get());
-                        TRACE("dl", one_side_union->display(tout << "union:\n"););
+                        TRACE(dl, one_side_union->display(tout << "union:\n"););
                         do_destructive_intersection(side_result, one_side_union);                        
-                        TRACE("dl", 
+                        TRACE(dl, 
                               side_result->display(tout << "inner-union: " << i << " " << j << "\n");
                               itgt.display(tout << "tgt:\n"););
                         if (one_side_delta) {
@@ -680,11 +680,11 @@ namespace datalog {
                         // union[j][i]
                         one_side_union = src[i].clone();
                         one_side_delta = fresh_delta ? fresh_delta->clone() : nullptr;
-                        TRACE("dl", one_side_union->display(tout << "union 2:\n"); tgt[j].display(tout););
+                        TRACE(dl, one_side_union->display(tout << "union 2:\n"); tgt[j].display(tout););
                         do_inner_union(i, j, *one_side_union, tgt[j], one_side_delta.get());
-                        TRACE("dl", one_side_union->display(tout << "union:\n"););
+                        TRACE(dl, one_side_union->display(tout << "union:\n"););
                         do_destructive_intersection(side_result, one_side_union);
-                        TRACE("dl", 
+                        TRACE(dl, 
                               side_result->display(tout << "inner-union: " << i << " " << j << "\n");
                               itgt.display(tout << "tgt:\n"););
                         if (one_side_delta) {
@@ -709,7 +709,7 @@ namespace datalog {
                 
                 if (side_result) {
                     do_intersection(itgt, *side_result);
-                    TRACE("dl", side_result->display(tout << "inner-union-end: " << i << "\n"););
+                    TRACE(dl, side_result->display(tout << "inner-union-end: " << i << "\n"););
                 }
                 if (fresh_delta) {
                     do_destructive_intersection(fresh_delta,side_delta);
@@ -726,7 +726,7 @@ namespace datalog {
                     }
                 }
             }
-            TRACE("dl", _tgt.display(tout << "dst':\n"); 
+            TRACE(dl, _tgt.display(tout << "dst':\n"); 
                   if (_delta)  _delta->display(tout  << "delta:\n"); ;);
         }
     };
@@ -749,7 +749,7 @@ namespace datalog {
 
 
         void operator()(relation_base& _tgt, const relation_base& _src, relation_base* _delta) override {
-            TRACE("dl_verbose", _tgt.display(tout << "dst:\n"); _src.display(tout  << "src:\n"););
+            TRACE(dl_verbose, _tgt.display(tout << "dst:\n"); _src.display(tout  << "src:\n"););
             product_relation& tgt = get(_tgt);
             product_relation const& src0 = get(_src);
             product_relation* delta = _delta ? get(_delta) : nullptr;
@@ -770,7 +770,7 @@ namespace datalog {
                 SASSERT(m_aligned_union_fun);
             }
             (*m_aligned_union_fun)(tgt, src, delta);
-            TRACE("dl", _tgt.display(tout << "dst':\n"); 
+            TRACE(dl, _tgt.display(tout << "dst':\n"); 
                         if (_delta) _delta->display(tout  << "delta:\n"););
         }
     };
@@ -784,7 +784,7 @@ namespace datalog {
                 m_inner_union_fun(inner_union_fun) {}
 
         void operator()(relation_base& tgt, const relation_base& _src, relation_base* delta) override {
-            TRACE("dl", tgt.display(tout); _src.display(tout); );
+            TRACE(dl, tgt.display(tout); _src.display(tout); );
             product_relation const& src = get(_src);
             (*m_inner_union_fun)(tgt, src[m_single_rel_idx], delta);
         }
@@ -799,7 +799,7 @@ namespace datalog {
             return alloc(unaligned_union_fn, get(tgt), get(src), get(delta), is_widen);
         }
         if (check_kind(src)) {
-            TRACE("dl", tgt.display(tout << "different kinds"); src.display(tout););
+            TRACE(dl, tgt.display(tout << "different kinds"); src.display(tout););
             const product_relation & p_src = get(src);
             unsigned single_idx;
             if(p_src.try_get_single_non_transparent(single_idx)) {
@@ -837,7 +837,7 @@ namespace datalog {
        ~mutator_fn() override { dealloc_ptr_vector_content(m_mutators); }
 
         void operator()(relation_base & _r) override {
-            TRACE("dl", _r.display(tout););
+            TRACE(dl, _r.display(tout););
             product_relation& r = get(_r);
             SASSERT(m_mutators.size() == r.size());
             for (unsigned i = 0; i < r.size(); ++i) {
@@ -846,7 +846,7 @@ namespace datalog {
                     (*m)(r[i]);
                 }
             }
-            TRACE("dl", _r.display(tout););
+            TRACE(dl, _r.display(tout););
         }
     };
 
@@ -864,7 +864,7 @@ namespace datalog {
                 if (m) found = true;
             }
             if (found) {
-                return alloc(mutator_fn, mutators.size(), mutators.c_ptr());
+                return alloc(mutator_fn, mutators.size(), mutators.data());
             }
         }
         return nullptr;
@@ -882,7 +882,7 @@ namespace datalog {
                 if (m) found = true;
             }
             if (found) {
-                return alloc(mutator_fn, mutators.size(), mutators.c_ptr());
+                return alloc(mutator_fn, mutators.size(), mutators.data());
             }
         }
         return nullptr;
@@ -914,7 +914,7 @@ namespace datalog {
         ~filter_interpreted_fn() override { dealloc_ptr_vector_content(m_mutators); }
 
         void operator()(relation_base& _r) override {
-            TRACE("dl", _r.display(tout););
+            TRACE(dl, _r.display(tout););
             product_relation const& r = get(_r);
             for (unsigned i = 0; i < m_attach.size(); ++i) {
                 m_mutators[m_attach[i].first]->attach(r[m_attach[i].second]);
@@ -922,7 +922,7 @@ namespace datalog {
             for (unsigned i = 0; i < m_mutators.size(); ++i) {
                 (*m_mutators[i])(r[i]);
             }
-            TRACE("dl", _r.display(tout););
+            TRACE(dl, _r.display(tout););
         }      
     };
 
@@ -990,7 +990,7 @@ namespace datalog {
             return;
         }
 
-        TRACE("dl", {
+        TRACE(dl, {
                 ast_manager& m = get_ast_manager_from_rel_manager(get_manager());
                 sig.output(m, tout); tout << "\n";
                 for (unsigned i = 0; i < spec.size(); ++i) {
@@ -1030,6 +1030,7 @@ namespace datalog {
             }
             new_rels.push_back(irel);
         }
+        (void)old_remain;
         SASSERT(old_remain==0); //the new specification must be a superset of the old one
         m_relations = new_rels;
 
@@ -1086,7 +1087,7 @@ namespace datalog {
             relations.push_back((*this)[i].clone());
         }
         product_relation_plugin& p = get_plugin();
-        return alloc(product_relation, p, get_signature(), relations.size(), relations.c_ptr());
+        return alloc(product_relation, p, get_signature(), relations.size(), relations.data());
     }
 
     product_relation * product_relation::complement(func_decl*) const {
@@ -1119,7 +1120,7 @@ namespace datalog {
             m_relations[i]->to_formula(tmp);
             conjs.push_back(tmp);
         }
-        bool_rewriter(m).mk_and(conjs.size(), conjs.c_ptr(), fml);
+        bool_rewriter(m).mk_and(conjs.size(), conjs.data(), fml);
     }
 
     void product_relation::display(std::ostream & out) const {

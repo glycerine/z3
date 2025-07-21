@@ -44,7 +44,7 @@ public:
     void operator()(expr* fml, app_ref_vector& vars, bool& is_fa, expr_ref& result, bool use_fresh, bool rewrite_ok) {
         quantifier_type qt = Q_none_pos;
         pull_quantifier(fml, qt, vars, result, use_fresh, rewrite_ok);
-        TRACE("qe_verbose", 
+        TRACE(qe_verbose, 
               tout << mk_pp(fml, m) << "\n";
               tout << mk_pp(result, m) << "\n";);
         SASSERT(is_positive(qt));
@@ -54,7 +54,7 @@ public:
     void pull_exists(expr* fml, app_ref_vector& vars, expr_ref& result, bool use_fresh, bool rewrite_ok) {
         quantifier_type qt = Q_exists_pos;
         pull_quantifier(fml, qt, vars, result, use_fresh, rewrite_ok);
-        TRACE("qe_verbose", 
+        TRACE(qe_verbose, 
               tout << mk_pp(fml, m) << "\n";
               tout << mk_pp(result, m) << "\n";);
     }
@@ -63,10 +63,10 @@ public:
         quantifier_type qt = is_forall?Q_forall_pos:Q_exists_pos;
         expr_ref result(m);
         pull_quantifier(fml, qt, vars, result, use_fresh, rewrite_ok);
-        TRACE("qe_verbose", 
+        TRACE(qe_verbose, 
               tout << mk_pp(fml, m) << "\n";
               tout << mk_pp(result, m) << "\n";);
-        fml = result;
+        fml = std::move(result);
     }
     
     void extract_quantifier(quantifier* q, app_ref_vector& vars, expr_ref& result, bool use_fresh) {
@@ -78,13 +78,13 @@ public:
                                : m.mk_const (sym, s);
             vars.push_back(a);
         }
-        expr * const * exprs = (expr* const*) (vars.c_ptr() + vars.size()- nd);
-        instantiate(m, q, exprs, result);
+        expr * const * exprs = (expr* const*) (vars.data() + vars.size()- nd);
+        result = instantiate(m, q, exprs);
     }
 
-    unsigned pull_quantifier(bool is_forall, expr_ref& fml, ptr_vector<sort>* sorts, svector<symbol>* names, bool use_fresh, bool rewrite_ok) {
+    unsigned pull_quantifier(bool _is_forall, expr_ref& fml, ptr_vector<sort>* sorts, svector<symbol>* names, bool use_fresh, bool rewrite_ok) {
         unsigned index = var_counter().get_next_var(fml);
-        while (is_quantifier(fml) && (is_forall == to_quantifier(fml)->is_forall())) {
+        while (is_quantifier(fml) && _is_forall == is_forall(fml)) {
             quantifier* q = to_quantifier(fml);
             index += q->get_num_decls();
             if (names) {
@@ -99,7 +99,7 @@ public:
             return index;
         }
         app_ref_vector vars(m);
-        pull_quantifier(is_forall, fml, vars, use_fresh, rewrite_ok);
+        pull_quantifier(_is_forall, fml, vars, use_fresh, rewrite_ok);
         if (vars.empty()) {
             return index;
         }
@@ -113,9 +113,9 @@ public:
                 bound_names.push_back(v->get_decl()->get_name());
             }                
             if (sorts) {
-                bound_sorts.push_back(m.get_sort(v));
+                bound_sorts.push_back(v->get_sort());
             }
-            rep.insert(v, m.mk_var(index++, m.get_sort(v)));
+            rep.insert(v, m.mk_var(index++, v->get_sort()));
         }
         if (names && !bound_names.empty()) {
             bound_names.reverse();
@@ -214,12 +214,10 @@ private:
                     pull_quantifier(a->get_arg(i), qt, vars, tmp, use_fresh, rewrite_ok);
                     args.push_back(tmp);
                 }
-                if (rewrite_ok) {
-                m_rewriter.mk_and(args.size(), args.c_ptr(), result);
-            }
-                else {
-                    result = m.mk_and (args.size (), args.c_ptr ());
-                }
+                if (rewrite_ok) 
+                    m_rewriter.mk_and(args.size(), args.data(), result);
+                else 
+                    result = m.mk_and (args.size (), args.data ());
             }
             else if (m.is_or(fml)) {
                 num_args = to_app(fml)->get_num_args();
@@ -227,12 +225,10 @@ private:
                     pull_quantifier(to_app(fml)->get_arg(i), qt, vars, tmp, use_fresh, rewrite_ok);
                     args.push_back(tmp);
                 }
-                if (rewrite_ok) {
-                m_rewriter.mk_or(args.size(), args.c_ptr(), result);
-            }
-                else {
-                    result = m.mk_or (args.size (), args.c_ptr ());
-                }
+                if (rewrite_ok) 
+                    m_rewriter.mk_or(args.size(), args.data(), result);
+                else 
+                    result = m.mk_or (args.size (), args.data ());
             }
             else if (m.is_not(fml)) {
                 pull_quantifier(to_app(fml)->get_arg(0), negate(qt), vars, tmp, use_fresh, rewrite_ok);
@@ -259,7 +255,7 @@ private:
                     result = m.mk_ite(t1, tt2, tt3);
                 }
             }
-            else if ((m.is_eq(fml, t1, t2) && m.is_bool(t1)) || m.is_iff(fml, t1, t2)) {
+            else if (m.is_eq(fml, t1, t2) && m.is_bool(t1)) {
                 expr_ref tt1(m), tt2(m), ntt1(m), ntt2(m), nt1(m), nt2(m);
                 pull_quantifier(t1, qt, vars, tt1, use_fresh, rewrite_ok);
                 pull_quantifier(t2, qt, vars, tt2, use_fresh, rewrite_ok);
@@ -277,12 +273,16 @@ private:
         }
         case AST_QUANTIFIER: {
             quantifier* q = to_quantifier(fml);
-            expr_ref tmp(m);
-            if (!is_compatible(qt, q->is_forall())) {
+            if (is_lambda(q)) {
                 result = fml;
                 break;
             }
-            set_quantifier_type(qt, q->is_forall());
+            expr_ref tmp(m);
+            if (!is_compatible(qt, is_forall(q))) {
+                result = fml;
+                break;
+            }
+            set_quantifier_type(qt, is_forall(q));
             extract_quantifier(q, vars, tmp, use_fresh);
             pull_quantifier(tmp, qt, vars, result, use_fresh, rewrite_ok);
             break;

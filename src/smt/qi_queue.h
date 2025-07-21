@@ -16,18 +16,17 @@ Author:
 Revision History:
 
 --*/
-#ifndef QI_QUEUE_H_
-#define QI_QUEUE_H_
+#pragma once
 
 #include "ast/ast.h"
-#include "smt/smt_quantifier_stat.h"
+#include "ast/quantifier_stat.h"
+#include "ast/rewriter/cached_var_subst.h"
+#include "parsers/util/cost_parser.h"
 #include "smt/smt_checker.h"
 #include "smt/smt_quantifier.h"
-#include "smt/params/qi_params.h"
 #include "smt/fingerprints.h"
-#include "parsers/util/cost_parser.h"
-#include "smt/cost_evaluator.h"
-#include "smt/cached_var_subst.h"
+#include "params/qi_params.h"
+#include "ast/cost_evaluator.h"
 #include "util/statistics.h"
 
 namespace smt {
@@ -42,7 +41,7 @@ namespace smt {
     class qi_queue {
         quantifier_manager &          m_qm;
         context &                     m_context;
-        ast_manager &                 m_manager;
+        ast_manager &                 m;
         qi_params &                   m_params;
         qi_queue_stats                m_stats;
         checker                       m_checker;
@@ -52,7 +51,7 @@ namespace smt {
         cost_evaluator                m_evaluator;
         cached_var_subst              m_subst;
         svector<float>                m_vals;
-        double                        m_eager_cost_threshold;
+        double                        m_eager_cost_threshold = 0;
         struct entry {
             fingerprint * m_qb;
             float         m_cost;
@@ -72,7 +71,7 @@ namespace smt {
         svector<scope>                m_scopes;
 
         void init_parser_vars();
-        quantifier_stat * set_values(quantifier * q, app * pat, unsigned generation, unsigned min_top_generation, unsigned max_top_generation, float cost);
+        q::quantifier_stat * set_values(quantifier * q, app * pat, unsigned generation, unsigned min_top_generation, unsigned max_top_generation, float cost);
         float get_cost(quantifier * q, app * pat, unsigned generation, unsigned min_top_generation, unsigned max_top_generation);
         unsigned get_new_gen(quantifier * q, unsigned generation, float cost);
         void instantiate(entry & ent);
@@ -81,7 +80,6 @@ namespace smt {
 
     public:
         qi_queue(quantifier_manager & qm, context & ctx, qi_params & params);
-        ~qi_queue();
         void setup();
         /**
            \brief Insert a new quantifier in the queue, f contains the quantifier and bindings.
@@ -100,5 +98,4 @@ namespace smt {
     };
 };
 
-#endif /* QI_QUEUE_H_ */
 

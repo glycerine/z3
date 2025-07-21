@@ -18,6 +18,7 @@ Revision History:
 --*/
 
 #include "util/util.h"
+#include <iostream>
 
 static unsigned g_verbosity_level = 0;
 
@@ -34,6 +35,7 @@ static std::ostream* g_verbose_stream = &std::cerr;
 void set_verbose_stream(std::ostream& str) {
     g_verbose_stream = &str;
 }
+
 
 std::ostream& verbose_stream() {
     return *g_verbose_stream;

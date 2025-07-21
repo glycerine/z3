@@ -20,9 +20,10 @@ Revision History:
 
 namespace smt {
 
-    fingerprint::fingerprint(region & r, void * d, unsigned d_h, unsigned n, enode * const * args):
+    fingerprint::fingerprint(region & r, void * d, unsigned d_h, expr* def, unsigned n, enode * const * args):
         m_data(d), 
         m_data_hash(d_h),
+        m_def(def),
         m_num_args(n), 
         m_args(nullptr) {
         m_args = new (r) enode*[n];
@@ -47,30 +48,54 @@ namespace smt {
         m_dummy.m_data      = data;
         m_dummy.m_data_hash = data_hash;
         m_dummy.m_num_args  = num_args;
-        m_dummy.m_args      = m_tmp.c_ptr();
+        m_dummy.m_args      = m_tmp.data();
         return &m_dummy;
     }
+
+    std::ostream& operator<<(std::ostream& out, fingerprint const& f) {
+        out << f.get_data_hash() << " " << " num_args " << f.get_num_args() << " ";
+        for (enode const * arg : f) {
+            out << " " << arg->get_owner_id();
+        }
+        out << "\n";
+        return out;
+    }
+
     
-    fingerprint * fingerprint_set::insert(void * data, unsigned data_hash, unsigned num_args, enode * const * args) {
+    fingerprint * fingerprint_set::insert(void * data, unsigned data_hash, unsigned num_args, enode * const * args, expr* def) {
+        
+        struct arg_data {
+            unsigned data_hash;
+            enode* const* args;
+        };
+        struct khash {
+            unsigned operator()(arg_data const& d) const {
+                return d.data_hash;
+            }
+        };
+        struct arghash {
+            unsigned operator()(arg_data const& d, unsigned i) const {
+                return d.args[i]->hash();
+            }
+        };
+        arg_data arg_data({ data_hash, args });
+        khash kh;
+        arghash ah;
+        data_hash = get_composite_hash(arg_data, num_args, kh, ah);
+
         fingerprint * d = mk_dummy(data, data_hash, num_args, args);
         if (m_set.contains(d)) 
             return nullptr;
-        TRACE("fingerprint_bug", tout << "1) inserting: " << data_hash << " num_args: " << num_args;
-              for (unsigned i = 0; i < num_args; i++) tout << " " << args[i]->get_owner_id(); 
-              tout << "\n";);
         for (unsigned i = 0; i < num_args; i++)
             d->m_args[i] = d->m_args[i]->get_root();
         if (m_set.contains(d)) {
-            TRACE("fingerprint_bug", tout << "failed: " << data_hash << " num_args: " << num_args;
-                  for (unsigned i = 0; i < num_args; i++) tout << " " << d->m_args[i]->get_owner_id(); 
-                  tout << "\n";);
+            TRACE(fingerprint_bug, tout << "failed: " << *d;);
             return nullptr;
         }
-        TRACE("fingerprint_bug", tout << "2) inserting: " << data_hash << " num_args: " << num_args;
-              for (unsigned i = 0; i < num_args; i++) tout << " " << args[i]->get_owner_id(); 
-              tout << "\n";);
-        fingerprint * f = new (m_region) fingerprint(m_region, data, data_hash, num_args, d->m_args);
+        TRACE(fingerprint_bug, tout << "inserting @" << m_scopes.size() << " " << *d;);
+        fingerprint * f = new (m_region) fingerprint(m_region, data, data_hash, def, num_args, d->m_args);
         m_fingerprints.push_back(f);
+        m_defs.push_back(def);
         m_set.insert(f);
         return f;
     }
@@ -89,6 +114,7 @@ namespace smt {
     void fingerprint_set::reset() {
         m_set.reset();
         m_fingerprints.reset();
+        m_defs.reset();
     }
         
     void fingerprint_set::push_scope() {
@@ -101,23 +127,23 @@ namespace smt {
         unsigned new_lvl  = lvl - num_scopes;
         unsigned old_size = m_scopes[new_lvl];
         unsigned size     = m_fingerprints.size();
-        for (unsigned i = old_size; i < size; i++) 
-            m_set.erase(m_fingerprints[i]);
+        if (old_size == 0 && size > 0) 
+            m_set.reset();
+        else {
+            for (unsigned i = old_size; i < size; i++) 
+                m_set.erase(m_fingerprints[i]);
+        }
         m_fingerprints.shrink(old_size);
+        m_defs.shrink(old_size);
         m_scopes.shrink(new_lvl);
+        TRACE(fingerprint_bug, tout << "pop @" << m_scopes.size() << "\n";);
     }
 
     void fingerprint_set::display(std::ostream & out) const {
         out << "fingerprints:\n";
         SASSERT(m_set.size() == m_fingerprints.size());
-        ptr_vector<fingerprint>::const_iterator it  = m_fingerprints.begin();
-        ptr_vector<fingerprint>::const_iterator end = m_fingerprints.end();
-        for (; it != end; ++it) {
-            fingerprint const * f = *it;
-            out << f->get_data() << " #" << f->get_data_hash();
-            for (unsigned i = 0; i < f->get_num_args(); i++) 
-                out << " #" << f->get_arg(i)->get_owner_id();
-            out << "\n";
+        for (fingerprint const * f : m_fingerprints) {
+            out << f->get_data() << " " << *f;
         }
     }
 
@@ -126,10 +152,7 @@ namespace smt {
        \brief Slow function for checking if there is a fingerprint congruent to (data args[0] ... args[num_args-1])
     */
     bool fingerprint_set::slow_contains(void const * data, unsigned data_hash, unsigned num_args, enode * const * args) const {
-        ptr_vector<fingerprint>::const_iterator it  = m_fingerprints.begin();
-        ptr_vector<fingerprint>::const_iterator end = m_fingerprints.end();
-        for (; it != end; ++it) {
-            fingerprint const * f = *it;
+        for (fingerprint const* f : m_fingerprints) {
             if (f->get_data() != data)
                 continue;
             if (f->get_num_args() != num_args)
@@ -139,12 +162,7 @@ namespace smt {
                 if (f->get_arg(i)->get_root() != args[i]->get_root())
                     break;
             if (i == num_args) {
-                TRACE("missing_instance_detail", tout << "found instance data: " << data << "=" << f->get_data() << " hash: " << f->get_data_hash();
-                      for (unsigned i = 0; i < num_args; i++) {
-                          tout << " " << f->get_arg(i)->get_owner_id() << ":" << f->get_arg(i)->get_root()->get_owner_id() << "=" 
-                               << args[i]->get_owner_id() << ":" << args[i]->get_root()->get_owner_id();
-                      }
-                      tout << "\n";);
+                TRACE(missing_instance_detail, tout << "found instance data: " << data << "=" << *f;);
                 return true;
             }
         }

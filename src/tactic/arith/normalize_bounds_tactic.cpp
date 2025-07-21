@@ -19,10 +19,9 @@ Revision History:
 
 --*/
 #include "tactic/tactical.h"
-#include "tactic/arith/bound_manager.h"
+#include "ast/simplifiers/bound_manager.h"
 #include "ast/rewriter/th_rewriter.h"
-#include "tactic/extension_model_converter.h"
-#include "tactic/filter_model_converter.h"
+#include "ast/converters/generic_model_converter.h"
 #include "ast/arith_decl_plugin.h"
 #include "ast/expr_substitution.h"
 #include "ast/ast_smt2_pp.h"
@@ -68,29 +67,23 @@ class normalize_bounds_tactic : public tactic {
         }
         
         bool has_lowers() {
-            bound_manager::iterator it  = m_bm.begin();
-            bound_manager::iterator end = m_bm.end();
-            for (; it != end; ++it) {
-                TRACE("normalize_bounds_tactic", 
+            for (auto* e : m_bm) {
+                TRACE(normalize_bounds_tactic, 
                       rational val; bool strict;
-                      tout << mk_ismt2_pp(*it, m) << " has_lower: " << m_bm.has_lower(*it, val, strict) << " val: " << val << "\n";);
-                if (is_target(*it))
+                      tout << mk_ismt2_pp(e, m) << " has_lower: " << m_bm.has_lower(e, val, strict) << " val: " << val << "\n";);
+                if (is_target(e))
                     return true;
             }
             return false;
         }
         
-        void operator()(goal_ref const & in, 
-                        goal_ref_buffer & result, 
-                        model_converter_ref & mc, 
-                        proof_converter_ref & pc,
-                        expr_dependency_ref & core) {
-            mc = nullptr; pc = nullptr; core = nullptr;
+        void operator()(goal_ref const & in, goal_ref_buffer & result) {
             bool produce_models = in->models_enabled();
             bool produce_proofs = in->proofs_enabled();
             tactic_report report("normalize-bounds", *in);
-            
-            m_bm(*in);
+         
+            for (unsigned i = 0; i < in->size(); ++i)
+                m_bm(in->form(i), in->dep(i), in->pr(i));
             
             if (!has_lowers()) {
                 result.push_back(in.get());
@@ -98,30 +91,25 @@ class normalize_bounds_tactic : public tactic {
                 return;
             }
             
-            extension_model_converter * mc1 = nullptr;
-            filter_model_converter   * mc2  = nullptr;
+            generic_model_converter   * gmc  = nullptr;
             if (produce_models) {
-                mc1 = alloc(extension_model_converter, m);
-                mc2 = alloc(filter_model_converter, m);
-                mc  = concat(mc2, mc1);
+                gmc = alloc(generic_model_converter, m, "normalize_bounds");
+                in->add(gmc);
             }
             
             unsigned num_norm_bounds = 0;
             expr_substitution subst(m);
             rational val;
-            bound_manager::iterator it  = m_bm.begin();
-            bound_manager::iterator end = m_bm.end();
-            for (; it != end; ++it) {
-                expr * x = *it;
+            for (expr * x : m_bm) {
                 if (is_target(x, val)) {
                     num_norm_bounds++;
-                    sort * s = m.get_sort(x);
+                    sort * s = x->get_sort();
                     app * x_prime = m.mk_fresh_const(nullptr, s);
                     expr * def = m_util.mk_add(x_prime, m_util.mk_numeral(val, s));
                     subst.insert(x, def);
                     if (produce_models) {
-                        mc1->insert(to_app(x)->get_decl(), def);
-                        mc2->insert(x_prime->get_decl());
+                        gmc->hide(x_prime->get_decl());
+                        gmc->add(to_app(x)->get_decl(), def);
                     }
                 }
             }
@@ -130,10 +118,10 @@ class normalize_bounds_tactic : public tactic {
             
             m_rw.set_substitution(&subst);
             expr_ref   new_curr(m);
-            proof_ref  new_pr(m);
-            unsigned size = in->size();
-            for (unsigned idx = 0; idx < size; idx++) {
+            
+            for (unsigned idx = 0; !in->inconsistent() && idx < in->size(); idx++) {
                 expr * curr = in->form(idx);
+                proof_ref  new_pr(m);
                 m_rw(curr, new_curr, new_pr);
                 if (produce_proofs) {
                     proof * pr = in->pr(idx);
@@ -141,7 +129,7 @@ class normalize_bounds_tactic : public tactic {
                 }
                 in->update(idx, new_curr, new_pr, in->dep(idx));
             }
-            TRACE("normalize_bounds_tactic", in->display(tout););
+            TRACE(normalize_bounds_tactic, in->display(tout););
             in->inc_depth();
             result.push_back(in.get());
         }
@@ -164,25 +152,24 @@ public:
         dealloc(m_imp);
     }
 
+    char const* name() const override { return "normalize_bounds"; }
+
     void updt_params(params_ref const & p) override {
         m_imp->updt_params(p);
     }
 
     void collect_param_descrs(param_descrs & r) override {
         insert_produce_models(r);
-        r.insert("norm_int_only", CPK_BOOL, "(default: true) normalize only the bounds of integer constants.");
+        r.insert("norm_int_only", CPK_BOOL, "normalize only the bounds of integer constants.", "true");
     }
 
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
+    void operator()(goal_ref const & in, 
+                    goal_ref_buffer & result) override {
         try {
-            (*m_imp)(in, result, mc, pc, core);
+            (*m_imp)(in, result);
         }
         catch (rewriter_exception & ex) {
-            throw tactic_exception(ex.msg());
+            throw tactic_exception(ex.what());
         }
     }
     

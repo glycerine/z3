@@ -326,13 +326,13 @@ void mpff_manager::set(mpff & n, mpff const & v) {
 
 template<bool SYNCH>
 void mpff_manager::set_core(mpff & n, mpz_manager<SYNCH> & m, mpz const & v) {
-    TRACE("mpff", tout << "mpz->mpff\n"; m.display(tout, v); tout << "\n";);
+    TRACE(mpff, tout << "mpz->mpff\n"; m.display(tout, v); tout << "\n";);
     if (m.is_int64(v)) {
-        TRACE("mpff", tout << "is_int64 " << m.get_int64(v) << "\n";);
+        TRACE(mpff, tout << "is_int64 " << m.get_int64(v) << "\n";);
         set(n, m.get_int64(v));
     }
     else if (m.is_uint64(v)) {
-        TRACE("mpff", tout << "is_uint64\n";);
+        TRACE(mpff, tout << "is_uint64\n";);
         set(n, m.get_uint64(v));
     }
     else {
@@ -342,11 +342,11 @@ void mpff_manager::set_core(mpff & n, mpz_manager<SYNCH> & m, mpz const & v) {
         while (w.size() < m_precision) {
             w.push_back(0);
         }
-        TRACE("mpff", tout << "w words: "; for (unsigned i = 0; i < w.size(); i++) tout << w[i] << " "; tout << "\n";);
+        TRACE(mpff, tout << "w words: "; for (unsigned i = 0; i < w.size(); i++) tout << w[i] << " "; tout << "\n";);
         unsigned w_sz = w.size();
         SASSERT(w_sz >= m_precision);
-        unsigned num_leading_zeros = nlz(w_sz, w.c_ptr());
-        shl(w_sz, w.c_ptr(), num_leading_zeros, w_sz, w.c_ptr());
+        unsigned num_leading_zeros = nlz(w_sz, w.data());
+        shl(w_sz, w.data(), num_leading_zeros, w_sz, w.data());
         unsigned * s = sig(n);
         unsigned i = m_precision;
         unsigned j = w_sz;
@@ -368,7 +368,7 @@ void mpff_manager::set_core(mpff & n, mpz_manager<SYNCH> & m, mpz const & v) {
             // it is precise
         }
     }
-    TRACE("mpff", tout << "mpz->mpff result:\n"; display_raw(tout, n); tout << "\n";);
+    TRACE(mpff, tout << "mpz->mpff result:\n"; display_raw(tout, n); tout << "\n";);
     SASSERT(check(n));
 }
 
@@ -376,9 +376,11 @@ void mpff_manager::set(mpff & n, unsynch_mpz_manager & m, mpz const & v) {
     set_core(n, m, v); 
 }
 
+#ifndef SINGLE_THREAD
 void mpff_manager::set(mpff & n, synch_mpz_manager & m, mpz const & v) { 
     set_core(n, m, v); 
 }
+#endif
 
 template<bool SYNCH>
 void mpff_manager::set_core(mpff & n, mpq_manager<SYNCH> & m, mpq const & v) {
@@ -397,9 +399,11 @@ void mpff_manager::set(mpff & n, unsynch_mpq_manager & m, mpq const & v) {
     set_core(n, m, v); 
 }
 
+#ifndef SINGLE_THREAD
 void mpff_manager::set(mpff & n, synch_mpq_manager & m, mpq const & v) { 
     set_core(n, m, v); 
 }
+#endif
 
 bool mpff_manager::eq(mpff const & a, mpff const & b) const {
     if (is_zero(a) && is_zero(b))
@@ -418,14 +422,14 @@ bool mpff_manager::eq(mpff const & a, mpff const & b) const {
 }
 
 bool mpff_manager::lt(mpff const & a, mpff const & b) const {
-    STRACE("mpff_trace", tout << "[mpff] ("; display(tout, a); tout << " < "; display(tout, b); tout << ") == ";);
+    STRACE(mpff_trace, tout << "[mpff] ("; display(tout, a); tout << " < "; display(tout, b); tout << ") == ";);
     if (is_zero(a)) {
         if (is_zero(b) || is_neg(b)) {
-            STRACE("mpff_trace", tout << "(1 == 0)\n";);
+            STRACE(mpff_trace, tout << "(1 == 0)\n";);
             return false;
         }
         else {
-            STRACE("mpff_trace", tout << "(1 == 1)\n";);
+            STRACE(mpff_trace, tout << "(1 == 1)\n";);
             SASSERT(is_pos(b));
             return true;
         }
@@ -433,12 +437,12 @@ bool mpff_manager::lt(mpff const & a, mpff const & b) const {
     if (is_zero(b)) {
         SASSERT(!is_zero(a));
         if (is_neg(a)) {
-            STRACE("mpff_trace", tout << "(1 == 1)\n";);
+            STRACE(mpff_trace, tout << "(1 == 1)\n";);
             return true;
         }
         else {
             SASSERT(is_pos(a));
-            STRACE("mpff_trace", tout << "(1 == 0)\n";);
+            STRACE(mpff_trace, tout << "(1 == 0)\n";);
             return false;
         }
     }
@@ -446,26 +450,26 @@ bool mpff_manager::lt(mpff const & a, mpff const & b) const {
     SASSERT(!is_zero(b));
     if (a.m_sign == 1) {
         if (b.m_sign == 0) {
-            STRACE("mpff_trace", tout << "(1 == 1)\n";);
+            STRACE(mpff_trace, tout << "(1 == 1)\n";);
             return true; // neg < pos
         }
         // case: neg neg 
         bool r = 
             b.m_exponent < a.m_exponent || 
             (a.m_exponent == b.m_exponent && ::lt(m_precision, sig(b), sig(a)));
-        STRACE("mpff_trace", tout << "(" << r << " == 1)\n";);
+        STRACE(mpff_trace, tout << "(" << r << " == 1)\n";);
         return r;
     }
     else {
         if (b.m_sign == 1) {
-            STRACE("mpff_trace", tout << "(1 == 0)\n";);
+            STRACE(mpff_trace, tout << "(1 == 0)\n";);
             return false; // pos < neg
         }
         // case: pos pos
         bool r =
             a.m_exponent < b.m_exponent ||
             (a.m_exponent == b.m_exponent && ::lt(m_precision, sig(a), sig(b)));
-        STRACE("mpff_trace", tout << "(" << r << " == 1)\n";);
+        STRACE(mpff_trace, tout << "(" << r << " == 1)\n";);
         return r;
     }
 }
@@ -643,7 +647,7 @@ void mpff_manager::add_sub(bool is_sub, mpff const & a, mpff const & b, mpff & c
         return;
     }
 
-    TRACE("mpff", tout << (is_sub ? "sub" : "add") << "("; display(tout, a); tout << ", "; display(tout, b); tout << ")\n";);
+    TRACE(mpff, tout << (is_sub ? "sub" : "add") << "("; display(tout, a); tout << ", "; display(tout, b); tout << ")\n";);
     
     // Remark: any result returned by sig(...) may be invalid after a call to allocate_if_needed()
     // So, we must invoke allocate_if_needed(c) before we invoke sig(a) and sig(b).
@@ -681,7 +685,7 @@ void mpff_manager::add_sub(bool is_sub, mpff const & a, mpff const & b, mpff & c
     // Make sure that a and b have the same exponent.
     if (exp_a > exp_b) {
         unsigned shift = (unsigned)exp_a - (unsigned)exp_b;
-        n_sig_b = m_buffers[0].c_ptr();
+        n_sig_b = m_buffers[0].data();
         shr(m_precision, sig_b, shift, m_precision, n_sig_b);
         if (sgn_b != m_to_plus_inf && has_one_at_first_k_bits(m_precision, sig_b, shift)) {
             // Precision was lost when normalizing the significand.
@@ -698,8 +702,8 @@ void mpff_manager::add_sub(bool is_sub, mpff const & a, mpff const & b, mpff & c
     // Compute c
     if (sgn_a == sgn_b) {
         c.m_sign = sgn_a;
-        unsigned * sig_r = m_buffers[1].c_ptr();
-        size_t   r_sz;
+        unsigned * sig_r = m_buffers[1].data();
+        unsigned   r_sz;
         m_mpn_manager.add(sig_a, m_precision, n_sig_b, m_precision, sig_r, m_precision + 1, &r_sz);
         SASSERT(r_sz <= m_precision + 1);
         unsigned num_leading_zeros = nlz(m_precision + 1, sig_r);
@@ -762,42 +766,42 @@ void mpff_manager::add_sub(bool is_sub, mpff const & a, mpff const & b, mpff & c
             c.m_exponent = exp_a;
         }
     }
-    TRACE("mpff", tout << "result: "; display(tout, c); tout << "\n";);
+    TRACE(mpff, tout << "result: "; display(tout, c); tout << "\n";);
     SASSERT(check(c));
 }
 
 void mpff_manager::add(mpff const & a, mpff const & b, mpff & c) {
-    STRACE("mpff_trace", tout << "[mpff] "; display(tout, a); tout << " + "; display(tout, b); tout << " " << (m_to_plus_inf ? "<=" : ">=") << " ";);
+    STRACE(mpff_trace, tout << "[mpff] "; display(tout, a); tout << " + "; display(tout, b); tout << " " << (m_to_plus_inf ? "<=" : ">=") << " ";);
     add_sub(false, a, b, c);
-    STRACE("mpff_trace", display(tout, c); tout << "\n";);  
+    STRACE(mpff_trace, display(tout, c); tout << "\n";);  
 }
 
 void mpff_manager::sub(mpff const & a, mpff const & b, mpff & c) {
-    STRACE("mpff_trace", tout << "[mpff] "; display(tout, a); tout << " - "; display(tout, b); tout << " " << (m_to_plus_inf ? "<=" : ">=") << " ";);
+    STRACE(mpff_trace, tout << "[mpff] "; display(tout, a); tout << " - "; display(tout, b); tout << " " << (m_to_plus_inf ? "<=" : ">=") << " ";);
     add_sub(true, a, b, c);
-    STRACE("mpff_trace", display(tout, c); tout << "\n";);  
+    STRACE(mpff_trace, display(tout, c); tout << "\n";);  
 }
 
 void mpff_manager::mul(mpff const & a, mpff const & b, mpff & c) {
-    STRACE("mpff_trace", tout << "[mpff] ("; display(tout, a); tout << ") * ("; display(tout, b); tout << ") " << (m_to_plus_inf ? "<=" : ">=") << " ";);
+    STRACE(mpff_trace, tout << "[mpff] ("; display(tout, a); tout << ") * ("; display(tout, b); tout << ") " << (m_to_plus_inf ? "<=" : ">=") << " ";);
     if (is_zero(a) || is_zero(b)) {
         reset(c);
     }
     else {
         allocate_if_needed(c);
-        TRACE("mpff", tout << "mul("; display(tout, a); tout << ", "; display(tout, b); tout << ")\n";);
+        TRACE(mpff, tout << "mul("; display(tout, a); tout << ", "; display(tout, b); tout << ")\n";);
         c.m_sign    = a.m_sign ^ b.m_sign;
         // use int64_t to make sure we do not have overflows
         int64_t exp_a = a.m_exponent;
         int64_t exp_b = b.m_exponent;
         int64_t exp_c = exp_a + exp_b;
         // store result in m_buffers[0]
-        unsigned * r = m_buffers[0].c_ptr();
+        unsigned * r = m_buffers[0].data();
         m_mpn_manager.mul(sig(a), m_precision, sig(b), m_precision, r);
         // r has 2*m_precision_bits bits
         unsigned num_leading_zeros = nlz(m_precision*2, r);
         SASSERT(num_leading_zeros <= m_precision_bits);
-        TRACE("mpff", tout << "num_leading_zeros: " << num_leading_zeros << "\n";);
+        TRACE(mpff, tout << "num_leading_zeros: " << num_leading_zeros << "\n";);
         // We must shift right (m_precision_bits - num_leading_zeros)
         // If r does not have a 1 bit in the first (m_precision_bits - num_leading_zeros), then the result is precise.
         unsigned shift = m_precision_bits - num_leading_zeros;
@@ -808,7 +812,7 @@ void mpff_manager::mul(mpff const & a, mpff const & b, mpff & c) {
         //    1) !c.m_sign &&  m_to_plus_inf   
         //    2)  c.m_sign && !m_to_plus_inf   
         bool _inc_significand = ((c.m_sign == 1) != m_to_plus_inf) && has_one_at_first_k_bits(m_precision*2, r, shift);
-        TRACE("mpff", 
+        TRACE(mpff, 
               tout << "c.m_sign: " << c.m_sign << ", m_to_plus_inf: " << m_to_plus_inf 
               << "\nhas_one_at_first_k_bits: " << has_one_at_first_k_bits(m_precision*2, r, shift) << "\n";
               tout << "_inc_significand: " << _inc_significand << "\n";);
@@ -818,16 +822,16 @@ void mpff_manager::mul(mpff const & a, mpff const & b, mpff & c) {
         if (_inc_significand)
             inc_significand(s_c, exp_c);
         set_exponent(c, exp_c);
-        TRACE("mpff", tout << "result: "; display(tout, c); tout << "\n";);
+        TRACE(mpff, tout << "result: "; display(tout, c); tout << "\n";);
         SASSERT(check(c));
     }
-    STRACE("mpff_trace", display(tout, c); tout << "\n";);  
+    STRACE(mpff_trace, display(tout, c); tout << "\n";);  
 }
 
 void mpff_manager::div(mpff const & a, mpff const & b, mpff & c) {
     if (is_zero(b)) 
         throw div0_exception();
-    STRACE("mpff_trace", tout << "[mpff] ("; display(tout, a); tout << ") / ("; display(tout, b); tout << ") " << (m_to_plus_inf ? "<=" : ">=") << " ";);
+    STRACE(mpff_trace, tout << "[mpff] ("; display(tout, a); tout << ") / ("; display(tout, b); tout << ") " << (m_to_plus_inf ? "<=" : ">=") << " ";);
     if (is_zero(a)) {
         reset(c);
     }
@@ -850,10 +854,10 @@ void mpff_manager::div(mpff const & a, mpff const & b, mpff & c) {
         exp_c      -= m_precision_bits; // we will multiplying (shifting) a by 2^m_precision_bits.
         // copy a to buffer 0, and shift by m_precision_bits
         to_buffer_shifting(0, a);
-        unsigned * _a = m_buffers[0].c_ptr();
-        unsigned * q  = m_buffers[1].c_ptr();
+        unsigned * _a = m_buffers[0].data();
+        unsigned * q  = m_buffers[1].data();
         unsigned q_sz = m_precision + 1;       // 2*m_precision - m_precision + 1
-        unsigned * r  = m_buffers[2].c_ptr();
+        unsigned * r  = m_buffers[2].data();
         unsigned r_sz = m_precision; 
         SASSERT(!::is_zero(2*m_precision, _a));
         SASSERT(!::is_zero(m_precision, sig(b)));
@@ -868,7 +872,7 @@ void mpff_manager::div(mpff const & a, mpff const & b, mpff & c) {
                           sig(b), m_precision,
                           q, 
                           r);
-        TRACE("mpff_div", 
+        TRACE(mpff_div, 
               unsigned j = q_sz; 
               while (j > 0) { --j; tout << std::hex << std::setfill('0') << std::setw(2*sizeof(unsigned)) << q[j]; tout << " "; } 
               tout << std::dec << "\n";);
@@ -911,13 +915,13 @@ void mpff_manager::div(mpff const & a, mpff const & b, mpff & c) {
         set_exponent(c, exp_c);
         SASSERT(check(c));
     }
-    STRACE("mpff_trace", display(tout, c); tout << "\n";);  
+    STRACE(mpff_trace, display(tout, c); tout << "\n";);  
 }
 
 void mpff_manager::floor(mpff & n) {
     if (n.m_exponent >= 0)
         return; 
-    STRACE("mpff_trace", tout << "[mpff] Floor["; display(tout, n); tout << "] == ";);
+    STRACE(mpff_trace, tout << "[mpff] Floor["; display(tout, n); tout << "] == ";);
     if (n.m_exponent <= -static_cast<int>(m_precision_bits)) {
         // number is between (-1, 1)
         if (n.m_sign == 0)
@@ -947,13 +951,13 @@ void mpff_manager::floor(mpff & n) {
         }
     }
     SASSERT(check(n));
-    STRACE("mpff_trace", display(tout, n); tout << "\n";);  
+    STRACE(mpff_trace, display(tout, n); tout << "\n";);  
 }
 
 void mpff_manager::ceil(mpff & n) {
     if (n.m_exponent >= 0)
         return; 
-    STRACE("mpff_trace", tout << "[mpff] Ceiling["; display(tout, n); tout << "] == ";);
+    STRACE(mpff_trace, tout << "[mpff] Ceiling["; display(tout, n); tout << "] == ";);
     if (n.m_exponent <= -static_cast<int>(m_precision_bits)) {
         // number is between (-1, 1)
         if (n.m_sign == 0)
@@ -983,7 +987,7 @@ void mpff_manager::ceil(mpff & n) {
         }
     }
     SASSERT(check(n));
-    STRACE("mpff_trace", display(tout, n); tout << "\n";);  
+    STRACE(mpff_trace, display(tout, n); tout << "\n";);  
 }
 
 void mpff_manager::power(mpff const & a, unsigned p, mpff & b) {
@@ -1049,8 +1053,8 @@ void mpff_manager::power(mpff const & a, unsigned p, mpff & b) {
             }
         }
     }
-    STRACE("mpff_trace", tout << "[mpff] ("; display(tout, _a); tout << ") ^ " << _p << (m_to_plus_inf ? "<=" : ">="); display(tout, b); tout << "\n";);
-    TRACE("mpff_power", display_raw(tout, b); tout << "\n";);
+    STRACE(mpff_trace, tout << "[mpff] ("; display(tout, _a); tout << ") ^ " << _p << (m_to_plus_inf ? "<=" : ">="); display(tout, b); tout << "\n";);
+    TRACE(mpff_power, display_raw(tout, b); tout << "\n";);
     SASSERT(check(b));
 }
 
@@ -1070,16 +1074,18 @@ bool mpff_manager::is_power_of_two(mpff const & a) const {
 
 template<bool SYNCH>
 void mpff_manager::significand_core(mpff const & n, mpz_manager<SYNCH> & m, mpz & t) {
-    m.set(t, m_precision, sig(n));
+    m.set_digits(t, m_precision, sig(n));
 }
 
 void mpff_manager::significand(mpff const & n, unsynch_mpz_manager & m, mpz & t) {
     significand_core(n, m, t);
 }
 
+#ifndef SINGLE_THREAD
 void mpff_manager::significand(mpff const & n, synch_mpz_manager & m, mpz & t) {
     significand_core(n, m, t);
 }
+#endif
 
 template<bool SYNCH>
 void mpff_manager::to_mpz_core(mpff const & n, mpz_manager<SYNCH> & m, mpz & t) {
@@ -1088,12 +1094,12 @@ void mpff_manager::to_mpz_core(mpff const & n, mpz_manager<SYNCH> & m, mpz & t) 
     if (exp < 0) {
         SASSERT(exp > -static_cast<int>(m_precision_bits));
         to_buffer(0, n);
-        unsigned * b = m_buffers[0].c_ptr();
+        unsigned * b = m_buffers[0].data();
         shr(m_precision, b, -exp, m_precision, b);
-        m.set(t, m_precision, b);
+        m.set_digits(t, m_precision, b);
     }
     else {
-        m.set(t, m_precision, sig(n));
+        m.set_digits(t, m_precision, sig(n));
         if (exp > 0) {
             _scoped_numeral<mpz_manager<SYNCH> > p(m);
             m.set(p, 2);
@@ -1109,17 +1115,19 @@ void mpff_manager::to_mpz(mpff const & n, unsynch_mpz_manager & m, mpz & t) {
     to_mpz_core(n, m, t);
 }
 
+#ifndef SINGLE_THREAD
 void mpff_manager::to_mpz(mpff const & n, synch_mpz_manager & m, mpz & t) {
     to_mpz_core(n, m, t);
 }
+#endif
 
 template<bool SYNCH>
 void mpff_manager::to_mpq_core(mpff const & n, mpq_manager<SYNCH> & m, mpq & t) {
     int exp = n.m_exponent;
-    TRACE("mpff_to_mpq", tout << "to_mpq: "; display(tout, n); tout << "\nexp: " << exp << "\n";);
+    TRACE(mpff_to_mpq, tout << "to_mpq: "; display(tout, n); tout << "\nexp: " << exp << "\n";);
     if (exp < 0 && exp > -static_cast<int>(m_precision_bits) && !has_one_at_first_k_bits(m_precision, sig(n), -n.m_exponent)) {
         to_buffer(0, n);
-        unsigned * b = m_buffers[0].c_ptr();
+        unsigned * b = m_buffers[0].data();
         shr(m_precision, b, -exp, m_precision, b);
         m.set(t, m_precision, b);
     }
@@ -1154,9 +1162,11 @@ void mpff_manager::to_mpq(mpff const & n, unsynch_mpq_manager & m, mpq & t) {
     to_mpq_core(n, m, t);
 }
 
+#ifndef SINGLE_THREAD
 void mpff_manager::to_mpq(mpff const & n, synch_mpq_manager & m, mpq & t) {
     to_mpq_core(n, m, t);
 }
+#endif
 
 void mpff_manager::display_raw(std::ostream & out, mpff const & n) const {
     if (is_neg(n))
@@ -1175,7 +1185,7 @@ void mpff_manager::display(std::ostream & out, mpff const & n) const {
         out << "-";
     to_buffer_ext(0, n);
     svector<unsigned> & u_buffer = const_cast<mpff_manager*>(this)->m_buffers[0];
-    int num_trailing_zeros = ntz(m_precision, u_buffer.c_ptr());
+    int num_trailing_zeros = ntz(m_precision, u_buffer.data());
     int shift = 0;
     int64_t exp = n.m_exponent; // use int64_t to avoid -INT_MIN == INT_MIN issue
     if (exp < 0) {
@@ -1189,9 +1199,9 @@ void mpff_manager::display(std::ostream & out, mpff const & n) const {
         }
     }
     if (shift > 0)
-        shr(m_precision, u_buffer.c_ptr(), shift, u_buffer.c_ptr());
+        shr(m_precision, u_buffer.data(), shift, u_buffer.data());
     sbuffer<char, 1024> str_buffer(11*m_precision, 0);
-    out << m_mpn_manager.to_string(u_buffer.c_ptr(), m_precision, str_buffer.begin(), str_buffer.size());
+    out << m_mpn_manager.to_string(u_buffer.data(), m_precision, str_buffer.begin(), str_buffer.size());
     if (exp > 0) {
         if (exp <= 63) {
             uint64_t _exp = 1;
@@ -1242,9 +1252,9 @@ void mpff_manager::display_decimal(std::ostream & out, mpff const & n, unsigned 
         unsigned * s = sig(n);
         for (unsigned i = 0; i < m_precision; i++) 
             buffer.push_back(s[i]);
-        shr(buffer.size(), buffer.c_ptr(), shift, buffer.size(), buffer.c_ptr());
+        shr(buffer.size(), buffer.data(), shift, buffer.size(), buffer.data());
         sbuffer<char, 1024> str_buffer(11*buffer.size(), 0);
-        out << m_mpn_manager.to_string(buffer.c_ptr(), buffer.size(), str_buffer.begin(), str_buffer.size());
+        out << m_mpn_manager.to_string(buffer.data(), buffer.size(), str_buffer.begin(), str_buffer.size());
     }
     else {
         sbuffer<unsigned, 1024> buffer1, buffer2;
@@ -1267,19 +1277,19 @@ void mpff_manager::display_decimal(std::ostream & out, mpff const & n, unsigned 
         sbuffer<unsigned, 1024> pw_buffer;
         pw_buffer.resize(num_words, 0);
         pw_buffer[0] = 1;
-        shl(num_words, pw_buffer.c_ptr(), static_cast<unsigned>(exp), num_words, pw_buffer.c_ptr());
+        shl(num_words, pw_buffer.data(), static_cast<unsigned>(exp), num_words, pw_buffer.data());
         if (num_words > m_precision) {
             out << "0";
         }
         else {
-            m_mpn_manager.div(buffer1.c_ptr(), m_precision,
-                              pw_buffer.c_ptr(), num_words,
-                              buffer3.c_ptr(),
-                              buffer2.c_ptr());
+            m_mpn_manager.div(buffer1.data(), m_precision,
+                              pw_buffer.data(), num_words,
+                              buffer3.data(),
+                              buffer2.data());
             sbuffer<char, 1024> str_buffer(11*buffer3.size(), 0);
-            out << m_mpn_manager.to_string(buffer3.c_ptr(), buffer3.size(), str_buffer.begin(), str_buffer.size());
-            SASSERT(!::is_zero(buffer2.size(), buffer2.c_ptr())); // otherwise n is an integer
-            ::copy(buffer2.size(), buffer2.c_ptr(), buffer1.size(), buffer1.c_ptr());
+            out << m_mpn_manager.to_string(buffer3.data(), buffer3.size(), str_buffer.begin(), str_buffer.size());
+            SASSERT(!::is_zero(buffer2.size(), buffer2.data())); // otherwise n is an integer
+            ::copy(buffer2.size(), buffer2.data(), buffer1.size(), buffer1.data());
         }
         out << ".";        
         // buffer1 contain the fractional part
@@ -1294,7 +1304,7 @@ void mpff_manager::display_decimal(std::ostream & out, mpff const & n, unsigned 
                 return;
             }
             i = i + 1;
-            m_mpn_manager.mul(buffer1.c_ptr(), sz1, &ten, 1, buffer2.c_ptr());
+            m_mpn_manager.mul(buffer1.data(), sz1, &ten, 1, buffer2.data());
             unsigned sz2 = sz1 + 1;
             while (sz2 > 0 && buffer2[sz2-1] == 0)
                 --sz2;
@@ -1302,19 +1312,19 @@ void mpff_manager::display_decimal(std::ostream & out, mpff const & n, unsigned 
             if (num_words > sz2) {
                 out << "0";
                 sz1 = sz2;
-                ::copy(sz2, buffer2.c_ptr(), sz1, buffer1.c_ptr());
-                SASSERT(sz1 == 0 || !::is_zero(sz1, buffer1.c_ptr()));
+                ::copy(sz2, buffer2.data(), sz1, buffer1.data());
+                SASSERT(sz1 == 0 || !::is_zero(sz1, buffer1.data()));
             }
             else {
-                m_mpn_manager.div(buffer2.c_ptr(), sz2,
-                                  pw_buffer.c_ptr(), num_words,
-                                  buffer3.c_ptr(),
-                                  buffer1.c_ptr());
+                m_mpn_manager.div(buffer2.data(), sz2,
+                                  pw_buffer.data(), num_words,
+                                  buffer3.data(),
+                                  buffer1.data());
                 out << buffer3[0];
                 sz1 = num_words;
                 while (sz1 > 0 && buffer1[sz1-1] == 0)
                     --sz1;
-                SASSERT(sz1 == 0 || !::is_zero(sz1, buffer1.c_ptr()));
+                SASSERT(sz1 == 0 || !::is_zero(sz1, buffer1.data()));
             }
         }
     }
@@ -1325,7 +1335,7 @@ void mpff_manager::display_smt2(std::ostream & out, mpff const & n, bool decimal
         out << "(- ";
     to_buffer_ext(0, n);
     svector<unsigned> & u_buffer = const_cast<mpff_manager*>(this)->m_buffers[0];
-    int num_trailing_zeros = ntz(m_precision, u_buffer.c_ptr());
+    int num_trailing_zeros = ntz(m_precision, u_buffer.data());
     int shift = 0;
     int64_t exp = n.m_exponent;
     if (exp < 0) {
@@ -1339,7 +1349,7 @@ void mpff_manager::display_smt2(std::ostream & out, mpff const & n, bool decimal
         }
     }
     if (shift > 0)
-        shr(m_precision, u_buffer.c_ptr(), shift, u_buffer.c_ptr());
+        shr(m_precision, u_buffer.data(), shift, u_buffer.data());
 
     if (exp > 0) 
         out << "(* ";
@@ -1347,7 +1357,7 @@ void mpff_manager::display_smt2(std::ostream & out, mpff const & n, bool decimal
         out << "(/ ";
 
     sbuffer<char, 1024> str_buffer(11*m_precision, 0);
-    out << m_mpn_manager.to_string(u_buffer.c_ptr(), m_precision, str_buffer.begin(), str_buffer.size());
+    out << m_mpn_manager.to_string(u_buffer.data(), m_precision, str_buffer.begin(), str_buffer.size());
     if (decimal) out << ".0";
 
     if (exp != 0) {

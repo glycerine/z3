@@ -17,13 +17,18 @@ Notes:
 
 --*/
 #include "ast/rewriter/bool_rewriter.h"
-#include "ast/rewriter/bool_rewriter_params.hpp"
+#include "params/bool_rewriter_params.hpp"
 #include "ast/rewriter/rewriter_def.h"
+#include "ast/ast_lt.h"
+#include "ast/for_each_expr.h"
+#include <algorithm>
 
 void bool_rewriter::updt_params(params_ref const & _p) {
     bool_rewriter_params p(_p);
-    m_flat                 = p.flat();
+    m_flat_and_or          = p.flat_and_or();
+    m_sort_disjunctions    = p.sort_disjunctions();
     m_elim_and             = p.elim_and();
+    m_elim_ite             = p.elim_ite();
     m_local_ctx            = p.local_ctx();
     m_local_ctx_limit      = p.local_ctx_limit();
     m_blast_distinct       = p.blast_distinct();
@@ -39,7 +44,6 @@ br_status bool_rewriter::mk_app_core(func_decl * f, unsigned num_args, expr * co
     SASSERT(f->get_family_id() == m().get_basic_family_id());
     switch (f->get_decl_kind()) {
     case OP_EQ:
-    case OP_IFF:
         SASSERT(num_args == 2);
         return mk_eq_core(args[0], args[1], result);
     case OP_DISTINCT:
@@ -60,7 +64,7 @@ br_status bool_rewriter::mk_app_core(func_decl * f, unsigned num_args, expr * co
         return BR_DONE;
     case OP_XOR:
         switch (num_args) {
-        case 0: return BR_FAILED;
+        case 0: result = m().mk_false(); return BR_DONE;
         case 1: result = args[0]; return BR_DONE;
         case 2: mk_xor(args[0], args[1], result); return BR_DONE;
         default: UNREACHABLE(); return BR_FAILED;
@@ -78,7 +82,7 @@ void bool_rewriter::mk_and_as_or(unsigned num_args, expr * const * args, expr_re
         new_args.push_back(tmp);
     }
     expr_ref tmp(m());
-    mk_or(new_args.size(), new_args.c_ptr(), tmp);
+    mk_or(new_args.size(), new_args.data(), tmp);
     mk_not(tmp, result);
 }
 
@@ -87,6 +91,7 @@ br_status bool_rewriter::mk_nflat_and_core(unsigned num_args, expr * const * arg
     ptr_buffer<expr> buffer;
     expr_fast_mark1 neg_lits;
     expr_fast_mark2 pos_lits;
+    expr* atom = nullptr;
 
     for (unsigned i = 0; i < num_args; i++) {
         expr * arg  = args[i];
@@ -95,16 +100,19 @@ br_status bool_rewriter::mk_nflat_and_core(unsigned num_args, expr * const * arg
             continue;
         }
         if (m().is_false(arg)) {
+            neg_lits.reset();
+            pos_lits.reset();
             result = m().mk_false();
             return BR_DONE;
         }
-        if (m().is_not(arg)) {
-            expr * atom = to_app(arg)->get_arg(0);
+        if (m().is_not(arg, atom)) {
             if (neg_lits.is_marked(atom)) {
                 s = true;
                 continue;
             }
             if (pos_lits.is_marked(atom)) {
+                neg_lits.reset();
+                pos_lits.reset();
                 result = m().mk_false();
                 return BR_DONE;
             }
@@ -116,6 +124,8 @@ br_status bool_rewriter::mk_nflat_and_core(unsigned num_args, expr * const * arg
                 continue;
             }
             if (neg_lits.is_marked(arg)) {
+                neg_lits.reset();
+                pos_lits.reset();
                 result = m().mk_false();
                 return BR_DONE;
             }
@@ -123,10 +133,12 @@ br_status bool_rewriter::mk_nflat_and_core(unsigned num_args, expr * const * arg
         }
         buffer.push_back(arg);
     }
+    neg_lits.reset();
+    pos_lits.reset();
 
     unsigned sz = buffer.size();
 
-    switch(sz) {
+    switch (sz) {
     case 0:
         result = m().mk_true();
         return BR_DONE;
@@ -135,7 +147,7 @@ br_status bool_rewriter::mk_nflat_and_core(unsigned num_args, expr * const * arg
         return BR_DONE;
     default:
         if (s) {
-            result = m().mk_and(sz, buffer.c_ptr());
+            result = m().mk_and(buffer);
             return BR_DONE;
         }
         return BR_FAILED;
@@ -156,29 +168,31 @@ br_status bool_rewriter::mk_flat_and_core(unsigned num_args, expr * const * args
             expr * arg = args[i];
             // Remark: all rewrites are depth 1.
             if (m().is_and(arg)) {
-                unsigned num = to_app(arg)->get_num_args();
-                for (unsigned j = 0; j < num; j++)
-                    flat_args.push_back(to_app(arg)->get_arg(j));
+                for (expr* e : *to_app(arg)) 
+                    flat_args.push_back(e);
             }
             else {
                 flat_args.push_back(arg);
             }
         }
-        if (mk_nflat_and_core(flat_args.size(), flat_args.c_ptr(), result) == BR_FAILED)
-            result = m().mk_and(flat_args.size(), flat_args.c_ptr());
-        return BR_DONE;
+        if (mk_nflat_and_core(flat_args.size(), flat_args.data(), result) == BR_FAILED)
+            result = m().mk_and(flat_args);
+        return BR_REWRITE1;
     }
     return mk_nflat_and_core(num_args, args, result);
 }
 
 br_status bool_rewriter::mk_nflat_or_core(unsigned num_args, expr * const * args, expr_ref & result) {
-    bool s = false;
+    bool s = false; // whether we have canceled some disjuncts or found some out or order
     ptr_buffer<expr> buffer;
     expr_fast_mark1 neg_lits;
     expr_fast_mark2 pos_lits;
+    expr* prev = nullptr;
     for (unsigned i = 0; i < num_args; i++) {
         expr * arg  = args[i];
         if (m().is_true(arg)) {
+            neg_lits.reset();
+            pos_lits.reset();
             result = m().mk_true();
             return BR_DONE;
         }
@@ -186,13 +200,15 @@ br_status bool_rewriter::mk_nflat_or_core(unsigned num_args, expr * const * args
             s = true;
             continue;
         }
-        if (m().is_not(arg)) {
-            expr * atom = to_app(arg)->get_arg(0);
+        expr* atom = nullptr;
+        if (m().is_not(arg, atom)) {
             if (neg_lits.is_marked(atom)) {
                 s = true;
                 continue;
             }
             if (pos_lits.is_marked(atom)) {
+                neg_lits.reset();
+                pos_lits.reset();
                 result = m().mk_true();
                 return BR_DONE;
             }
@@ -204,17 +220,25 @@ br_status bool_rewriter::mk_nflat_or_core(unsigned num_args, expr * const * args
                 continue;
             }
             if (neg_lits.is_marked(arg)) {
+                neg_lits.reset();
+                pos_lits.reset();
                 result = m().mk_true();
                 return BR_DONE;
             }
             pos_lits.mark(arg);
         }
         buffer.push_back(arg);
+        s |= prev && lt(arg, prev);
+        prev = arg;
     }
+
+    neg_lits.reset();
+    pos_lits.reset();
+
 
     unsigned sz = buffer.size();
 
-    switch(sz) {
+    switch (sz) {
     case 0:
         result = m().mk_false();
         return BR_DONE;
@@ -222,14 +246,35 @@ br_status bool_rewriter::mk_nflat_or_core(unsigned num_args, expr * const * args
         result = buffer.back();
         return BR_DONE;
     default:
+#if 0
+        // stupid or removal. A very special case of circuit optimization.
+        expr* x, * y, * z, * u;
+        auto is_complement = [&](expr* a, expr* b) {
+            expr* c;
+            if (m().is_not(a, c) && c == b)
+                return true;
+            if (m().is_not(b, c) && c == a)
+                return true;
+            return false;
+        };
+
+        if (sz == 2 && m().is_and(buffer[0], x, y) && m().is_and(buffer[1], z, u) && x == z && is_complement(y, u)) {
+            result = x;
+            return BR_DONE;
+        }
+#endif
+
         if (m_local_ctx && m_local_ctx_cost <= m_local_ctx_limit) {
-            neg_lits.reset();
-            pos_lits.reset();
-            if (local_ctx_simp(sz, buffer.c_ptr(), result))
+            if (local_ctx_simp(sz, buffer.data(), result)) 
                 return BR_DONE;
         }
+
         if (s) {
-            result = m().mk_or(sz, buffer.c_ptr());
+            if (m_sort_disjunctions) {
+                ast_lt lt;
+                std::stable_sort(buffer.begin(), buffer.end(), lt);
+            }
+            result = m().mk_or(sz, buffer.data());
             return BR_DONE;
         }
         return BR_FAILED;
@@ -243,6 +288,8 @@ br_status bool_rewriter::mk_flat_or_core(unsigned num_args, expr * const * args,
         if (m().is_or(args[i]))
             break;
     }
+    bool ordered = true;
+    expr* prev = nullptr;
     if (i < num_args) {
         // has nested ORs
         ptr_buffer<expr> flat_args;
@@ -251,23 +298,30 @@ br_status bool_rewriter::mk_flat_or_core(unsigned num_args, expr * const * args,
             expr * arg = args[i];
             // Remark: all rewrites are depth 1.
             if (m().is_or(arg)) {
-                unsigned num = to_app(arg)->get_num_args();
-                for (unsigned j = 0; j < num; j++)
-                    flat_args.push_back(to_app(arg)->get_arg(j));
+                ordered = false;
+                for (expr* e : *to_app(arg)) 
+                    flat_args.push_back(e);
             }
             else {
                 flat_args.push_back(arg);
+                ordered &= (!prev || !lt(arg, prev));
+                prev = arg;
             }
         }
-        if (mk_nflat_or_core(flat_args.size(), flat_args.c_ptr(), result) == BR_FAILED)
-            result = m().mk_or(flat_args.size(), flat_args.c_ptr());
+        if (mk_nflat_or_core(flat_args.size(), flat_args.data(), result) == BR_FAILED) {
+            if (m_sort_disjunctions && !ordered) {
+                ast_lt lt;
+                std::stable_sort(flat_args.begin(), flat_args.end(), lt);
+            }
+            result = mk_or_app(flat_args.size(), flat_args.data());
+        }
         return BR_DONE;
     }
     return mk_nflat_or_core(num_args, args, result);
 }
 
 expr * bool_rewriter::mk_or_app(unsigned num_args, expr * const * args) {
-    switch(num_args) {
+    switch (num_args) {
     case 0: return m().mk_false();
     case 1: return args[0];
     default: return m().mk_or(num_args, args);
@@ -309,7 +363,7 @@ bool bool_rewriter::simp_nested_not_or(unsigned num_args, expr * const * args,
         new_args.push_back(arg);
     }
     if (simp) {
-        switch(new_args.size()) {
+        switch (new_args.size()) {
         case 0:
             result = m().mk_true();
             return true;
@@ -317,7 +371,7 @@ bool bool_rewriter::simp_nested_not_or(unsigned num_args, expr * const * args,
             mk_not(new_args[0], result);
             return true;
         default:
-            result = m().mk_not(m().mk_or(new_args.size(), new_args.c_ptr()));
+            result = m().mk_not(m().mk_or(new_args));
             return true;
         }
     }
@@ -428,7 +482,7 @@ bool bool_rewriter::simp_nested_eq_ite(expr * t, expr_fast_mark1 & neg_lits, exp
         neg = true;
         t = to_app(t)->get_arg(0);
     }
-    if (m().is_iff(t) || m().is_eq(t)) {
+    if (m().is_eq(t)) {
         bool modified = false;
         expr * new_lhs = simp_arg(to_app(t)->get_arg(0), neg_lits, pos_lits, modified);
         expr * new_rhs = simp_arg(to_app(t)->get_arg(1), neg_lits, pos_lits, modified);
@@ -491,16 +545,9 @@ bool bool_rewriter::local_ctx_simp(unsigned num_args, expr * const * args, expr_
     bool simp     = false;
     bool modified = false;
     bool forward  = true;
-    unsigned rounds = 0;
     expr* narg;
 
     while (true) {
-        rounds++;
-#if 0
-        if (rounds > 10)
-            verbose_stream() << "rounds: " << rounds << "\n";
-#endif
-
 
 #define PROCESS_ARG()                                                                           \
         {                                                                                       \
@@ -524,10 +571,8 @@ bool bool_rewriter::local_ctx_simp(unsigned num_args, expr * const * args, expr_
                 result = arg;                                                                   \
                 return true;                                                                    \
             }                                                                                   \
-            if (m_flat && m().is_or(arg)) {                                                     \
-                unsigned sz = to_app(arg)->get_num_args();                                      \
-                for (unsigned j = 0; j < sz; j++) {                                             \
-                    expr * arg_arg = to_app(arg)->get_arg(j);                                   \
+            if (m_flat_and_or && m().is_or(arg)) {                                              \
+                for (expr * arg_arg : *to_app(arg)) {                                           \
                     push_new_arg(arg_arg, new_args, neg_lits, pos_lits);                        \
                 }                                                                               \
             }                                                                                   \
@@ -564,7 +609,7 @@ bool bool_rewriter::local_ctx_simp(unsigned num_args, expr * const * args, expr_
                 return false; // didn't simplify
             }
             // preserve the original order...
-            std::reverse(new_args.c_ptr(), new_args.c_ptr() + new_args.size());
+            std::reverse(new_args.data(), new_args.data() + new_args.size());
             modified = false;
             forward  = true;
         }
@@ -573,7 +618,7 @@ bool bool_rewriter::local_ctx_simp(unsigned num_args, expr * const * args, expr_
         old_args.reset();
         old_args.swap(new_args);
         SASSERT(new_args.empty());
-        args     = old_args.c_ptr();
+        args     = old_args.data();
         num_args = old_args.size();
     }
 }
@@ -589,61 +634,113 @@ br_status bool_rewriter::try_ite_value(app * ite, app * val, expr_ref & result) 
     VERIFY(m().is_ite(ite, cond, t, e));
     SASSERT(m().is_value(val));
 
-    if (m().is_value(t) && m().is_value(e)) {
-        if (t != val && e != val) {
-            TRACE("try_ite_value", tout << mk_ismt2_pp(t, m()) << " " << mk_ismt2_pp(e, m()) << " " << mk_ismt2_pp(val, m()) << "\n";
-                  tout << t << " " << e << " " << val << "\n";);
-            result = m().mk_false();
-        }
-        else if (t == val && e == val) {
+    if (m().are_distinct(val, e)) {
+        if (get_depth(t) < 500)
+            mk_eq(t, val, result);
+        else
+            result = m().mk_eq(t, val);
+        
+        result = m().mk_and(result, cond);
+        return BR_REWRITE2;
+    }
+    if (m().are_distinct(val, t)) {
+        if (get_depth(e) < 500)
+            mk_eq(e, val, result);
+        else
+            result = m().mk_eq(e, val);
+        result = m().mk_and(result, m().mk_not(cond));
+        return BR_REWRITE2;
+    }
+    if (m().are_equal(val, t)) {
+        if (m().are_equal(val, e)) {
             result = m().mk_true();
-        }
-        else if (t == val) {
-            result = cond;
+            return BR_DONE;
         }
         else {
-            SASSERT(e == val);
-            mk_not(cond, result);
+            mk_eq(e, val, result);
+            result = m().mk_or(result, cond);
         }
-        return BR_DONE;
+        return BR_REWRITE2;
     }
-    if (m_ite_extra_rules) {
-        if (m().is_value(t)) {
-            if (val == t) {
-                result = m().mk_or(cond, m().mk_eq(val, e));
-            }
-            else {
-                mk_not(cond, result);
-                result = m().mk_and(result, m().mk_eq(val, e));
-            }
-            return BR_REWRITE2;
-        }
-        if (m().is_value(e)) {
-            if (val == e) {
-                mk_not(cond, result);
-                result = m().mk_or(result, m().mk_eq(val, t));
-            }
-            else {
-                result = m().mk_and(cond, m().mk_eq(val, t));
-            }
-            return BR_REWRITE2;
-        }
-    }
-    {
-        expr* cond2, *t2, *e2;
-        if (m().is_ite(t, cond2, t2, e2) && m().is_value(t2) && m().is_value(e2)) {
-            try_ite_value(to_app(t), val, result);
-            result = m().mk_ite(cond, result, m().mk_eq(e, val));
-            return BR_REWRITE2;
-        }
-        if (m().is_ite(e, cond2, t2, e2) && m().is_value(t2) && m().is_value(e2)) {
-            try_ite_value(to_app(e), val, result);
-            result = m().mk_ite(cond, m().mk_eq(t, val), result);
-            return BR_REWRITE2;
-        }
+    if (m().are_equal(val, e)) {
+        mk_eq(t, val, result);
+        result = m().mk_or(result, m().mk_not(cond));
+        return BR_REWRITE2;
     }
 
+    expr* cond2 = nullptr, *t2 = nullptr, *e2 = nullptr;
+    if (m().is_ite(t, cond2, t2, e2) && m().is_value(t2) && m().is_value(e2) &&
+        BR_FAILED != try_ite_value(to_app(t), val, result)) {
+        result = m().mk_ite(cond, result, mk_eq_plain(e, val));
+        return BR_REWRITE2;
+    }
+    if (m().is_ite(e, cond2, t2, e2) && m().is_value(t2) && m().is_value(e2) && 
+        BR_FAILED != try_ite_value(to_app(e), val, result)) {
+        result = m().mk_ite(cond, mk_eq_plain(t, val), result);
+        return BR_REWRITE2;
+    }
+
+    result = simplify_eq_ite(val, ite);
+    if (result) 
+        return BR_REWRITE_FULL;            
+
     return BR_FAILED;
+}
+
+// check that all leaves are disjoint.
+expr_ref bool_rewriter::simplify_eq_ite(expr* value, expr* ite) {
+    SASSERT(m().is_value(value));
+    SASSERT(m().is_ite(ite));
+    expr* c = nullptr, * t = nullptr, * e = nullptr;
+    auto& todo = m_todo1;
+    todo.reset();
+    todo.push_back(ite);
+    bool is_disjoint = true;
+    while (!todo.empty()) {
+        expr* arg = todo.back();
+        todo.pop_back();
+        if (m_marked.is_marked(arg))
+            continue;
+        m_marked.mark(arg, true);
+        if (m().is_value(arg) && m().are_distinct(arg, value))
+            continue;
+        if (m().is_ite(arg, c, t, e)) {
+            if (!m_marked.is_marked(t)) 
+                todo.push_back(t);
+            if (!m_marked.is_marked(e))
+                todo.push_back(e);
+            continue;
+        }
+        is_disjoint = false;
+        break;
+    }
+    m_marked.reset();
+    todo.reset();
+    return expr_ref(is_disjoint ? m().mk_false() : nullptr, m());    
+}
+
+
+app* bool_rewriter::mk_eq_plain(expr* lhs, expr* rhs) {
+    if (m().are_equal(lhs, rhs))
+        return m().mk_true();
+    if (m().are_distinct(lhs, rhs))
+        return m().mk_false();
+    return m().mk_eq(lhs, rhs);
+}
+
+bool bool_rewriter::try_ite_eq(expr* lhs, expr* rhs, expr_ref& r) {
+    expr* c, *t, *e;
+    if (!m().is_ite(lhs, c, t, e))
+        return false;
+    if (m().are_equal(t, rhs) && m().are_distinct(e, rhs)) {
+        r = c;
+        return true;
+    }
+    if (m().are_equal(e, rhs) && m().are_distinct(t, rhs)) {
+        r = m().mk_not(c);
+        return true;
+    }
+    return false;
 }
 
 
@@ -660,19 +757,39 @@ br_status bool_rewriter::mk_eq_core(expr * lhs, expr * rhs, expr_ref & result) {
 
     br_status r = BR_FAILED;
     
-    if (m().is_ite(lhs) && m().is_value(rhs)) {
-        r = try_ite_value(to_app(lhs), to_app(rhs), result);
-        CTRACE("try_ite_value", r != BR_FAILED,
-               tout << mk_bounded_pp(lhs, m()) << "\n" << mk_bounded_pp(rhs, m()) << "\n--->\n" << mk_bounded_pp(result, m()) << "\n";);
-    }
-    else if (m().is_ite(rhs) && m().is_value(lhs)) {
-        r = try_ite_value(to_app(rhs), to_app(lhs), result);
-        CTRACE("try_ite_value", r != BR_FAILED,
-               tout << mk_bounded_pp(lhs, m()) << "\n" << mk_bounded_pp(rhs, m()) << "\n--->\n" << mk_bounded_pp(result, m()) << "\n";);
-    }
-    if (r != BR_FAILED)
-        return r;
+
+    if (try_ite_eq(lhs, rhs, result))
+        return BR_REWRITE1;
+
+    if (try_ite_eq(rhs, lhs, result))
+        return BR_REWRITE1;
     
+    if (m_ite_extra_rules) {
+        expr* c1, * t1, * e1;
+        expr* c2, * t2, * e2;
+        if (m().is_ite(lhs) && m().is_value(rhs)) {
+            r = try_ite_value(to_app(lhs), to_app(rhs), result);
+            CTRACE(try_ite_value, r != BR_FAILED,
+                   tout << mk_bounded_pp(lhs, m()) << "\n" << mk_bounded_pp(rhs, m()) << "\n--->\n" << mk_bounded_pp(result, m()) << "\n";);
+        }
+        else if (m().is_ite(rhs) && m().is_value(lhs)) {
+            r = try_ite_value(to_app(rhs), to_app(lhs), result);
+            CTRACE(try_ite_value, r != BR_FAILED,
+                   tout << mk_bounded_pp(lhs, m()) << "\n" << mk_bounded_pp(rhs, m()) << "\n--->\n" << mk_bounded_pp(result, m()) << "\n";);
+        }
+        else if (m().is_ite(lhs, c1, t1, e1) && m().is_ite(rhs, c2, t2, e2) &&
+            m().is_value(t1) && m().is_value(e1) && m().is_value(t2) && m().is_value(e2)) {
+            expr_ref_vector args(m());
+            args.push_back(m().mk_or(c1, c2, m().mk_eq(e1, e2)));
+            args.push_back(m().mk_or(m().mk_not(c1), m().mk_not(c2), m().mk_eq(t1, t2)));
+            args.push_back(m().mk_or(m().mk_not(c1), c2, m().mk_eq(t1, e2)));
+            args.push_back(m().mk_or(c1, m().mk_not(c2), m().mk_eq(e1, t2)));
+            result = m().mk_and(args);
+            return BR_REWRITE_FULL;
+        }
+        if (r != BR_FAILED)
+            return r;
+    }
 
     if (m().is_bool(lhs)) {
         bool unfolded = false;
@@ -701,14 +818,23 @@ br_status bool_rewriter::mk_eq_core(expr * lhs, expr * rhs, expr_ref & result) {
             result = m().mk_false();
             return BR_DONE;
         }
+
+        if (m().is_not(rhs))
+            std::swap(lhs, rhs);
+	
+        if (m().is_not(lhs, lhs)) {
+            result = m().mk_not(m().mk_eq(lhs, rhs));
+            return BR_REWRITE2;
+        }
+	    
         if (unfolded) {
             result = m().mk_eq(lhs, rhs);
-            return BR_DONE;
+            return BR_REWRITE1;
         }
 
         expr *la, *lb, *ra, *rb;
         // fold (iff (iff a b) (iff (not a) b)) to false
-        if (m().is_iff(lhs, la, lb) && m().is_iff(rhs, ra, rb)) {
+        if (m().is_eq(lhs, la, lb) && m().is_eq(rhs, ra, rb)) {
             expr *n;
             if ((la == ra && ((m().is_not(rb, n) && n == lb) ||
                 (m().is_not(lb, n) && n == rb))) ||
@@ -718,6 +844,10 @@ br_status bool_rewriter::mk_eq_core(expr * lhs, expr * rhs, expr_ref & result) {
                 return BR_DONE;
             }
         }
+    }
+    if (m_order_eq && lhs->get_id() > rhs->get_id()) {
+        result = m().mk_eq(rhs, lhs);
+        return BR_DONE;
     }
     return BR_FAILED;
 }
@@ -730,12 +860,13 @@ br_status bool_rewriter::mk_distinct_core(unsigned num_args, expr * const * args
 
     if (num_args == 2) {
         expr_ref tmp(m());
-        result = m().mk_not(m().mk_eq(args[0], args[1]));
+        mk_eq(args[0], args[1], tmp);
+        mk_not(tmp, result);
         return BR_REWRITE2; // mk_eq may be dispatched to other rewriters.
     }
 
     expr_fast_mark1 visited;
-    bool all_value = true;
+    bool all_value = true, all_diff = true;
     for (unsigned i = 0; i < num_args; i++) {
         expr * arg = args[i];
         if (visited.is_marked(arg)) {
@@ -745,8 +876,19 @@ br_status bool_rewriter::mk_distinct_core(unsigned num_args, expr * const * args
         visited.mark(arg);
         if (!m().is_unique_value(arg))
             all_value = false;
+        if (!all_value && all_diff) {
+            for (unsigned j = 0; all_diff && j < i; ++j) {
+                all_diff = m().are_distinct(arg, args[j]);
+                if (!all_diff) { 
+                    if (m().are_equal(arg, args[j])) {
+                        result = m().mk_false();
+                        return BR_DONE;
+                    }
+                }
+            }
+        }
     }
-    if (all_value) {
+    if (all_diff) {
         result = m().mk_true();
         return BR_DONE;
     }
@@ -758,12 +900,12 @@ br_status bool_rewriter::mk_distinct_core(unsigned num_args, expr * const * args
     }
 
     if (m_blast_distinct && num_args < m_blast_distinct_threshold) {
-        ptr_buffer<expr> new_diseqs;
+        expr_ref_vector new_diseqs(m());
         for (unsigned i = 0; i < num_args; i++) {
             for (unsigned j = i + 1; j < num_args; j++)
                 new_diseqs.push_back(m().mk_not(m().mk_eq(args[i], args[j])));
         }
-        result = m().mk_and(new_diseqs.size(), new_diseqs.c_ptr());
+        result = m().mk_and(new_diseqs);
         return BR_REWRITE3;
     }
 
@@ -780,11 +922,17 @@ br_status bool_rewriter::mk_ite_core(expr * c, expr * t, expr * e, expr_ref & re
         s = true;
     }
 
-    // (ite c (ite c t1 t2) t3)       ==> (ite c t1 t3)
+
+    // (ite c (ite c t1 t2) t3)       ==> (ite c t1 t3
     if (m().is_ite(t) && to_app(t)->get_arg(0) == c) {
         // Remark: (ite c (ite (not c) t1 t2) t3) ==> (ite c t2 t3) does not happen if applying rewrites bottom up
         t = to_app(t)->get_arg(1);
         s = true;
+    }
+    // (ite c t1 (ite c2 t1 t2))      ==> (ite (or c c2) t1 t2)
+    if (m().is_ite(e) && to_app(e)->get_arg(1) == t) {
+        result = m().mk_ite(m().mk_or(c, to_app(e)->get_arg(0)), t, to_app(e)->get_arg(2));
+        return BR_REWRITE3;
     }
 
     // (ite c t1 (ite c t2 t3))       ==> (ite c t1 t3)
@@ -815,48 +963,71 @@ br_status bool_rewriter::mk_ite_core(expr * c, expr * t, expr * e, expr_ref & re
                 result = c;
                 return BR_DONE;
             }
-            mk_or(c, e, result);
-            return BR_DONE;
+            if (m_elim_ite) {
+                mk_or(c, e, result);
+                return BR_DONE;
+            }
         }
         if (m().is_false(t)) {
             if (m().is_true(e)) {
                 mk_not(c, result);
                 return BR_DONE;
             }
-            expr_ref tmp(m());
-            mk_not(c, tmp);
-            mk_and(tmp, e, result);
-            return BR_DONE;
+            if (m_elim_ite) {
+                expr_ref tmp(m());
+                mk_not(c, tmp);
+                mk_and(tmp, e, result);
+                return BR_REWRITE1;
+            }
         }
-        if (m().is_true(e)) {
+        if (m().is_true(e) && m_elim_ite) {            
             expr_ref tmp(m());
             mk_not(c, tmp);
             mk_or(tmp, t, result);
             return BR_DONE;
         }
-        if (m().is_false(e)) {
+        if (m().is_false(e) && m_elim_ite) {
             mk_and(c, t, result);
-            return BR_DONE;
+            return BR_REWRITE1;
         }
-        if (c == e) {
+        if (c == e && m_elim_ite) {
             mk_and(c, t, result);
-            return BR_DONE;
+            return BR_REWRITE1;
         }
-        if (c == t) {
+        if (c == t && m_elim_ite) {
             mk_or(c, e, result);
             return BR_DONE;
         }
-        if (m().is_complement_core(t, e)) { // t = not(e)
+        if (m().is_complement_core(t, e) && m_elim_ite) { // t = not(e)
             mk_eq(c, t, result);
             return BR_DONE;
         }
-        if (m().is_complement_core(e, t)) { // e = not(t)
+        if (m().is_complement_core(e, t) && m_elim_ite) { // e = not(t)
             mk_eq(c, t, result);
             return BR_DONE;
         }
     }
 
-    if (m().is_ite(t) && m_ite_extra_rules) {
+#if 0
+    // (ite c (not (= t1 t2)) t1) ==> (not (= t1 (and c t2)))
+    if (m().is_not(t, t1) && m().is_eq(t1, t1, t2) && e == t1) {
+        expr_ref a(m());
+        mk_and(c, t2, a);
+        result = mk_not(mk_eq(t1, a));
+        return BR_REWRITE3;
+    }
+    if (m().is_not(t, t1) && m().is_eq(t1, t2, t1) && e == t1) {
+        expr_ref a(m());
+        mk_and(c, t2, a);
+        result = mk_eq(t1, a);
+        return BR_REWRITE3;
+    }
+#endif
+
+
+
+
+    if (m().is_ite(t) && m_ite_extra_rules && m_elim_ite) {
         // (ite c1 (ite c2 t1 t2) t1) ==> (ite (and c1 (not c2)) t2 t1)
         if (e == to_app(t)->get_arg(1)) {
             expr_ref not_c2(m());
@@ -864,15 +1035,16 @@ br_status bool_rewriter::mk_ite_core(expr * c, expr * t, expr * e, expr_ref & re
             expr_ref new_c(m());
             mk_and(c, not_c2, new_c);
             result = m().mk_ite(new_c, to_app(t)->get_arg(2), e);
-            return BR_REWRITE1;
+            return BR_REWRITE2;
         }
         // (ite c1 (ite c2 t1 t2) t2) ==> (ite (and c1 c2) t1 t2)
         if (e == to_app(t)->get_arg(2)) {
             expr_ref new_c(m());
             mk_and(c, to_app(t)->get_arg(0), new_c);
             result = m().mk_ite(new_c, to_app(t)->get_arg(1), e);
-            return BR_REWRITE1;
+            return BR_REWRITE2;
         }
+
 
         if (m().is_ite(e)) {
             // (ite c1 (ite c2 t1 t2) (ite c3 t1 t2)) ==> (ite (or (and c1 c2) (and (not c1) c3)) t1 t2)
@@ -887,7 +1059,7 @@ br_status bool_rewriter::mk_ite_core(expr * c, expr * t, expr * e, expr_ref & re
                 expr_ref new_c(m());
                 mk_or(and1, and2, new_c);
                 result = m().mk_ite(new_c, to_app(t)->get_arg(1), to_app(t)->get_arg(2));
-                return BR_REWRITE1;
+                return BR_REWRITE3;
             }
 
             // (ite c1 (ite c2 t1 t2) (ite c3 t2 t1)) ==> (ite (or (and c1 c2) (and (not c1) (not c3))) t1 t2)
@@ -904,12 +1076,12 @@ br_status bool_rewriter::mk_ite_core(expr * c, expr * t, expr * e, expr_ref & re
                 expr_ref new_c(m());
                 mk_or(and1, and2, new_c);
                 result = m().mk_ite(new_c, to_app(t)->get_arg(1), to_app(t)->get_arg(2));
-                return BR_REWRITE1;
+                return BR_REWRITE3;
             }
         }
     }
 
-    if (m().is_ite(e) && m_ite_extra_rules) {
+    if (m().is_ite(e) && m_ite_extra_rules && m_elim_ite) {
         // (ite c1 t1 (ite c2 t1 t2)) ==> (ite (or c1 c2)        t1 t2)
         if (t == to_app(e)->get_arg(1)) {
             expr_ref new_c(m());
@@ -993,5 +1165,23 @@ void bool_rewriter::mk_nor(expr * arg1, expr * arg2, expr_ref & result) {
     mk_or(arg1, arg2, tmp);
     mk_not(tmp, result);
 }
+
+
+void bool_rewriter::mk_ge2(expr* a, expr* b, expr* c, expr_ref& r) {
+    if (m().is_false(a)) mk_and(b, c, r);
+    else if (m().is_false(b)) mk_and(a, c, r);
+    else if (m().is_false(c)) mk_and(a, b, r);
+    else if (m().is_true(a)) mk_or(b, c, r);
+    else if (m().is_true(b)) mk_or(a, c, r);
+    else if (m().is_true(c)) mk_or(a, b, r);
+    else {
+        expr_ref i1(m()), i2(m()), i3(m());
+        mk_and(a, b, i1);
+        mk_and(a, c, i2);
+        mk_and(b, c, i3);
+        mk_or(i1, i2, i3, r);
+    }
+}
+
 
 template class rewriter_tpl<bool_rewriter_cfg>;

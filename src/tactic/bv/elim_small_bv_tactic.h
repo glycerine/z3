@@ -15,9 +15,24 @@ Author:
 
 Revision History:
 
+Tactic Documentation
+
+## Tactic elim-small-bv
+
+### Short Description
+
+Eliminate small, quantified bit-vectors by expansion
+
+### Example
+
+```z3
+(declare-fun p ((_ BitVec 2)) Bool)
+(assert (forall ((x (_ BitVec 2))) (p x)))
+(apply elim-small-bv)
+```
+
 --*/
-#ifndef ELIM_SMALL_BV_H_
-#define ELIM_SMALL_BV_H_
+#pragma once
 
 #include "util/params.h"
 class ast_manager;
@@ -28,5 +43,3 @@ tactic * mk_elim_small_bv_tactic(ast_manager & m, params_ref const & p = params_
 /*
     ADD_TACTIC("elim-small-bv", "eliminate small, quantified bit-vectors by expansion.", "mk_elim_small_bv_tactic(m, p)")
 */
-
-#endif

@@ -16,39 +16,43 @@ Author:
 Notes:
 
 --*/
-#include "tactic/tactical.h"
-#include "util/cooperate.h"
-#include "tactic/arith/bound_manager.h"
-#include "ast/rewriter/bool_rewriter.h"
-#include "ast/rewriter/rewriter_def.h"
+
 #include "util/ref_util.h"
-#include "ast/arith_decl_plugin.h"
 #include "util/trace.h"
+#include "util/statistics.h"
+#include "ast/arith_decl_plugin.h"
 #include "ast/ast_smt2_pp.h"
 #include "ast/expr_substitution.h"
-#include "tactic/filter_model_converter.h"
+#include "ast/ast_pp.h"
+#include "ast/rewriter/bool_rewriter.h"
+#include "ast/rewriter/rewriter_def.h"
+#include "ast/rewriter/pb2bv_rewriter.h"
+#include "tactic/tactical.h"
+#include "ast/simplifiers/bound_manager.h"
+#include "ast/converters/generic_model_converter.h"
 #include "tactic/arith/pb2bv_model_converter.h"
 #include "tactic/arith/pb2bv_tactic.h"
-#include "ast/ast_pp.h"
 
 class pb2bv_tactic : public tactic {
 public:
-    struct non_pb { expr* e; non_pb(expr* e) : e(e) {}};
+    struct non_pb : public std::exception { expr* e; non_pb(expr* e) : e(e) {}};
 
     struct only_01_visitor {
         typedef rational numeral;
         ast_manager   & m;
         arith_util    & m_util;
-        bound_manager & m_bm;
+        pb_util       & m_pb;
+        bound_manager & m_bm;        
     
-        only_01_visitor(arith_util & u, bound_manager & bm):
+        only_01_visitor(arith_util & u, pb_util& pb, bound_manager & bm):
             m(u.get_manager()),
             m_util(u),
+            m_pb(pb),
             m_bm(bm) {
         }
     
         void throw_non_pb(expr * n) {
-            TRACE("pb2bv", tout << "Not pseudo-Boolean: " << mk_ismt2_pp(n, m) << "\n";);
+            TRACE(pb2bv, tout << "Not pseudo-Boolean: " << mk_ismt2_pp(n, m) << "\n";);
             throw non_pb(n);
         }
     
@@ -81,7 +85,10 @@ public:
                     throw_non_pb(n);
                 }
             }
-        
+
+            if (fid == m_pb.get_family_id())
+                return;
+            
             if (is_uninterp_const(n)) {
                 if (m.is_bool(n))
                     return; // boolean variables are ok
@@ -110,8 +117,10 @@ private:
         ast_manager &              m;
         bound_manager              m_bm;        
         bool_rewriter              m_b_rw;
+        pb2bv_rewriter             m_pb_rw;
         arith_util                 m_arith_util;
         bv_util                    m_bv_util;
+        pb_util                    m_pb;
         expr_dependency_ref_vector m_new_deps;
         
         bool                       m_produce_models;
@@ -158,7 +167,7 @@ private:
 
         enum constraint_kind { EQ, GE, LE };
 
-        struct failed {};
+        struct failed : public std::exception {};
 
         struct visitor {
             imp & m_owner;
@@ -182,14 +191,13 @@ private:
         };
 
         void checkpoint() {
-            cooperate("pb2bv");
             if (memory::get_allocation_size() > m_max_memory)
                 throw tactic_exception(TACTIC_MAX_MEMORY_MSG);
         }
 
         void quick_pb_check(goal_ref const & g) {
             expr_fast_mark1 visited;
-            only_01_visitor proc(m_arith_util, m_bm);
+            only_01_visitor proc(m_arith_util, m_pb, m_bm);
             unsigned sz = g->size();
             for (unsigned i = 0; i < sz; i++) {
                 expr * f = g->form(i);
@@ -209,7 +217,6 @@ private:
             }
 
             bool max_steps_exceeded(unsigned num_steps) const { 
-                cooperate("pb2bv");
                 if (memory::get_allocation_size() > owner.m_max_memory)
                     throw tactic_exception(TACTIC_MAX_MEMORY_MSG);
                 return false;
@@ -220,7 +227,7 @@ private:
                 if (owner.is_constraint_core(s)) {
                     owner.convert(to_app(s), m_saved_res, true, false);
                     t = m_saved_res;
-                    TRACE("pb2bv_convert", tout << mk_ismt2_pp(s, m) << "\n-->\n" << mk_ismt2_pp(t, m) << "\n";);
+                    TRACE(pb2bv_convert, tout << mk_ismt2_pp(s, m) << "\n-->\n" << mk_ismt2_pp(t, m) << "\n";);
                     return true;
                 }
                 return false;
@@ -286,7 +293,7 @@ private:
                     switch (m_cls.size()) {
                     case 0:  m_result.push_back(m.mk_false()); break;
                     case 1:  m_result.push_back(m_cls[0]); break;
-                    default: m_result.push_back(m.mk_or(m_cls.size(), m_cls.c_ptr()));
+                    default: m_result.push_back(m.mk_or(m_cls.size(), m_cls.data()));
                     }
                     return;
                 }
@@ -304,7 +311,7 @@ private:
                 init_sums(m_p);
                 init_lits(m_p);
                 process(0, m_c);
-                m_owner.m_b_rw.mk_and(m_result.size(), m_result.c_ptr(), r);
+                m_owner.m_b_rw.mk_and(m_result.size(), m_result.data(), r);
             }
         };
 
@@ -373,7 +380,7 @@ private:
                 for (unsigned i = 0; i < m_p.size(); i++) {
                     args.push_back(mon_lit2lit(m_p[i]));
                 }             
-                r = m.mk_or(args.size(), args.c_ptr());
+                r = m.mk_or(args.size(), args.data());
                 return;
             }
         
@@ -382,7 +389,7 @@ private:
                 for (unsigned i = 0; i < m_p.size(); i++) {
                     args.push_back(mon_lit2lit(m_p[i]));
                 }
-                m_b_rw.mk_and(args.size(), args.c_ptr(), r);
+                m_b_rw.mk_and(args.size(), args.data(), r);
                 return;
             }
         
@@ -418,13 +425,13 @@ private:
                         }
                     }
                 
-                    TRACE("pb2bv_bv", tout << "BV Cardinality: " << mk_ismt2_pp(tmp.back(), m) << std::endl;);
+                    TRACE(pb2bv_bv, tout << "BV Cardinality: " << mk_ismt2_pp(tmp.back(), m) << std::endl;);
                     r = tmp.back();
                     return;
                 }
             }
 
-            TRACE("pb2bv_bv_detail", tout << "encoding:\n"; display(tout, m_p, m_c);); 
+            TRACE(pb2bv_bv_detail, tout << "encoding:\n"; display(tout, m_p, m_c);); 
             // [Leo] improving number of bits needed.
             // using (sum-of-coeffs).get_num_bits()
             numeral sum;
@@ -442,7 +449,7 @@ private:
         
             unsigned bits = sum.get_num_bits();
         
-            TRACE("num_bits_bug", tout << "bits: " << bits << " sum: " << sum << " size: " << m_p.size() << "\n";);
+            TRACE(num_bits_bug, tout << "bits: " << bits << " sum: " << sum << " size: " << m_p.size() << "\n";);
         
             // [Leo]: The following assertion should hold, right? 
             // I mean, the constraints are normalized, then mo.m_a <= m_c for every monomial in cnstr.
@@ -461,7 +468,7 @@ private:
                 lhs_args.push_back(bv_monom);
             }
         
-            expr * lhs = m.mk_app(m_bv_util.get_family_id(), OP_BADD, lhs_args.size(), lhs_args.c_ptr());                
+            expr * lhs = m.mk_app(m_bv_util.get_family_id(), OP_BADD, lhs_args.size(), lhs_args.data());                
             expr * rhs = m_bv_util.mk_numeral(m_c, bits);
         
             r = m_bv_util.mk_ule(rhs, lhs);
@@ -504,7 +511,7 @@ private:
         }
 
         void mk_pbc(polynomial & m_p, numeral & m_c, expr_ref & r, bool enable_split) {
-            TRACE("mk_pbc", display(tout, m_p, m_c); );
+            TRACE(mk_pbc, display(tout, m_p, m_c); );
             if (m_c.is_nonpos()) {
                 // constraint is equivalent to true.
                 r = m.mk_true();
@@ -525,7 +532,7 @@ private:
                     it->m_a /= a_gcd;
                 m_c = ceil(m_c/a_gcd);
             }
-            TRACE("mk_pbc", tout << "GCD = " << a_gcd << "; Normalized: "; display(tout, m_p, m_c); tout << "\n"; );
+            TRACE(mk_pbc, tout << "GCD = " << a_gcd << "; Normalized: "; display(tout, m_p, m_c); tout << "\n"; );
             it  = m_p.begin();
             numeral a_sum;
             for (; it != end; ++it) {
@@ -539,10 +546,10 @@ private:
                 return;
             }
             polynomial clause;
-            TRACE("split_bug", display(tout, m_p, m_c););
+            TRACE(split_bug, display(tout, m_p, m_c););
             if (enable_split)
                 split(m_p, m_c, clause);
-            TRACE("split_bug", display(tout, m_p, m_c); display(tout, clause, rational(1)););
+            TRACE(split_bug, display(tout, m_p, m_c); display(tout, clause, rational(1)););
             if (clause.empty()) {
                 bitblast_pbc(m_p, m_c, r);
             }
@@ -551,7 +558,7 @@ private:
                 expr_ref r2(m);
                 bitblast_pbc(m_p, m_c, r1);
                 bitblast_pbc(clause, numeral(1), r2);
-                TRACE("split_bug", tout << mk_ismt2_pp(r1, m) << "\nAND\n" << mk_ismt2_pp(r2, m) << "\n";);
+                TRACE(split_bug, tout << mk_ismt2_pp(r1, m) << "\nAND\n" << mk_ismt2_pp(r2, m) << "\n";);
                 m_b_rw.mk_and(r1, r2, r);
             }
         }
@@ -575,7 +582,7 @@ private:
         }
     
         void throw_non_pb(expr * n) {        
-            TRACE("pb2bv", tout << "Not pseudo-Boolean: " << mk_ismt2_pp(n, m) << "\n";);
+            TRACE(pb2bv, tout << "Not pseudo-Boolean: " << mk_ismt2_pp(n, m) << "\n";);
             throw non_pb(n);
         }
 
@@ -583,7 +590,7 @@ private:
         // a_0*x_0 + a_0*~y_0 + ... + a_{n-1}*x_{n - 1} + a_{n - 1}*~y_{n - 1} = c
         // x_0 = y_0, ..., x_{n - 1} = y_{n - 1}
         bool is_eq_vector(polynomial const & p, numeral const & c) {
-            TRACE("is_eq_vector", display(tout, p, c););
+            TRACE(is_eq_vector, display(tout, p, c););
             unsigned sz = p.size();
             if (sz % 2 == 1)
                 return false; // size must be even
@@ -646,17 +653,18 @@ private:
                     else if ((c.is_zero() && k == LE) ||
                              (c.is_one() && k == GE)) {
                         // redundant 0 <= x, 1 >= x
-                        TRACE("pb2bv", tout << "discarding:\n" << mk_ismt2_pp(t, m) << "\n";);
+                        TRACE(pb2bv, tout << "discarding:\n" << mk_ismt2_pp(t, m) << "\n";);
                         SASSERT(pos);                        
                         r = m.mk_true();
                     }
-                    else {
-                        SASSERT((c.is_zero() && k == GE) ||
-                                (c.is_one() && k == LE));
+                    else if ((c.is_zero() && k == GE) ||
+                             (c.is_one() && k == LE)) {
                         // unit 0 >= x, 1 <= x
                         SASSERT(pos);
                         r = mk_unit(rhs, k == GE);
                     }
+                    else 
+                        throw_non_pb(t);
                     return;
                 }
                 throw_non_pb(t);
@@ -670,7 +678,7 @@ private:
                 add_bounds_dependencies(lhs);
 
                 if (k == EQ) {
-                    TRACE("pb2bv_bug", tout << "c: " << c << "\n";);
+                    TRACE(pb2bv_bug, tout << "c: " << c << "\n";);
                     if (!c.is_zero() && !c.is_one()) {
                         // x = k --> true  where k is not 0 or 1
                         r = pos ? m.mk_false() : m.mk_true();
@@ -688,7 +696,7 @@ private:
                     if (k == LE) {
                         // x <= c >= 1
                         if (c >= numeral(1)) {
-                            TRACE("pb2bv", tout << "discarding:\n" << mk_ismt2_pp(t, m) << "\n";);
+                            TRACE(pb2bv, tout << "discarding:\n" << mk_ismt2_pp(t, m) << "\n";);
                             r = m.mk_true();
                             return;
                         }
@@ -701,7 +709,7 @@ private:
                     }
                     else if (k == GE) {
                         if (c.is_nonpos()) {
-                            TRACE("pb2bv", tout << "discarding:\n" << mk_ismt2_pp(t, m) << "\n";);
+                            TRACE(pb2bv, tout << "discarding:\n" << mk_ismt2_pp(t, m) << "\n";);
                             // x >= a <= 0
                             r = m.mk_true();
                             return;
@@ -713,13 +721,13 @@ private:
                         }
                         SASSERT(c.is_one());
                     }
-                    CTRACE("pb2bv", !(c.is_zero() || c.is_one()),
+                    CTRACE(pb2bv, !(c.is_zero() || c.is_one()),
                            tout << "BUG: " << mk_ismt2_pp(t, m) << "\nk: " << k << " " << c << "\n";);
                     SASSERT(c.is_zero() || c.is_one());
                     SASSERT(!((c.is_zero() && k == GE) ||
                               (c.is_one() && k == LE)));
 
-                    CTRACE("pb2bv_bug", !((c.is_zero() && k == LE) || (c.is_one() && k == GE)),
+                    CTRACE(pb2bv_bug, !((c.is_zero() && k == LE) || (c.is_one() && k == GE)),
                            tout << "c: " << c << ", k: " << k << "\n";
                            tout << "t: " << mk_ismt2_pp(t, m) << "\n";);
                     SASSERT((c.is_zero() && k == LE) ||
@@ -793,7 +801,7 @@ private:
                 SASSERT(k == EQ);
 
                 if (is_eq_vector(m_p, m_c)) {
-                    TRACE("is_eq_vector", tout << "found eq vector\n";);
+                    TRACE(is_eq_vector, tout << "found eq vector\n";);
                     unsigned sz = m_p.size();
                     expr_ref_vector eqs(m);
                     for (unsigned i = 0; i < sz; i += 2) {
@@ -801,7 +809,7 @@ private:
                         app * y_i = to_app(m_p[i+1].m_lit.var());
                         eqs.push_back(m.mk_eq(int2lit(x_i), int2lit(y_i)));
                     }
-                    m_b_rw.mk_and(eqs.size(), eqs.c_ptr(), r);
+                    m_b_rw.mk_and(eqs.size(), eqs.data(), r);
                     if (!pos)
                         m_b_rw.mk_not(r, r);
                     return;
@@ -821,7 +829,7 @@ private:
                 expr_ref r2(m);
                 mk_pbc(m_p, m_c, r1, false);
                 mk_pbc(m_p2, m_c2, r2, false);
-                TRACE("pb2bv_convert", tout << mk_ismt2_pp(t, m) << "\n";
+                TRACE(pb2bv_convert, tout << mk_ismt2_pp(t, m) << "\n";
                       display(tout, m_p, m_c);
                       display(tout, m_p2, m_c2);
                       tout << "--->\n" << mk_ismt2_pp(r1, m) << "\nAND\n" << mk_ismt2_pp(r2, m) << "\n";);
@@ -849,14 +857,16 @@ private:
             m(_m),
             m_bm(m),
             m_b_rw(m, p),
+            m_pb_rw(m, p),
             m_arith_util(m),
             m_bv_util(m),
+            m_pb(m),
             m_new_deps(m),            
             m_temporary_ints(m),
             m_used_dependencies(m),
             m_rw(*this) {
             updt_params(p);            
-            m_b_rw.set_flat(false); // no flattening otherwise will blowup the memory
+            m_b_rw.set_flat_and_or(false); // no flattening otherwise will blowup the memory
             m_b_rw.set_elim_and(true);
         }
 
@@ -873,6 +883,7 @@ private:
             m_all_clauses_limit = p.get_uint("pb2bv_all_clauses_limit", 8);
             m_cardinality_limit = p.get_uint("pb2bv_cardinality_limit", UINT_MAX);
             m_b_rw.updt_params(p);
+            m_pb_rw.updt_params(p);
         }
 
         void collect_param_descrs(param_descrs & r) {
@@ -881,32 +892,32 @@ private:
             r.insert("pb2bv_cardinality_limit", CPK_UINT, "(default: inf) limit for using arc-consistent cardinality constraint encoding.");
 
             m_b_rw.get_param_descrs(r);        
+            m_pb_rw.collect_param_descrs(r);
             r.erase("flat"); 
             r.erase("elim_and");            
         }
         
+
         void operator()(goal_ref const & g, 
-                        goal_ref_buffer & result, 
-                        model_converter_ref & mc, 
-                        proof_converter_ref & pc,
-                        expr_dependency_ref & core) {
-            TRACE("pb2bv", g->display(tout););
-            SASSERT(g->is_well_sorted());
+                        goal_ref_buffer & result) {
+            TRACE(pb2bv, g->display(tout););
             fail_if_proof_generation("pb2bv", g);
             m_produce_models      = g->models_enabled();
             m_produce_unsat_cores = g->unsat_core_enabled();
-            mc = nullptr; pc = nullptr; core = nullptr; result.reset();
+            result.reset();
             tactic_report report("pb2bv", *g);
-            m_bm.reset(); m_rw.reset(); m_new_deps.reset();
+            m_bm.reset(); m_rw.reset(); m_new_deps.reset(); m_pb_rw.cleanup();
 
             if (g->inconsistent()) {
                 result.push_back(g.get());
                 return;
             }
 
-            m_bm(*g);
+            unsigned size = g->size();
+            for (unsigned i = 0; i < size; i++) 
+                m_bm(g->form(i), g->dep(i), g->pr(i));
             
-            TRACE("pb2bv", m_bm.display(tout););
+            TRACE(pb2bv, m_bm.display(tout););
 
             try {
                 quick_pb_check(g);
@@ -915,7 +926,6 @@ private:
                 throw_tactic(p.e);
             }
                         
-            unsigned size = g->size();
             expr_ref_vector new_exprs(m);
             expr_dependency_ref_vector new_deps(m);
 
@@ -929,10 +939,12 @@ private:
                     bool pos;
                     if (is_constraint(curr, atom, pos)) {
                         convert(to_app(atom), new_f, pos, true);
-                        TRACE("pb2bv_convert", tout << "pos: " << pos << "\n" << mk_ismt2_pp(atom, m) << "\n--->\n" << mk_ismt2_pp(new_f, m) << "\n";); 
+                        TRACE(pb2bv_convert, tout << "pos: " << pos << "\n" << mk_ismt2_pp(atom, m) << "\n--->\n" << mk_ismt2_pp(new_f, m) << "\n";); 
                     }
                     else {
+                        proof_ref pr(m);
                         m_rw(curr, new_f);
+                        m_pb_rw(true, new_f, new_f, pr);
                     }
                     if (m_produce_unsat_cores) {
                         new_deps.push_back(m.mk_join(m_used_dependencies, g->dep(idx)));
@@ -946,32 +958,37 @@ private:
             }
 
             for (unsigned idx = 0; idx < size; idx++)
-                g->update(idx, new_exprs[idx].get(), nullptr, (m_produce_unsat_cores) ? new_deps[idx].get() : g->dep(idx));
+                g->update(idx, new_exprs.get(idx), nullptr, (m_produce_unsat_cores) ? new_deps.get(idx) : g->dep(idx));
+
+            expr_ref_vector fmls(m);
+            m_pb_rw.flush_side_constraints(fmls);
+            for (expr* e : fmls) 
+                g->assert_expr(e);
 
             if (m_produce_models) {
-                filter_model_converter * mc1 = alloc(filter_model_converter, m);
-                obj_map<func_decl, expr*>::iterator it  = m_const2bit.begin();
-                obj_map<func_decl, expr*>::iterator end = m_const2bit.end();
-                for (; it != end; ++it)
-                    mc1->insert(to_app(it->m_value)->get_decl());
+                model_converter_ref mc;
+                generic_model_converter * mc1 = alloc(generic_model_converter, m, "pb2bv");
+                for (auto const& kv : m_const2bit) 
+                    mc1->hide(kv.m_value);
+                for (func_decl* f : m_pb_rw.fresh_constants()) 
+                    mc1->hide(f);
                 // store temp int constants in the filter
                 unsigned num_temps = m_temporary_ints.size();
                 for (unsigned i = 0; i < num_temps; i++)
-                    mc1->insert(to_app(m_temporary_ints.get(i))->get_decl());
+                    mc1->hide(m_temporary_ints.get(i));
                 pb2bv_model_converter * mc2 = alloc(pb2bv_model_converter, m, m_const2bit, m_bm);
-                mc = concat(mc1, mc2);                
+                mc = concat(mc1, mc2); 
+                g->add(mc.get());
             }
 
             g->inc_depth();
             result.push_back(g.get());
-            TRACE("pb2bv", g->display(tout););
-            SASSERT(g->is_well_sorted());
         }
 
         void throw_tactic(expr* e) {
             std::stringstream strm;
-            strm << "goal is in a fragment unsupported by pb2bv. Offending expression: " << mk_pp(e, m);
-            throw tactic_exception(strm.str().c_str());
+            strm << "goal is in a fragment not supported by pb2bv. Offending expression: " << mk_pp(e, m);
+            throw tactic_exception(strm.str());
         }
     };
 
@@ -991,21 +1008,20 @@ public:
         dealloc(m_imp);
     }
 
+    char const* name() const override { return "pb2bv"; }
+
     void updt_params(params_ref const & p) override {
-        m_params = p;
-        m_imp->updt_params(p);
+        m_params.append(p);
+        m_imp->updt_params(m_params);
     }
 
     void collect_param_descrs(param_descrs & r) override {
         m_imp->collect_param_descrs(r);
     }
 
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
-        (*m_imp)(in, result, mc, pc, core);
+    void operator()(goal_ref const & in, 
+                    goal_ref_buffer & result) override {
+        (*m_imp)(in, result);
     }
     
     void cleanup() override {
@@ -1027,10 +1043,12 @@ struct is_pb_probe : public probe {
         try {
             ast_manager & m = g.m();
             bound_manager bm(m);
-            bm(g);
+            for (unsigned i = 0; i < g.size(); i++) 
+                bm(g.form(i), g.dep(i), g.pr(i));
             arith_util a_util(m);
+            pb_util pb(m);
             expr_fast_mark1 visited;
-            pb2bv_tactic::only_01_visitor proc(a_util, bm);
+            pb2bv_tactic::only_01_visitor proc(a_util, pb, bm);
             
             unsigned sz = g.size();
             for (unsigned i = 0; i < sz; i++) {
@@ -1040,7 +1058,7 @@ struct is_pb_probe : public probe {
             
             return true;
         }
-        catch (pb2bv_tactic::non_pb) {
+        catch (const pb2bv_tactic::non_pb &) {
             return false;
         }
     }

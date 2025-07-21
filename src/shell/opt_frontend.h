@@ -10,11 +10,11 @@ Author:
     Nikolaj Bjorner (nbjorner) 2014-10-10.
 
 --*/
-#ifndef OPT_FRONTEND_H_
-#define OPT_FRONTEND_H_
+#pragma once
 
-unsigned parse_opt(char const* file_name, bool is_wcnf);
+enum opt_format { opb_t, wcnf_t, lp_t };
 
-#endif /* OPT_FRONTEND_H_ */
+unsigned parse_opt(char const* file_name, opt_format f);
+
 
 

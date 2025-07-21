@@ -16,16 +16,17 @@ Author:
 Revision History:
 
 --*/
-#ifndef AST_SMT_PP_H_
-#define AST_SMT_PP_H_
+#pragma once
 
 #include "ast/ast.h"
 #include<string>
 #include "util/map.h"
 
 class smt_renaming {
+    struct sym_b { symbol name; bool is_skolem; symbol name_aux; sym_b(symbol n, bool s): name(n), is_skolem(s) {} sym_b():name(),is_skolem(false) {}};
     typedef map<symbol, symbol, symbol_hash_proc, symbol_eq_proc> symbol2symbol;
-    symbol2symbol  m_translate;
+    typedef map<symbol, sym_b, symbol_hash_proc, symbol_eq_proc> symbol2sym_b;
+    symbol2sym_b   m_translate;
     symbol2symbol  m_rev_translate;
 
     symbol fix_symbol(symbol s, int k);
@@ -35,8 +36,8 @@ class smt_renaming {
     bool all_is_legal(char const* s);
 public:
     smt_renaming();
-    symbol get_symbol(symbol s0);
-    symbol operator()(symbol const & s) { return get_symbol(s); }
+    symbol get_symbol(symbol s0, bool is_skolem = false);
+    symbol operator()(symbol const & s, bool is_skolem = false) { return get_symbol(s, is_skolem); }
 };
 
 class ast_smt_pp {
@@ -45,6 +46,7 @@ public:
     public:
         virtual bool operator()(func_decl* d) const { return false; }
         virtual bool operator()(sort* s) const { return false; }
+        virtual ~is_declared() = default;
     };
 private:
     ast_manager& m_manager;
@@ -78,6 +80,7 @@ public:
     void display_smt2(std::ostream& strm, expr* n);
     void display_expr_smt2(std::ostream& strm, expr* n, unsigned indent = 0, unsigned num_var_names = 0, char const* const* var_names = nullptr);
     void display_ast_smt2(std::ostream& strm, ast* n, unsigned indent = 0, unsigned num_var_names = 0, char const* const* var_names = nullptr);
+    void display_sort_decl(std::ostream& out, sort* s, ast_mark& seen);
 
 };
 
@@ -99,4 +102,3 @@ inline std::ostream& operator<<(std::ostream& out, const mk_smt_pp & p) {
 
 
 
-#endif

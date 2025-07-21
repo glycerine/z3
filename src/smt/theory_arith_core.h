@@ -16,41 +16,63 @@ Author:
 Revision History:
 
 --*/
-#ifndef THEORY_ARITH_CORE_H_
-#define THEORY_ARITH_CORE_H_
-
-#include "smt/smt_context.h"
-#include "smt/theory_arith.h"
+#pragma once
+// clang-format off
 #include "ast/ast_pp.h"
 #include "ast/ast_ll_pp.h"
-#include "smt/smt_model_generator.h"
 #include "ast/ast_smt2_pp.h"
+#include "smt/smt_context.h"
+#include "smt/theory_arith.h"
+#include "smt/smt_model_generator.h"
 
 namespace smt {
-    
+
     template<typename Ext>
     void theory_arith<Ext>::found_unsupported_op(app * n) {
-        if (!m_found_unsupported_op) {
-            TRACE("arith", tout << "found non supported expression:\n" << mk_pp(n, get_manager()) << "\n";);
-            get_context().push_trail(value_trail<context, bool>(m_found_unsupported_op));
-            m_found_unsupported_op = true;
-        }
+        CTRACE(arith, m_unsupported_ops.empty(), tout << "found non supported expression:\n" << mk_pp(n, m) << "\n";);
+        m_unsupported_ops.push_back(n);
+        ctx.push_trail(push_back_vector<ptr_vector<app>>(m_unsupported_ops));
     }
 
     template<typename Ext>
     void theory_arith<Ext>::found_underspecified_op(app * n) {
-        if (!m_found_underspecified_op) {
-            TRACE("arith", tout << "found underspecified expression:\n" << mk_pp(n, get_manager()) << "\n";);
-            get_context().push_trail(value_trail<context, bool>(m_found_underspecified_op));
-            m_found_underspecified_op = true;
+        CTRACE(arith, m_underspecified_ops.empty(), tout << "found underspecified expression:\n" << mk_pp(n, m) << "\n";);
+        m_underspecified_ops.push_back(n);
+        ctx.push_trail(push_back_vector<ptr_vector<app>>(m_underspecified_ops));
+
+        expr* e = nullptr;
+        if (m_util.is_div(n)) {                
+            e = m_util.mk_div0(n->get_arg(0), n->get_arg(1));
         }
+        else if (m_util.is_idiv(n)) {                
+            e = m_util.mk_idiv0(n->get_arg(0), n->get_arg(1));
+        }
+        else if (m_util.is_rem(n)) {
+            expr* z = m_util.mk_int(0);
+            e = m_util.mk_rem0(n->get_arg(0), z);
+            n = m_util.mk_rem(n->get_arg(0), z);
+        }
+        else if (m_util.is_mod(n)) {
+            expr* z = m_util.mk_int(0);
+            e = m_util.mk_mod0(n->get_arg(0), z);
+            n = m_util.mk_mod(n->get_arg(0), z);
+        }
+        else if (m_util.is_power(n)) {                
+            e = m_util.mk_power0(n->get_arg(0), n->get_arg(1));
+        }
+        if (e) {
+            literal lit = mk_eq(e, n, false);
+            ctx.mark_as_relevant(lit);
+            ctx.assign(lit, nullptr);
+        }
+
     }
 
     template<typename Ext>
     bool theory_arith<Ext>::process_atoms() const {
         if (!adaptive())
             return true;
-        unsigned total_conflicts = get_context().get_num_conflicts();
+        unsigned total_conflicts = ctx.get_num_conflicts();
         if (total_conflicts < 10)
             return true;
         double f = static_cast<double>(get_num_conflicts())/static_cast<double>(total_conflicts);
@@ -58,7 +80,7 @@ namespace smt {
             static unsigned counter = 0;
             counter++;
             if (counter % 1000 == 0) {
-                TRACE("arith_adaptive", tout << "arith_conflicts: " << get_num_conflicts() << " total_conflicts: " << total_conflicts << " factor: " << f << "\n";);
+                TRACE(arith_adaptive, tout << "arith_conflicts: " << get_num_conflicts() << " total_conflicts: " << total_conflicts << " factor: " << f << "\n";);
             }
         });
         return f >= adaptive_assertion_threshold();
@@ -69,33 +91,7 @@ namespace smt {
 #if 0
         return m_util.is_int(e);
 #else
-        if (m_util.is_int(e)) return true;
-        if (is_uninterp(e)) return false;
-        m_todo.reset();
-        m_todo.push_back(e);
-        rational r;
-        unsigned i = 0;
-        while (!m_todo.empty()) {
-            ++i;
-            if (i > 100) {
-                return false;
-            }
-            e = m_todo.back();
-            m_todo.pop_back();
-            if (m_util.is_to_real(e)) {
-                // pass
-            }
-            else if (m_util.is_numeral(e, r) && r.is_int()) {
-                // pass
-            }
-            else if (m_util.is_add(e) || m_util.is_mul(e)) {
-                m_todo.append(to_app(e)->get_num_args(), to_app(e)->get_args());
-            }
-            else {
-                return false;
-            }
-        }
-        return true;
+        return m_util.is_int_expr(e);
 #endif
     }
 
@@ -105,8 +101,8 @@ namespace smt {
         theory_var r = theory::mk_var(n);
         SASSERT(r == static_cast<int>(m_columns.size()));
         SASSERT(check_vector_sizes());
-        bool is_int  = is_int_expr(n->get_owner());
-        TRACE("mk_arith_var", tout << mk_pp(n->get_owner(), get_manager()) << " is_int: " << is_int << "\n";);
+        bool is_int  = is_int_expr(n->get_expr());
+        TRACE(mk_arith_var, tout << mk_pp(n->get_expr(), m) << " is_int: " << is_int << "\n";);
         m_columns          .push_back(column());
         m_data             .push_back(var_data(is_int));
         if (random_initial_value()) {
@@ -129,14 +125,14 @@ namespace smt {
         m_in_update_trail_stack.assure_domain(r);
         m_left_basis.assure_domain(r);
         m_in_to_check.assure_domain(r);
-        if (is_pure_monomial(n->get_owner()))
+        if (is_pure_monomial(n->get_expr()))
             m_nl_monomials.push_back(r);
         SASSERT(check_vector_sizes());
         SASSERT(m_var_occs[r].empty());
-        TRACE("mk_arith_var", 
-              tout << "#" << n->get_owner_id() << " :=\n" << mk_ll_pp(n->get_owner(), get_manager()) << "\n";
+        TRACE(mk_arith_var,
+              tout << "#" << n->get_owner_id() << " :=\n" << mk_ll_pp(n->get_expr(), m) << "\n";
               tout << "is_attached_to_var: " << is_attached_to_var(n) << ", var: " << n->get_th_var(get_id()) << "\n";);
-        get_context().attach_th_var(n, this, r);
+        ctx.attach_th_var(n, this, r);
         SASSERT(m_var_occs.back().empty());
         return r;
     }
@@ -160,6 +156,9 @@ namespace smt {
             case OP_IDIV:
             case OP_REM:
             case OP_MOD:
+            case OP_DIV0:
+            case OP_IDIV0:
+            case OP_MOD0:
                 return true;
             default:
                 break;
@@ -175,15 +174,14 @@ namespace smt {
     }
 
     /**
-       \brief Create an enode for n. 
+       \brief Create an enode for n.
     */
     template<typename Ext>
     enode * theory_arith<Ext>::mk_enode(app * n) {
-        context & ctx = get_context();
-        if (ctx.e_internalized(n)) 
+        if (ctx.e_internalized(n))
             return ctx.get_enode(n);
         else
-            return ctx.mk_enode(n, !reflect(n), false, enable_cgc_for(n));       
+            return ctx.mk_enode(n, !reflect(n), false, enable_cgc_for(n));
     }
 
     /**
@@ -216,22 +214,28 @@ namespace smt {
         row    & r          = m_rows[r_id];
         column & c          = m_columns[v];
         if (row_vars().contains(v)) {
-            typename vector<row_entry>::iterator it = r.begin_entries();
-            typename vector<row_entry>::iterator end = r.end_entries();
-            bool found = false;
-            for (; !found && it != end; ++it) {
-                SASSERT(!it->is_dead());
-                if (it->m_var == v) {
+            for (unsigned r_idx = 0; r_idx < r.size(); ++r_idx) {
+                row_entry& re = r[r_idx];
+                SASSERT(!re.is_dead());
+                if (re.m_var == v) {
                     if (invert) {
-                        it->m_coeff -= coeff;
+                        re.m_coeff -= coeff;
                     }
                     else {
-                        it->m_coeff += coeff;
+                        re.m_coeff += coeff;
                     }
-                    found = true;
+                    if (re.m_coeff.is_zero()) {
+                        unsigned c_idx = re.m_col_idx;
+                        r.del_row_entry(r_idx);
+                        c.del_col_entry(c_idx);
+                        row_vars().remove(v);
+                        r.compress(m_columns);
+                        c.compress(m_rows);
+                    }
+                    return;
                 }
             }
-            SASSERT(found);
+            SASSERT(false);
             return;
         }
         row_vars().insert(v);
@@ -239,15 +243,16 @@ namespace smt {
         row_entry & r_entry = r.add_row_entry(r_idx);
         int c_idx;
         col_entry & c_entry = c.add_col_entry(c_idx);
-    
+
         r_entry.m_var       = v;
         r_entry.m_coeff     = coeff;
         if (invert)
             r_entry.m_coeff .neg();
         r_entry.m_col_idx   = c_idx;
-        
+
         c_entry.m_row_id    = r_id;
         c_entry.m_row_idx   = r_idx;
+        m_stats.m_tableau_max_columns = std::max(m_stats.m_tableau_max_columns, (unsigned)v + 1);
     }
 
     /**
@@ -256,7 +261,6 @@ namespace smt {
     */
     template<typename Ext>
     void theory_arith<Ext>::internalize_internal_monomial(app * m, unsigned r_id) {
-        context & ctx = get_context();
         if (ctx.e_internalized(m)) {
             enode * e    = ctx.get_enode(m);
             if (is_attached_to_var(e)) {
@@ -266,12 +270,23 @@ namespace smt {
                 return;
             }
         }
-        rational _val; 
+        rational _val1, _val2;
         expr* arg1, *arg2;
-        if (m_util.is_mul(m, arg1, arg2) && m_util.is_numeral(arg1, _val) && is_app(arg1) && is_app(arg2)) {
+        if (m_util.is_mul(m, arg1, arg2) && m_util.is_numeral(arg1, _val1) && is_app(arg1) && is_app(arg2)) {
             SASSERT(m->get_num_args() == 2);
-            numeral val(_val);
-            theory_var v = internalize_term_core(to_app(arg2));
+            if (m_util.is_numeral(arg2, _val2)) {
+                numeral val(_val1 + _val2);
+                if (reflection_enabled()) {
+                    internalize_term_core(to_app(arg1));
+                    internalize_term_core(to_app(arg2));
+                    mk_enode(m);
+                }
+                theory_var v = internalize_numeral(m, val);
+                add_row_entry<true>(r_id, numeral::one(), v);
+                return;
+            }
+            numeral val(_val1);
+            theory_var v = internalize_term_core(to_app(arg2));            
             if (reflection_enabled()) {
                 internalize_term_core(to_app(arg1));
                 mk_enode(m);
@@ -284,25 +299,58 @@ namespace smt {
         }
     }
 
+    template<typename Ext>
+    void theory_arith<Ext>::check_app(expr* e, expr* n) {
+        if (is_app(e))
+            return;        
+        std::ostringstream strm;
+        strm << mk_pp(n, m) << " contains a " << (is_var(e) ? "free variable":"quantifier");
+        throw default_exception(strm.str());        
+    }
+    
+
+    template<typename Ext>
+    theory_var theory_arith<Ext>::internalize_sub(app * n) {
+        VERIFY(m_util.is_sub(n));
+        bool first = true;
+        unsigned r_id = mk_row();
+        scoped_row_vars _sc(m_row_vars, m_row_vars_top);
+        theory_var v;
+        for (expr* arg : *n) {
+            check_app(arg, n);
+            v = internalize_term_core(to_app(arg));
+            if (first)
+                add_row_entry<true>(r_id, numeral::one(), v);
+            else
+                add_row_entry<false>(r_id, numeral::one(), v);
+            first = false;
+        }
+        enode * e = mk_enode(n);
+        v = e->get_th_var(get_id());
+        if (v == null_theory_var) {
+            v = mk_var(e);
+            add_row_entry<false>(r_id, numeral::one(), v);
+            init_row(r_id);
+        }
+        else
+            del_row(r_id);
+        return v;
+    }
+    
     /**
        \brief Internalize a polynomial (+ h t). Return an alias for the monomial, that is,
        a variable v such that v = (+ h t) is a new row in the tableau.
     */
     template<typename Ext>
     theory_var theory_arith<Ext>::internalize_add(app * n) {
-        TRACE("add_bug", tout << "n: " << mk_pp(n, get_manager()) << "\n";);
-        CTRACE("internalize_add_bug", n->get_num_args() == 2 && n->get_arg(0) == n->get_arg(1), tout << "n: " << mk_pp(n, get_manager()) << "\n";);
+        TRACE(add_bug, tout << "n: " << mk_pp(n, m) << "\n";);
+        CTRACE(internalize_add_bug, n->get_num_args() == 2 && n->get_arg(0) == n->get_arg(1), tout << "n: " << mk_pp(n, m) << "\n";);
         SASSERT(m_util.is_add(n));
         unsigned r_id = mk_row();
         scoped_row_vars _sc(m_row_vars, m_row_vars_top);
-        unsigned num_args = n->get_num_args();
-        for (unsigned i = 0; i < num_args; i++) {
-            if (is_var(n->get_arg(i))) {
-                std::ostringstream strm;
-                strm << mk_pp(n, get_manager()) << " contains a free variable";
-                throw default_exception(strm.str());
-            }
-            internalize_internal_monomial(to_app(n->get_arg(i)), r_id);
+        for (expr* arg : *n) {
+            check_app(arg, n);
+            internalize_internal_monomial(to_app(arg), r_id);
         }
         enode * e = mk_enode(n);
         theory_var v = e->get_th_var(get_id());
@@ -315,7 +363,7 @@ namespace smt {
             // HACK: n was already internalized by the internalize_internal_monomial or internalize_internal_add call above.
             // This can happen when one of calls invoke (indirectly) mk_axiom.
             // For example, they contain a nested to_int(t) term.
-            // TODO: reimplement mk_axiom. The current implementation is flaky. 
+            // TODO: reimplement mk_axiom. The current implementation is flaky.
             // I should cache the axioms that need to be created. They should only be internalized after we finished internalizing the
             // current atom. Several other theories have similar problems.
             del_row(r_id);
@@ -327,19 +375,17 @@ namespace smt {
        \brief Internalize a term (* x y z) that does not contain a coefficient (numeral).
     */
     template<typename Ext>
-    theory_var theory_arith<Ext>::internalize_mul_core(app * m) {
-        TRACE("internalize_mul_core", tout << "internalizing...\n" << mk_pp(m,get_manager()) << "\n";);
-        if (!m_util.is_mul(m))
-            return internalize_term_core(m);
-        for (unsigned i = 0; i < m->get_num_args(); i++) {
-            app * arg = to_app(m->get_arg(i));
-            SASSERT(!m_util.is_numeral(arg));
-            theory_var v = internalize_term_core(arg);
+    theory_var theory_arith<Ext>::internalize_mul_core(app * t) {
+        TRACE(internalize_mul_core, tout << "internalizing...\n" << mk_pp(t, m) << "\n";);
+        if (!m_util.is_mul(t))
+            return internalize_term_core(t);       
+        for (expr* arg : *t) {
+            theory_var v = internalize_term_core(to_app(arg));
             if (v == null_theory_var) {
-                mk_var(mk_enode(arg));
+                mk_var(mk_enode(to_app(arg)));
             }
         }
-        enode * e    = mk_enode(m);
+        enode * e    = mk_enode(t);
         theory_var v = e->get_th_var(get_id());
         if (v == null_theory_var) {
             v = mk_var(e);
@@ -348,34 +394,37 @@ namespace smt {
     }
 
     /**
-       \brief Internalize the terms of the form (* c (* t1 ... tn)) and (* t1 ... tn). 
+       \brief Internalize the terms of the form (* c (* t1 ... tn)) and (* t1 ... tn).
        Return an alias for the term.
     */
     template<typename Ext>
     theory_var theory_arith<Ext>::internalize_mul(app * m) {
         rational _val;
+        TRACE(arith, tout << m->get_num_args() << " " << mk_pp(m, get_manager()) << "\n";);
         SASSERT(m_util.is_mul(m));
-        if (m_util.is_numeral(m->get_arg(0), _val)) {
-            SASSERT(m->get_num_args() == 2);
+        expr* arg0 = m->get_arg(0);
+        expr* arg1 = m->get_arg(1);
+        if (m_util.is_numeral(arg1)) {
+            std::swap(arg0, arg1);
+        }
+        if (m_util.is_numeral(arg0, _val) && !m_util.is_numeral(arg1) && m->get_num_args() == 2) {
             numeral val(_val);
-            SASSERT(!val.is_one());
+            if (_val.is_zero()) {
+                return internalize_numeral(m, val);
+            }
             unsigned r_id = mk_row();
             scoped_row_vars _sc(m_row_vars, m_row_vars_top);
-            if (is_var(m->get_arg(1))) {
-                std::ostringstream strm;
-                strm << mk_pp(m, get_manager()) << " contains a free variable";
-                throw default_exception(strm.str());
-            }
+            check_app(arg1, m);
             if (reflection_enabled())
-                internalize_term_core(to_app(m->get_arg(0)));
-            theory_var v = internalize_mul_core(to_app(m->get_arg(1)));
+                internalize_term_core(to_app(arg0));
+            theory_var v = internalize_mul_core(to_app(arg1));
             add_row_entry<true>(r_id, val, v);
             enode * e      = mk_enode(m);
             theory_var s   = mk_var(e);
             add_row_entry<false>(r_id, numeral::one(), s);
             init_row(r_id);
             return s;
-        }
+        }        
         else {
             return internalize_mul_core(m);
         }
@@ -384,22 +433,19 @@ namespace smt {
     template<typename Ext>
     theory_var theory_arith<Ext>::mk_binary_op(app * n) {
         SASSERT(n->get_num_args() == 2);
-        context & ctx     = get_context();
         if (ctx.e_internalized(n))
             return expr2var(n);
         ctx.internalize(n->get_arg(0), false);
         ctx.internalize(n->get_arg(1), false);
-        enode * e         = mk_enode(n); 
+        enode * e         = mk_enode(n);
         return mk_var(e);
     }
 
     template<typename Ext>
     theory_var theory_arith<Ext>::internalize_div(app * n) {
         rational r(1);
-        if (!m_util.is_numeral(n->get_arg(1), r) || r.is_zero()) found_underspecified_op(n);
-        found_underspecified_op(n);
         theory_var s      = mk_binary_op(n);
-        context & ctx     = get_context();
+        if (!m_util.is_numeral(n->get_arg(1), r) || r.is_zero()) found_underspecified_op(n);
         if (!ctx.relevancy())
             mk_div_axiom(n->get_arg(0), n->get_arg(1));
         return s;
@@ -408,9 +454,8 @@ namespace smt {
     template<typename Ext>
     theory_var theory_arith<Ext>::internalize_idiv(app * n) {
         rational r;
-        if (!m_util.is_numeral(n->get_arg(1), r) || r.is_zero()) found_underspecified_op(n);
         theory_var s      = mk_binary_op(n);
-        context & ctx     = get_context();
+        if (!m_util.is_numeral(n->get_arg(1), r) || r.is_zero()) found_underspecified_op(n);
         app * mod         = m_util.mk_mod(n->get_arg(0), n->get_arg(1));
         ctx.internalize(mod, false);
         if (ctx.relevancy())
@@ -420,11 +465,10 @@ namespace smt {
 
     template<typename Ext>
     theory_var theory_arith<Ext>::internalize_mod(app * n) {
-        TRACE("arith_mod", tout << "internalizing...\n" << mk_pp(n, get_manager()) << "\n";);
+        TRACE(arith_mod, tout << "internalizing...\n" << mk_pp(n, m) << "\n";);
         rational r(1);
-        if (!m_util.is_numeral(n->get_arg(1), r) || r.is_zero()) found_underspecified_op(n);
         theory_var s      = mk_binary_op(n);
-        context & ctx     = get_context();
+        if (!m_util.is_numeral(n->get_arg(1), r) || r.is_zero()) found_underspecified_op(n);
         if (!ctx.relevancy())
             mk_idiv_mod_axioms(n->get_arg(0), n->get_arg(1));
         return s;
@@ -433,9 +477,8 @@ namespace smt {
     template<typename Ext>
     theory_var theory_arith<Ext>::internalize_rem(app * n) {
         rational r(1);
-        if (!m_util.is_numeral(n->get_arg(1), r) || r.is_zero()) found_underspecified_op(n);
         theory_var s  = mk_binary_op(n);
-        context & ctx = get_context();
+        if (!m_util.is_numeral(n->get_arg(1), r) || r.is_zero()) found_underspecified_op(n);
         if (!ctx.relevancy()) {
             mk_rem_axiom(n->get_arg(0), n->get_arg(1));
         }
@@ -444,14 +487,14 @@ namespace smt {
 
     template<typename Ext>
     void theory_arith<Ext>::mk_axiom(expr * ante, expr * conseq, bool simplify_conseq) {
-        ast_manager & m = get_manager();
-        context & ctx   = get_context();
         th_rewriter & s  = ctx.get_rewriter();
         expr_ref s_ante(m), s_conseq(m);
+        expr_ref p_ante(ante, m), p_conseq(conseq, m); // pinned versions
         expr* s_conseq_n, * s_ante_n;
         bool negated;
 
         s(ante, s_ante);
+
         if (ctx.get_cancel_flag()) return;
         negated = m.is_not(s_ante, s_ante_n);
         if (negated) s_ante = s_ante_n;
@@ -468,18 +511,24 @@ namespace smt {
         literal l_conseq = ctx.get_literal(s_conseq);
         if (negated) l_conseq.neg();
 
-        TRACE("arith_axiom", tout << mk_pp(ante, m) << "\n" << mk_pp(conseq, m) << "\n";
+        TRACE(arith, tout << mk_pp(ante, m) << "\n" << mk_pp(conseq, m) << "\n";
               tout << s_ante << "\n" << s_conseq << "\n";
               tout << l_ante << "\n" << l_conseq << "\n";);
 
         // literal lits[2] = {l_ante, l_conseq};
+        if (m.has_trace_stream()) {
+            app_ref body(m.mk_or(ante, conseq), m);
+            log_axiom_instantiation(body);
+        }
         mk_clause(l_ante, l_conseq, 0, nullptr);
+        if (m.has_trace_stream()) m.trace_stream() << "[end-of-instance]\n";
+
         if (ctx.relevancy()) {
             if (l_ante == false_literal) {
                 ctx.mark_as_relevant(l_conseq);
             }
             else {
-                // We must mark the antecedent as relevant, otherwise the 
+                // We must mark the antecedent as relevant, otherwise the
                 // core will not propagate it to the theory of arithmetic.
                 // In a previous version, we were not doing that.
                 // The core was assigning it to true, this assignment was inconsistent with
@@ -494,27 +543,24 @@ namespace smt {
     template<typename Ext>
     void theory_arith<Ext>::mk_div_axiom(expr * p, expr * q) {
         if (!m_util.is_zero(q)) {
-            ast_manager & m    = get_manager();
             expr_ref div(m), zero(m), eqz(m), eq(m);
-            TRACE("div_axiom_bug", tout << "expanding div_axiom for: " << mk_pp(p, m) << " / " << mk_pp(q, m) << "\n";); 
+            TRACE(div_axiom_bug, tout << "expanding div_axiom for: " << mk_pp(p, m) << " / " << mk_pp(q, m) << "\n";);
             div         = m_util.mk_div(p, q);
             zero        = m_util.mk_numeral(rational(0), false);
             eqz         = m.mk_eq(q, zero);
             eq          = m.mk_eq(m_util.mk_mul(q, div), p);
-            TRACE("div_axiom_bug", tout << "eqz: " << mk_pp(eqz, m) << "\neq: " << mk_pp(eq, m) << "\n";);
+            TRACE(div_axiom_bug, tout << "eqz: " << mk_pp(eqz, m) << "\neq: " << mk_pp(eq, m) << "\n";);
             mk_axiom(eqz, eq);
         }
     }
 
     template<typename Ext>
     void theory_arith<Ext>::mk_idiv_mod_axioms(expr * dividend, expr * divisor) {
+        th_rewriter & s  = ctx.get_rewriter();
         if (!m_util.is_zero(divisor)) {
-            ast_manager & m = get_manager();
-            bool is_numeral = m_util.is_numeral(divisor);
             // if divisor is zero, then idiv and mod are uninterpreted functions.
             expr_ref div(m), mod(m), zero(m), abs_divisor(m), one(m);
-            expr_ref eqz(m), eq(m), lower(m), upper(m);
-            th_rewriter & s  = get_context().get_rewriter();
+            expr_ref eqz(m), eq(m), lower(m), upper(m), qr(m), qr1(m), le(m), ge(m);
             div         = m_util.mk_idiv(dividend, divisor);
             mod         = m_util.mk_mod(dividend, divisor);
             zero        = m_util.mk_int(0);
@@ -522,59 +568,75 @@ namespace smt {
             abs_divisor = m_util.mk_sub(m.mk_ite(m_util.mk_lt(divisor, zero), m_util.mk_sub(zero, divisor), divisor), one);
             s(abs_divisor);
             eqz         = m.mk_eq(divisor, zero);
-            eq          = m.mk_eq(m_util.mk_add(m_util.mk_mul(divisor, div), mod), dividend);
+            qr          = m_util.mk_add(m_util.mk_mul(divisor, div), mod);
+            eq          = m.mk_eq(qr, dividend);
             lower       = m_util.mk_ge(mod, zero);
             upper       = m_util.mk_le(mod, abs_divisor);
-            TRACE("div_axiom_bug", 
-                  tout << "eqz:   " << eqz << " neq: " << eq << "\n";
+            TRACE(div_axiom_bug,
+                  tout << "eqz:   " << eqz << "\n";
+                  tout << "neq:   " << eq << "\n";
                   tout << "lower: " << lower << "\n";
                   tout << "upper: " << upper << "\n";);
 
-            mk_axiom(eqz, eq, !is_numeral);
-            mk_axiom(eqz, lower, !is_numeral);
-            mk_axiom(eqz, upper, !is_numeral);
+            mk_axiom(eqz, eq,    false);
+            mk_axiom(eqz, lower, false);
+            mk_axiom(eqz, upper, !m_util.is_numeral(abs_divisor));
+
             rational k;
-            if (m_params.m_arith_enum_const_mod && m_util.is_numeral(divisor, k) && 
+
+            m_arith_eq_adapter.mk_axioms(ensure_enode(qr), ensure_enode(dividend));
+
+            // non-linear divisors/mod have to be flattened for the non-linear solver to understand the terms.
+            // to ensure this use the rewriter. This is a hack required to fix a latent bug that affects the
+            // legacy arithmetic solver broadly. It is not something that the newer arithmetic solver suffers from.
+            qr1 = qr;
+            s(qr1);
+            if (qr != qr1) {
+                expr_ref eq(m.mk_eq(qr, qr1), m);
+                ctx.internalize(eq, false);
+                literal qeq = ctx.get_literal(eq);
+                ctx.mark_as_relevant(qeq);
+                ctx.mk_th_axiom(get_id(), 1, &qeq);
+                m_arith_eq_adapter.mk_axioms(ensure_enode(qr), ensure_enode(qr1));                
+            }
+
+            if (m_util.is_zero(dividend)) {
+                mk_axiom(eqz, m.mk_eq(div, zero));
+                mk_axiom(eqz, m.mk_eq(mod, zero));
+            }
+
+            // (or (= y 0)  (<= (* y (div x y)) x))
+            else if (!m_util.is_numeral(divisor)) {
+                expr_ref div_ge(m);
+                div_ge = m_util.mk_ge(m_util.mk_sub(dividend, m_util.mk_mul(divisor, div)), zero);
+                s(div_ge);                
+                mk_axiom(eqz, div_ge, false);
+                TRACE(arith, tout << eqz << " " << div_ge << "\n");
+            }
+
+            if (m_params.m_arith_enum_const_mod && m_util.is_numeral(divisor, k) &&
                 k.is_pos() && k < rational(8)) {
                 rational j(0);
-#if 1
                 literal_buffer lits;
                 expr_ref mod_j(m);
-                context& ctx = get_context();
                 while(j < k) {
                     mod_j = m.mk_eq(mod, m_util.mk_numeral(j, true));
+                    if (m.has_trace_stream()) log_axiom_instantiation(mod_j);
                     ctx.internalize(mod_j, false);
+                    if (m.has_trace_stream()) m.trace_stream() << "[end-of-instance]\n";
                     literal lit(ctx.get_literal(mod_j));
                     lits.push_back(lit);
                     ctx.mark_as_relevant(lit);
                     j += rational(1);
                 }
                 ctx.mk_th_axiom(get_id(), lits.size(), lits.begin());
-                
-#else
-                // performs slightly worse.
-                literal_buffer lits;
-                expr_ref mod_j(m), div_j(m), num_j(m), n_mod_j(m), n_div_j(m);
-                context& ctx = get_context();
-                while(j < k) {
-                    num_j = m_util.mk_numeral(j, true);
-                    mod_j = m.mk_eq(mod, num_j);
-                    div_j = m.mk_eq(dividend, m_util.mk_add(m_util.mk_mul(div, divisor), num_j));
-                    n_mod_j = m.mk_not(mod_j);
-                    n_div_j = m.mk_not(div_j);
-                    mk_axiom(n_mod_j, div_j);
-                    mk_axiom(n_div_j, mod_j);
-                    j += rational(1);
-                }
-#endif
-            }            
+            }
         }
     }
 
     template<typename Ext>
     void theory_arith<Ext>::mk_rem_axiom(expr * dividend, expr * divisor) {
         // if divisor is zero, then rem is an uninterpreted function.
-        ast_manager & m    = get_manager();
         expr * zero        = m_util.mk_numeral(rational(0), true);
         expr * rem         = m_util.mk_rem(dividend, divisor);
         expr * mod         = m_util.mk_mod(dividend, divisor);
@@ -586,17 +648,16 @@ namespace smt {
         mk_axiom(dltz, eq1);
         dltz               = m.mk_not(dltz);
         // !n < 0 || rem(a,n) = -mod(a, n)
-        mk_axiom(dltz, eq2);        
+        mk_axiom(dltz, eq2);
     }
 
     //
     // create the term: s := x - to_real(to_int(x))
-    // add the bounds 0 <= s < 1   
+    // add the bounds 0 <= s < 1
     //
     template<typename Ext>
     void theory_arith<Ext>::mk_to_int_axiom(app * n) {
         SASSERT(m_util.is_to_int(n));
-        ast_manager & m  = get_manager();
         expr* x = n->get_arg(0);
 
         // to_int (to_real x) = x
@@ -606,7 +667,7 @@ namespace smt {
         }
         expr_ref to_r(m_util.mk_to_real(n), m);
         expr_ref diff(m_util.mk_add(x, m_util.mk_mul(m_util.mk_real(-1), to_r)), m);
-        
+
         expr_ref lo(m_util.mk_ge(diff, m_util.mk_real(0)), m);
         expr_ref hi(m_util.mk_ge(diff, m_util.mk_real(1)), m);
         hi = m.mk_not(hi);
@@ -618,7 +679,6 @@ namespace smt {
     template<typename Ext>
     theory_var theory_arith<Ext>::internalize_to_int(app * n) {
         SASSERT(n->get_num_args() == 1);
-        context & ctx     = get_context();
         if (ctx.e_internalized(n))
             return expr2var(n);
         /* theory_var arg = */ internalize_term_core(to_app(n->get_arg(0)));
@@ -631,12 +691,11 @@ namespace smt {
 
     //
     // Create the axiom (iff (is_int x) (= x (to_real (to_int x))))
-    // 
+    //
 
     template<typename Ext>
     void theory_arith<Ext>::mk_is_int_axiom(app * n) {
         SASSERT(m_util.is_is_int(n));
-        ast_manager & m    = get_manager();
         expr* x = n->get_arg(0);
         expr* eq = m.mk_eq(m_util.mk_to_real(m_util.mk_to_int(x)), x);
         mk_axiom(m.mk_not(n), eq);
@@ -646,7 +705,6 @@ namespace smt {
     template<typename Ext>
     void theory_arith<Ext>::internalize_is_int(app * n) {
         SASSERT(n->get_num_args() == 1);
-        context & ctx     = get_context();
         if (ctx.b_internalized(n))
             return;
         /* theory_var arg = */ internalize_term_core(to_app(n->get_arg(0)));
@@ -661,10 +719,9 @@ namespace smt {
     template<typename Ext>
     theory_var theory_arith<Ext>::internalize_to_real(app * n) {
         SASSERT(n->get_num_args() == 1);
-        context & ctx     = get_context();
         if (ctx.e_internalized(n))
             return expr2var(n);
-        TRACE("to_real_bug", tout << "to-real\n" << mk_ismt2_pp(n, get_manager()) << "\n";);
+        TRACE(to_real_bug, tout << "to-real\n" << mk_ismt2_pp(n, m) << "\n";);
         theory_var arg = internalize_term_core(to_app(n->get_arg(0)));
         // n may be internalized by the call above if n is of the form (to_real (to_int t))
         // The internalizer for (to_int t) will create (to_real (to_int t)) and internalize it.
@@ -687,7 +744,15 @@ namespace smt {
         rational _val;
         VERIFY(m_util.is_numeral(n, _val));
         numeral val(_val);
-        SASSERT(!get_context().e_internalized(n));
+        return internalize_numeral(n, val);
+    }
+
+    template<typename Ext>
+    theory_var theory_arith<Ext>::internalize_numeral(app * n, numeral const& val) {
+        
+        if (ctx.e_internalized(n)) {
+            return mk_var(ctx.get_enode(n));
+        }
         enode * e    = mk_enode(n);
         // internalizer is marking enodes as interpreted whenever the associated ast is a value and a constant.
         // e->mark_as_interpreted();
@@ -718,7 +783,7 @@ namespace smt {
             ++m_top;
         }
         ~scoped_row_vars() {
-            --m_top;            
+            --m_top;
         }
     };
 
@@ -728,17 +793,15 @@ namespace smt {
     */
     template<typename Ext>
     theory_var theory_arith<Ext>::internalize_term_core(app * n) {
-        TRACE("arith_internalize_detail", tout << "internalize_term_core:\n" << mk_pp(n, get_manager()) << "\n";);
-        context & ctx = get_context();
+        TRACE(arith_internalize_detail, tout << "internalize_term_core:\n" << mk_pp(n, m) << "\n";);
         if (ctx.e_internalized(n)) {
             enode * e    = ctx.get_enode(n);
             if (is_attached_to_var(e))
                 return e->get_th_var(get_id());
         }
 
-        SASSERT(!m_util.is_sub(n));
         SASSERT(!m_util.is_uminus(n));
-        
+
         if (m_util.is_add(n))
             return internalize_add(n);
         else if (m_util.is_mul(n))
@@ -747,9 +810,9 @@ namespace smt {
             return internalize_div(n);
         else if (m_util.is_idiv(n))
             return internalize_idiv(n);
-        else if (m_util.is_mod(n)) 
+        else if (m_util.is_mod(n))
             return internalize_mod(n);
-        else if (m_util.is_rem(n)) 
+        else if (m_util.is_rem(n))
             return internalize_rem(n);
         else if (m_util.is_to_real(n))
             return internalize_to_real(n);
@@ -757,6 +820,8 @@ namespace smt {
             return internalize_to_int(n);
         else if (m_util.is_numeral(n))
             return internalize_numeral(n);
+        else if (m_util.is_sub(n))
+            return internalize_sub(n);
         if (m_util.is_power(n)) {
             // unsupported
             found_unsupported_op(n);
@@ -769,7 +834,9 @@ namespace smt {
             return mk_var(e);
         }
         if (m_util.get_family_id() == n->get_family_id()) {
-            found_unsupported_op(n);
+            if (!m_util.is_div0(n) && !m_util.is_mod0(n) && !m_util.is_idiv0(n) && !m_util.is_rem0(n)) {
+                found_unsupported_op(n);
+            }
             if (ctx.e_internalized(n))
                 return expr2var(n);
             for (unsigned i = 0; i < n->get_num_args(); ++i) {
@@ -778,10 +845,10 @@ namespace smt {
             return mk_var(mk_enode(n));
         }
 
-        TRACE("arith_internalize_detail", tout << "before:\n" << mk_pp(n, get_manager()) << "\n";);
+        TRACE(arith_internalize_detail, tout << "before:\n" << mk_pp(n, m) << "\n";);
         if (!ctx.e_internalized(n))
             ctx.internalize(n, false);
-        TRACE("arith_internalize_detail", tout << "after:\n" << mk_pp(n, get_manager()) << "\n";);
+        TRACE(arith_internalize_detail, tout << "after:\n" << mk_pp(n, m) << "\n";);
         enode * e    = ctx.get_enode(n);
         if (!is_attached_to_var(e))
             return mk_var(e);
@@ -794,6 +861,7 @@ namespace smt {
     */
     template<typename Ext>
     unsigned theory_arith<Ext>::mk_row() {
+        
         unsigned r;
         if (m_dead_rows.empty()) {
             r = m_rows.size();
@@ -806,6 +874,7 @@ namespace smt {
         m_in_to_check.assure_domain(r);
         SASSERT(m_rows[r].size() == 0);
         SASSERT(m_rows[r].num_entries() == 0);
+        m_stats.m_tableau_max_rows = std::max(m_stats.m_tableau_max_rows, m_rows.size());
         return r;
     }
 
@@ -823,7 +892,7 @@ namespace smt {
         theory_var s = r[r.size() - 1].m_var;
         r.m_base_var = s;
         set_var_row(s, r_id);
-        TRACE("init_row_bug", tout << "before:\n"; display_row_info(tout, r););
+        TRACE(init_row_bug, tout << "before:\n"; display_row_info(tout, r););
         if (lazy_pivoting_lvl() > 2) {
             set_var_kind(s, QUASI_BASE);
             normalize_quasi_base_row(r_id);
@@ -834,8 +903,8 @@ namespace smt {
             SASSERT(get_var_kind(s) == BASE);
             SASSERT(!has_var_kind(get_var_row(s), BASE));
         }
-        TRACE("init_row_bug", tout << "after:\n"; display_row_info(tout, r););
-        if (propagation_mode() != BP_NONE)
+        TRACE(init_row_bug, tout << "after:\n"; display_row_info(tout, r););
+        if (propagation_mode() != bound_prop_mode::BP_NONE)
             mark_row_for_bound_prop(r_id);
         SASSERT(r.is_coeff_of(s, numeral::one()));
         SASSERT(wf_row(r_id));
@@ -844,7 +913,7 @@ namespace smt {
     /**
        \brief Collect variables in the given row that have the given kind,
        but a different from the row main var (i.e., var that owns the row).
-       
+
        The inv of the coefficients is also stored in result
     */
     template<typename Ext>
@@ -864,14 +933,14 @@ namespace smt {
     }
 
     /**
-       \brief Normalize row as a quasi base row, it does not contain quasi-base 
+       \brief Normalize row as a quasi base row, it does not contain quasi-base
        variables different from r.m_base_var.
     */
     template<typename Ext>
     void theory_arith<Ext>::normalize_quasi_base_row(unsigned r_id) {
         buffer<linear_monomial> to_add;
         collect_vars(r_id, QUASI_BASE, to_add);
-        add_rows(r_id, to_add.size(), to_add.c_ptr());
+        add_rows(r_id, to_add.size(), to_add.data());
         SASSERT(!has_var_kind(r_id, QUASI_BASE));
     }
 
@@ -880,10 +949,10 @@ namespace smt {
     */
     template<typename Ext>
     void theory_arith<Ext>::quasi_base_row2base_row(unsigned r_id) {
-        TRACE("quasi_base_row2base_row", tout << "quasi_base_row2base_row...\n";);
+        TRACE(quasi_base_row2base_row, tout << "quasi_base_row2base_row...\n";);
         buffer<linear_monomial> to_add;
         collect_vars(r_id, BASE, to_add);
-        TRACE("quasi_base_bug_detail",
+        TRACE(quasi_base_bug_detail,
               display_row_info(tout, r_id);
               for (unsigned i = 0; i < to_add.size(); i++) {
                   theory_var v = to_add[i].m_var;
@@ -893,7 +962,7 @@ namespace smt {
                   display_row_info(tout, get_var_row(v));
                   tout << "\n";
               });
-        add_rows(r_id, to_add.size(), to_add.c_ptr());
+        add_rows(r_id, to_add.size(), to_add.data());
         theory_var s = m_rows[r_id].get_base_var();
         set_var_kind(s, BASE);
         inf_numeral tmp;
@@ -910,7 +979,7 @@ namespace smt {
             // For example, consider the following scenario:
             //
             // 1) s is a quasi-base var, s depends on x, and value of x is v0
-            // 
+            //
             // 2) x is updated to v1, but the update does not affect s (s is a quasi-base var).
             //
             // 3) quasi_base_row2base_row is executed, and we compute the value of s using
@@ -920,13 +989,13 @@ namespace smt {
             //
             // 5) if this branch is deleted, the row owned by s will not satisfy
             // valid_row_assignment.
-            // 
+            //
             m_value[s] = tmp;
             SASSERT(!m_in_update_trail_stack.contains(s));
             save_value(s);
         }
         m_value[s]   = get_implied_value(s);
-        TRACE("valid_row_assignment_bug", display_row_info(tout, r_id););
+        TRACE(valid_row_assignment_bug, display_row_info(tout, r_id););
         SASSERT(!has_var_kind(r_id, BASE));
         SASSERT(!has_var_kind(r_id, QUASI_BASE));
         SASSERT(valid_row_assignment(m_rows[r_id]));
@@ -945,25 +1014,25 @@ namespace smt {
 
     template<typename Ext>
     void theory_arith<Ext>::mk_clause(literal l1, literal l2, unsigned num_params, parameter * params) {
-        TRACE("arith", literal lits[2]; lits[0] = l1; lits[1] = l2; get_context().display_literals_verbose(tout, 2, lits); tout << "\n";);
-        get_context().mk_th_axiom(get_id(), l1, l2, num_params, params);
+        TRACE(arith, literal lits[2]; lits[0] = l1; lits[1] = l2; ctx.display_literals_verbose(tout, 2, lits); tout << "\n";);
+        ctx.mk_th_axiom(get_id(), l1, l2, num_params, params);
     }
 
     template<typename Ext>
     void theory_arith<Ext>::mk_clause(literal l1, literal l2, literal l3, unsigned num_params, parameter * params) {
-        TRACE("arith", literal lits[3]; lits[0] = l1; lits[1] = l2; lits[2] = l3; get_context().display_literals_verbose(tout, 3, lits); tout << "\n";);
-        get_context().mk_th_axiom(get_id(), l1, l2, l3, num_params, params);
+        TRACE(arith, literal lits[3]; lits[0] = l1; lits[1] = l2; lits[2] = l3; ctx.display_literals_verbose(tout, 3, lits); tout << "\n";);
+        ctx.mk_th_axiom(get_id(), l1, l2, l3, num_params, params);
     }
 
     template<typename Ext>
     void theory_arith<Ext>::mk_bound_axioms(atom * a1) {
         theory_var v = a1->get_var();
         atoms & occs = m_var_occs[v];
-        TRACE("mk_bound_axioms", tout << "add bound axioms for v" << v << " " << a1 << "\n";);
-        if (!get_context().is_searching()) {
+        TRACE(mk_bound_axioms, tout << "add bound axioms for v" << v << " " << a1 << "\n";);
+        if (!ctx.is_searching()) {
             //
-            // NB. We make an assumption that user push calls propagation 
-            // before internal scopes are pushed. This flushes all newly 
+            // NB. We make an assumption that user push calls propagation
+            // before internal scopes are pushed. This flushes all newly
             // asserted atoms into the right context.
             //
             m_new_atoms.push_back(a1);
@@ -971,17 +1040,18 @@ namespace smt {
         }
         inf_numeral const & k1(a1->get_k());
         atom_kind kind1 = a1->get_atom_kind();
-        TRACE("mk_bound_axioms", display_atom(tout << "making bound axioms for " << a1 << " ", a1, true); tout << "\n";);
+        TRACE(mk_bound_axioms, display_atom(tout << "making bound axioms for " << a1 << " ", a1, true); tout << "\n";);
+
         typename atoms::iterator it  = occs.begin();
         typename atoms::iterator end = occs.end();
-
         typename atoms::iterator lo_inf = end, lo_sup = end;
         typename atoms::iterator hi_inf = end, hi_sup = end;
+
         for (; it != end; ++it) {
-            atom * a2 = *it;            
+            atom* a2 = *it;
             inf_numeral const & k2(a2->get_k());
             atom_kind kind2 = a2->get_atom_kind();
-            TRACE("mk_bound_axioms", display_atom(tout << "compare " << a2 << " ", a2, true); tout << "\n";);
+            TRACE(mk_bound_axioms, display_atom(tout << "compare " << a2 << " ", a2, true); tout << "\n";);
 
             if (k1 == k2 && kind1 == kind2) {
                 continue;
@@ -1006,7 +1076,7 @@ namespace smt {
             else if (hi_sup == end || k2 < (*hi_sup)->get_k()) {
                 hi_sup = it;
             }
-        }        
+        }
         if (lo_inf != end) mk_bound_axiom(a1, *lo_inf);
         if (lo_sup != end) mk_bound_axiom(a1, *lo_sup);
         if (hi_inf != end) mk_bound_axiom(a1, *hi_inf);
@@ -1015,10 +1085,10 @@ namespace smt {
 
     template<typename Ext>
     void theory_arith<Ext>::mk_bound_axiom(atom* a1, atom* a2) {
-        TRACE("mk_bound_axioms", tout << a1 << " " << a2 << "\n";);
+        TRACE(mk_bound_axioms, tout << a1 << " " << a2 << "\n";);
         theory_var v = a1->get_var();
-        literal   l1(a1->get_bool_var()); 
-        literal   l2(a2->get_bool_var()); 
+        literal   l1(a1->get_bool_var());
+        literal   l2(a2->get_bool_var());
         inf_numeral const & k1(a1->get_k());
         inf_numeral const & k2(a2->get_k());
         atom_kind kind1 = a1->get_atom_kind();
@@ -1027,7 +1097,7 @@ namespace smt {
         SASSERT(v == a2->get_var());
         if (k1 == k2 && kind1 == kind2) return;
         SASSERT(k1 != k2 || kind1 != kind2);
-        parameter coeffs[3] = { parameter(symbol("farkas")), 
+        parameter coeffs[3] = { parameter(symbol("farkas")),
                                 parameter(rational(1)), parameter(rational(1)) };
 
         if (kind1 == A_LOWER) {
@@ -1059,7 +1129,7 @@ namespace smt {
             }
             else {
                 // k1 < k2, k2 <= x => ~(x <= k1)
-                mk_clause(~l1, ~l2, 3, coeffs); 
+                mk_clause(~l1, ~l2, 3, coeffs);
                 if (v_is_int && k1 == k2 - inf_numeral(1)) {
                     // x <= k1 or k1+l <= x
                     mk_clause(l1, l2, 3, coeffs);
@@ -1077,15 +1147,15 @@ namespace smt {
                 // k1 <= hi_sup , x <= k1 =>  x <= hi_sup
                 mk_clause(~l1, l2, 3, coeffs);
             }
-        }        
+        }
     }
 
     template<typename Ext>
     void theory_arith<Ext>::flush_bound_axioms() {
-        CTRACE("arith_verbose", !m_new_atoms.empty(), tout << "flush bound axioms\n";);
+        CTRACE(arith_verbose, !m_new_atoms.empty(), tout << "flush bound axioms\n";);
 
         while (!m_new_atoms.empty()) {
-            ptr_vector<atom> atoms;            
+            ptr_vector<atom> atoms;
             atoms.push_back(m_new_atoms.back());
             m_new_atoms.pop_back();
             theory_var v = atoms.back()->get_var();
@@ -1096,11 +1166,8 @@ namespace smt {
                     m_new_atoms.pop_back();
                     --i;
                 }
-            }            
-            CTRACE("arith", atoms.size() > 1,  
-                  for (unsigned i = 0; i < atoms.size(); ++i) {
-                      atoms[i]->display(*this, tout); tout << "\n";
-                  });
+            }
+            CTRACE(arith, atoms.size() > 1, for (auto* a : atoms) a->display(*this, tout) << "\n";);
             ptr_vector<atom> occs(m_var_occs[v]);
 
             std::sort(atoms.begin(), atoms.end(), compare_atoms());
@@ -1124,10 +1191,10 @@ namespace smt {
                 hi_inf1 = next_inf(a1, A_UPPER, hi_inf, end, fhi_inf);
                 lo_sup1 = next_sup(a1, A_LOWER, lo_sup, end, flo_sup);
                 hi_sup1 = next_sup(a1, A_UPPER, hi_sup, end, fhi_sup);
-                if (lo_inf1 != end) lo_inf = lo_inf1; 
-                if (lo_sup1 != end) lo_sup = lo_sup1; 
-                if (hi_inf1 != end) hi_inf = hi_inf1; 
-                if (hi_sup1 != end) hi_sup = hi_sup1; 
+                if (lo_inf1 != end) lo_inf = lo_inf1;
+                if (lo_sup1 != end) lo_sup = lo_sup1;
+                if (hi_inf1 != end) hi_inf = hi_inf1;
+                if (hi_sup1 != end) hi_sup = hi_sup1;
                 if (!flo_inf) lo_inf = end;
                 if (!fhi_inf) hi_inf = end;
                 if (!flo_sup) lo_sup = end;
@@ -1137,15 +1204,15 @@ namespace smt {
                 if (lo_sup1 != end && lo_sup != end && !visited.contains(*lo_sup)) mk_bound_axiom(a1, *lo_sup);
                 if (hi_inf1 != end && hi_inf != end && !visited.contains(*hi_inf)) mk_bound_axiom(a1, *hi_inf);
                 if (hi_sup1 != end && hi_sup != end && !visited.contains(*hi_sup)) mk_bound_axiom(a1, *hi_sup);
-            }                            
+            }
         }
     }
 
     template<typename Ext>
-    typename theory_arith<Ext>::atoms::iterator 
+    typename theory_arith<Ext>::atoms::iterator
     theory_arith<Ext>::first(
-        atom_kind kind, 
-        typename atoms::iterator it, 
+        atom_kind kind,
+        typename atoms::iterator it,
         typename atoms::iterator end) {
         for (; it != end; ++it) {
             atom* a = *it;
@@ -1155,18 +1222,18 @@ namespace smt {
     }
 
     template<typename Ext>
-    typename theory_arith<Ext>::atoms::iterator 
+    typename theory_arith<Ext>::atoms::iterator
     theory_arith<Ext>::next_inf(
-        atom* a1, 
-        atom_kind kind, 
-        typename atoms::iterator it, 
+        atom* a1,
+        atom_kind kind,
+        typename atoms::iterator it,
         typename atoms::iterator end,
         bool& found_compatible) {
         inf_numeral const & k1(a1->get_k());
         typename atoms::iterator result = end;
         found_compatible = false;
         for (; it != end; ++it) {
-            atom * a2 = *it;            
+            atom * a2 = *it;
             if (a1 == a2) continue;
             if (a2->get_atom_kind() != kind) continue;
             inf_numeral const & k2(a2->get_k());
@@ -1182,17 +1249,17 @@ namespace smt {
     }
 
     template<typename Ext>
-    typename theory_arith<Ext>::atoms::iterator 
+    typename theory_arith<Ext>::atoms::iterator
     theory_arith<Ext>::next_sup(
-        atom* a1, 
-        atom_kind kind, 
-        typename atoms::iterator it, 
+        atom* a1,
+        atom_kind kind,
+        typename atoms::iterator it,
         typename atoms::iterator end,
         bool& found_compatible) {
         inf_numeral const & k1(a1->get_k());
         found_compatible = false;
         for (; it != end; ++it) {
-            atom * a2 = *it;            
+            atom * a2 = *it;
             if (a1 == a2) continue;
             if (a2->get_atom_kind() != kind) continue;
             inf_numeral const & k2(a2->get_k());
@@ -1207,8 +1274,7 @@ namespace smt {
 
     template<typename Ext>
     bool theory_arith<Ext>::internalize_atom(app * n, bool gate_ctx) {
-        TRACE("arith_internalize", tout << "internalizing atom:\n" << mk_pp(n, this->get_manager()) << "\n";);
-        context & ctx = get_context();
+        TRACE(arith_internalize, tout << "internalizing atom:\n" << mk_bounded_pp(n, m) << "\n";);
         SASSERT(m_util.is_le(n) || m_util.is_ge(n) || m_util.is_is_int(n));
         SASSERT(!ctx.b_internalized(n));
         atom_kind kind;
@@ -1216,7 +1282,7 @@ namespace smt {
         if (m_util.is_is_int(n)) {
             internalize_is_int(n);
             if (ctx.b_internalized(n)) {
-                TRACE("arith_internalize", tout << "term was re-internalized: #" << n->get_id() << "\n";);
+                TRACE(arith_internalize, tout << "term was re-internalized: #" << n->get_id() << "\n";);
                 return true;
             }
             bool_var bv    = ctx.mk_bool_var(n);
@@ -1233,18 +1299,18 @@ namespace smt {
         app * lhs      = to_app(n->get_arg(0));
         app * rhs      = to_app(n->get_arg(1));
         expr * rhs2;
-        if (m_util.is_to_real(rhs, rhs2) && is_app(rhs2)) { rhs = to_app(rhs2); }
-        if (!m_util.is_numeral(rhs)) {        
-            UNREACHABLE();
+        if (m_util.is_to_real(rhs, rhs2) && is_app(rhs2))
+            rhs = to_app(rhs2); 
+        if (!m_util.is_numeral(rhs)) {
             throw default_exception("malformed atomic constraint");
         }
         theory_var v   = internalize_term_core(lhs);
         if (v == null_theory_var) {
-            TRACE("arith_internalize", tout << "failed to internalize: #" << n->get_id() << "\n";);
+            TRACE(arith_internalize, tout << "failed to internalize: #" << n->get_id() << "\n";);
             return false;
         }
         if (ctx.b_internalized(n)) {
-            TRACE("arith_internalize", tout << "term was re-internalized: #" << n->get_id() << "\n";);
+            TRACE(arith_internalize, tout << "term was re-internalized: #" << n->get_id() << "\n";);
             return true;
         }
         bool_var bv    = ctx.mk_bool_var(n);
@@ -1267,35 +1333,32 @@ namespace smt {
         occs.push_back(a);
         m_atoms.push_back(a);
         insert_bv2a(bv, a);
-        TRACE("arith_internalize", tout << "succeeded... v" << v << " " << kind << " " << k << "\n";
-              for (unsigned i = 0; i + 1 < occs.size(); ++i) tout << occs[i] << "\n";);
+        TRACE(arith_internalize, tout << "succeeded... v" << v << " " << kind << " " << k << "\n");
         return true;
     }
 
     template<typename Ext>
     bool theory_arith<Ext>::internalize_term(app * term) {
-        TRACE("arith_internalize", tout << "internalising term:\n" << mk_pp(term, this->get_manager()) << "\n";);
         theory_var v = internalize_term_core(term);
-        TRACE("arith_internalize", tout << "theory_var: " << v << "\n";);
+        TRACE(arith_internalize, tout << "internalising term: v" << v << " " << mk_bounded_pp(term, m) << "\n";);
         return v != null_theory_var;
     }
 
     template<typename Ext>
     void theory_arith<Ext>::internalize_eq_eh(app * atom, bool_var v) {
-        expr* _lhs, *_rhs;
-        if (m_params.m_arith_eager_eq_axioms && get_manager().is_eq(atom, _lhs, _rhs) && is_app(_lhs) && is_app(_rhs)) {
-            context & ctx  = get_context();
+        expr* _lhs = nullptr, *_rhs = nullptr;
+        if (m_params.m_arith_eager_eq_axioms && m.is_eq(atom, _lhs, _rhs) && is_app(_lhs) && is_app(_rhs)) {
             app * lhs      = to_app(_lhs);
             app * rhs      = to_app(_rhs);
             enode * n1 = ctx.get_enode(lhs);
             enode * n2 = ctx.get_enode(rhs);
             // The expression atom may be a theory axiom. In this case, it may not be in simplified form.
-            // So, an atom such as (= a a) may occur. The procedure mk_axioms, expects n1 != n2. 
+            // So, an atom such as (= a a) may occur. The procedure mk_axioms, expects n1 != n2.
             // So, we should check it. It doesn't make sense to create an axiom for (= a a) in the arith_eq_adapter.
             if (n1->get_th_var(get_id()) != null_theory_var &&
                 n2->get_th_var(get_id()) != null_theory_var &&
                 n1 != n2) {
-                TRACE("mk_axioms_bug", tout << mk_bounded_pp(atom, get_manager(), 5) << "\n";);
+                TRACE(mk_axioms_bug, tout << mk_bounded_pp(atom, m, 5) << "\n";);
                 m_arith_eq_adapter.mk_axioms(n1, n2);
             }
         }
@@ -1305,28 +1368,28 @@ namespace smt {
     void theory_arith<Ext>::apply_sort_cnstr(enode * n, sort * s) {
         // do nothing...
     }
-    
+
     template<typename Ext>
     void theory_arith<Ext>::assign_eh(bool_var v, bool is_true) {
-        TRACE("arith_verbose", tout << "p" << v << " := " << (is_true?"true":"false") << "\n";);
         atom * a = get_bv2a(v);
         if (!a) return;
-        SASSERT(get_context().get_assignment(a->get_bool_var()) != l_undef);
-        SASSERT((get_context().get_assignment(a->get_bool_var()) == l_true) == is_true);
+        TRACE(arith, tout << "assign p" << literal(v,!is_true) << " : " << mk_bounded_pp(ctx.bool_var2expr(v), m) << "\n";);
+        SASSERT(ctx.get_assignment(a->get_bool_var()) != l_undef);
+        SASSERT((ctx.get_assignment(a->get_bool_var()) == l_true) == is_true);
         a->assign_eh(is_true, get_epsilon(a->get_var()));
         m_asserted_bounds.push_back(a);
     }
 
     template<typename Ext>
     void theory_arith<Ext>::relevant_eh(app * n) {
-        TRACE("arith_relevant_eh", tout << "relevant_eh: " << mk_pp(n, get_manager()) << "\n";);
-        if (m_util.is_mod(n)) 
+        TRACE(arith_relevant_eh, tout << "relevant_eh: " << mk_pp(n, m) << "\n";);
+        if (m_util.is_mod(n))
             mk_idiv_mod_axioms(n->get_arg(0), n->get_arg(1));
         else if (m_util.is_rem(n))
             mk_rem_axiom(n->get_arg(0), n->get_arg(1));
-        else if (m_util.is_div(n)) 
+        else if (m_util.is_div(n))
             mk_div_axiom(n->get_arg(0), n->get_arg(1));
-        else if (m_util.is_to_int(n)) 
+        else if (m_util.is_to_int(n))
             mk_to_int_axiom(n);
         else if (m_util.is_is_int(n))
             mk_is_int_axiom(n);
@@ -1334,27 +1397,25 @@ namespace smt {
 
     template<typename Ext>
     void theory_arith<Ext>::new_eq_eh(theory_var v1, theory_var v2) {
-        TRACE("arith_new_eq_eh", tout << "#" << get_enode(v1)->get_owner_id() << " = #" << get_enode(v2)->get_owner_id() << "\n";);
-        TRACE("arith_new_eq_eh_detail", tout << mk_pp(get_enode(v1)->get_owner(), get_manager()) << "\n" << 
-              mk_pp(get_enode(v2)->get_owner(), get_manager()) << "\n";);
+        TRACE(arith_new_eq_eh, tout << ctx.pp(get_enode(v1)) << "\n" << ctx.pp(get_enode(v2)) << "\n";);
 
         enode * n1 = get_enode(v1);
-                
-        if (!m_util.is_int(n1->get_owner()) && 
-            !m_util.is_real(n1->get_owner())) {
+
+        if (!m_util.is_int(n1->get_expr()) &&
+            !m_util.is_real(n1->get_expr())) {
             return;
         }
-        if (m_params.m_arith_eq_bounds) {  
+        if (m_params.m_arith_eq_bounds) {
             enode * n2 = get_enode(v2);
             SASSERT(n1->get_root() == n2->get_root());
-            if (m_util.is_numeral(n1->get_owner())) {
+            if (m_util.is_numeral(n1->get_expr())) {
                 std::swap(v1, v2);
                 std::swap(n1, n2);
             }
             rational k;
             bound * b1 = nullptr;
             bound * b2 = nullptr;
-            if (m_util.is_numeral(n2->get_owner(), k)) {
+            if (m_util.is_numeral(n2->get_expr(), k)) {
                 inf_numeral val(k);
                 b1 = alloc(eq_bound, v1, val, B_LOWER, n1, n2);
                 b2 = alloc(eq_bound, v1, val, B_UPPER, n1, n2);
@@ -1362,10 +1423,9 @@ namespace smt {
             else {
                 if (n1->get_owner_id() > n2->get_owner_id())
                     std::swap(n1, n2);
-                sort * st       = get_manager().get_sort(n1->get_owner());
+                sort * st       = n1->get_expr()->get_sort();
                 app * minus_one = m_util.mk_numeral(rational::minus_one(), st);
-                app * s         = m_util.mk_add(n1->get_owner(), m_util.mk_mul(minus_one, n2->get_owner()));
-                context & ctx   = get_context();
+                app * s         = m_util.mk_add(n1->get_expr(), m_util.mk_mul(minus_one, n2->get_expr()));
                 ctx.internalize(s, false);
                 enode * e_s     = ctx.get_enode(s);
                 ctx.mark_as_relevant(e_s);
@@ -1391,8 +1451,8 @@ namespace smt {
 
     template<typename Ext>
     void theory_arith<Ext>::new_diseq_eh(theory_var v1, theory_var v2) {
-        TRACE("arith_new_diseq_eh", tout << mk_bounded_pp(get_enode(v1)->get_owner(), get_manager()) << "\n" << 
-              mk_bounded_pp(get_enode(v2)->get_owner(), get_manager()) << "\n";);
+        TRACE(arith_new_diseq_eh, tout << mk_bounded_pp(get_enode(v1)->get_expr(), m) << "\n" <<
+              mk_bounded_pp(get_enode(v2)->get_expr(), m) << "\n";);
         m_stats.m_assert_diseq++;
         m_arith_eq_adapter.new_diseq_eh(v1, v2);
     }
@@ -1404,7 +1464,7 @@ namespace smt {
 
     template<typename Ext>
     void theory_arith<Ext>::init_search_eh() {
-        TRACE("arith_init_search", display(tout););
+        TRACE(arith_init_search, display(tout););
         m_num_conflicts      = 0;
         m_branch_cut_counter = 0;
         m_eager_gcd          = m_params.m_arith_eager_gcd;
@@ -1424,28 +1484,28 @@ namespace smt {
         final_check_status result = FC_DONE;
         final_check_status ok;
         do {
-            if (get_context().get_cancel_flag()) {
+            if (ctx.get_cancel_flag()) {
                 return FC_GIVEUP;
             }
 
             SASSERT(m_to_patch.empty());
 
-            TRACE("arith", tout << "m_final_check_idx: " << m_final_check_idx << ", result: " << result << "\n";);
+            TRACE(arith, tout << "m_final_check_idx: " << m_final_check_idx << ", result: " << result << "\n";);
             switch (m_final_check_idx) {
             case 0:
                 ok = check_int_feasibility();
-                TRACE("arith", tout << "check_int_feasibility(), ok: " << ok << "\n";);
+                TRACE(arith, tout << "check_int_feasibility(), ok: " << ok << "\n";);
                 break;
             case 1:
-                if (assume_eqs_core())
+                if (assume_eqs())
                     ok = FC_CONTINUE;
                 else
                     ok = FC_DONE;
-                TRACE("arith", tout << "assume_eqs(), ok: " << ok << "\n";);
+                TRACE(arith, tout << "assume_eqs(), ok: " << ok << "\n";);
                 break;
             default:
                 ok = process_non_linear();
-                TRACE("arith", tout << "non_linear(), ok: " << ok << "\n";);
+                TRACE(arith, tout << "non_linear(), ok: " << ok << "\n";);
                 break;
             }
             m_final_check_idx = (m_final_check_idx + 1) % 3;
@@ -1456,30 +1516,34 @@ namespace smt {
                 result = FC_GIVEUP;
                 break;
             case FC_CONTINUE:
-                TRACE("arith", 
-                      tout << "continue arith..." 
-                      << (get_context().inconsistent()?"inconsistent\n":"\n"););
+                TRACE(arith,
+                      tout << "continue arith..."
+                      << (ctx.inconsistent()?"inconsistent\n":"\n"););
                 return FC_CONTINUE;
             }
         }
         while (m_final_check_idx != old_idx);
-        if (result == FC_DONE && m_found_unsupported_op) {
-            TRACE("arith", tout << "Found unsupported operation\n";);
-            result = FC_GIVEUP;
+        if (result == FC_DONE) {
+            for (app* n : m_unsupported_ops) {
+                if (!ctx.is_relevant(n))
+                    continue;
+                TRACE(arith, tout << "Found unsupported operation " << mk_pp(n, m) << "\n");
+                result = FC_GIVEUP;
+            }
         }
         return result;
     }
 
     template<typename Ext>
     final_check_status theory_arith<Ext>::final_check_eh() {
-        TRACE("arith_eq_adapter_info", m_arith_eq_adapter.display_already_processed(tout););
-        TRACE("arith", display(tout););
+        TRACE(arith_eq_adapter_info, m_arith_eq_adapter.display_already_processed(tout););
+        TRACE(arith, display(tout););
 
-        if (!propagate_core()) 
-            return FC_CONTINUE; 
+        if (!propagate_core())
+            return FC_CONTINUE;
         if (delayed_assume_eqs())
             return FC_CONTINUE;
-        get_context().push_trail(value_trail<context, unsigned>(m_final_check_idx));
+        ctx.push_trail(value_trail<unsigned>(m_final_check_idx));
         m_liberal_final_check = true;
         m_changed_assignment  = false;
         final_check_status result = final_check_core();
@@ -1490,18 +1554,17 @@ namespace smt {
         m_liberal_final_check = false;
         m_changed_assignment  = false;
         result = final_check_core();
-        TRACE("arith", tout << "result: " << result << "\n";);
+        TRACE(arith, tout << "result: " << result << "\n";);
         return result;
     }
-    
+
     template<typename Ext>
     bool theory_arith<Ext>::can_propagate() {
         return process_atoms() && m_asserted_qhead < m_asserted_bounds.size();
     }
-    
+
     template<typename Ext>
     void theory_arith<Ext>::propagate() {
-        TRACE("arith_propagate", tout << "propagate\n"; display(tout););
         if (!process_atoms())
             return;
         propagate_core();
@@ -1512,7 +1575,7 @@ namespace smt {
         CASSERT("arith", wf_rows());
         CASSERT("arith", wf_columns());
         CASSERT("arith", valid_row_assignment());
-        
+
         flush_bound_axioms();
         propagate_linear_monomials();
         while (m_asserted_qhead < m_asserted_bounds.size()) {
@@ -1520,16 +1583,16 @@ namespace smt {
             m_asserted_qhead++;
             if (!assert_bound(b)) {
                 failed();
-                return false; 
+                return false;
             }
         }
         if (!make_feasible()) {
             failed();
             return false;
         }
-        if (get_context().get_cancel_flag()) {
+        if (ctx.get_cancel_flag()) 
             return true;
-        }
+        
         CASSERT("arith", satisfy_bounds());
         discard_update_trail();
 
@@ -1545,15 +1608,15 @@ namespace smt {
         CASSERT("arith", satisfy_bounds());
         return true;
     }
-    
+
     template<typename Ext>
     void theory_arith<Ext>::failed() {
         restore_assignment();
         m_to_patch.reset();
         m_to_check.reset();
         m_in_to_check.reset();
-    } 
-    
+    }
+
     template<typename Ext>
     void theory_arith<Ext>::flush_eh() {
         std::for_each(m_atoms.begin(), m_atoms.end(), delete_proc<atom>());
@@ -1561,7 +1624,7 @@ namespace smt {
         std::for_each(m_bounds_to_delete.begin(), m_bounds_to_delete.end(), delete_proc<bound>());
         m_bounds_to_delete.reset();
     }
-    
+
     template<typename Ext>
     void theory_arith<Ext>::reset_eh() {
         m_stats.reset();
@@ -1603,11 +1666,6 @@ namespace smt {
         theory::reset_eh();
     }
 
-    template<typename Ext>
-    bool theory_arith<Ext>::validate_eq_in_model(theory_var v1, theory_var v2, bool is_true) const {
-        return true;
-    }
-
     /**
        \brief Compute the value of a base or quasi-base variable using
        the value of the dependent variables.
@@ -1619,13 +1677,11 @@ namespace smt {
         sum.reset();
         unsigned r_id = get_var_row(v);
         row const & r   = m_rows[r_id];
-        typename vector<row_entry>::const_iterator it  = r.begin_entries();
-        typename vector<row_entry>::const_iterator end = r.end_entries();
-        for (; it != end; ++it) {
-            if (!it->is_dead() && it->m_var != v) {
-                SASSERT(!is_quasi_base(it->m_var));
-                SASSERT(get_value(it->m_var) == m_value[it->m_var]);
-                sum += it->m_coeff * get_value(it->m_var);
+        for (row_entry const& re : r) {
+            if (!re.is_dead() && re.m_var != v) {
+                SASSERT(!is_quasi_base(re.m_var));
+                SASSERT(get_value(re.m_var) == m_value[re.m_var]);
+                sum += re.m_coeff * get_value(re.m_var);
             }
         }
         sum.neg();
@@ -1647,63 +1703,43 @@ namespace smt {
         result.reset();
         unsigned r_id = get_var_row(v);
         row const & r   = m_rows[r_id];
-        typename vector<row_entry>::const_iterator it  = r.begin_entries();
-        typename vector<row_entry>::const_iterator end = r.end_entries();
-        for (; it != end; ++it) {
-            if (!it->is_dead() && it->m_var != v) {
-                theory_var v2 = it->m_var;
+        for (row_entry const& re : r) {
+            if (!re.is_dead() && re.m_var != v) {
+                theory_var v2 = re.m_var;
                 SASSERT(!is_quasi_base(v2));
                 SASSERT(get_value(v2) == m_value[v2]);
                 if (m_in_update_trail_stack.contains(v2)) {
-                    result += it->m_coeff * m_old_value[v2];
+                    result += re.m_coeff * m_old_value[v2];
                     is_diff = true;
                 }
                 else {
-                    result += it->m_coeff * m_value[v2];
+                    result += re.m_coeff * m_value[v2];
                 }
             }
         }
         result.neg();
         return is_diff;
     }
-    
+
     template<typename Ext>
-    theory_arith<Ext>::theory_arith(ast_manager & m, theory_arith_params & params):
-        theory(m.mk_family_id("arith")),
-        m_params(params),
+    theory_arith<Ext>::theory_arith(context& ctx):
+        theory(ctx, ctx.get_manager().mk_family_id("arith")),
+        m_params(ctx.get_fparams()),
         m_util(m),
         m_arith_eq_solver(m),
-        m_found_unsupported_op(false),
-        m_found_underspecified_op(false),
-        m_arith_eq_adapter(*this, params, m_util),
-        m_asserted_qhead(0),
-        m_row_vars_top(0),
+        m_arith_eq_adapter(*this, m_util),
         m_to_patch(1024),
-        m_blands_rule(false),
-        m_random(params.m_arith_random_seed),
-        m_num_conflicts(0),
-        m_branch_cut_counter(0),
+        m_random(ctx.get_fparams().m_arith_random_seed),
         m_eager_gcd(m_params.m_arith_eager_gcd),
-        m_final_check_idx(0),
         m_antecedents_index(0),
         m_var_value_table(DEFAULT_HASHTABLE_INITIAL_CAPACITY, var_value_hash(*this), var_value_eq(*this)),
-        m_liberal_final_check(true),
-        m_changed_assignment(false),
-        m_assume_eq_head(0),
-        m_model_depends_on_computed_epsilon(false),
-        m_nl_rounds(0),
-        m_nl_gb_exhausted(false),
         m_nl_new_exprs(m),
         m_bound_watch(null_bool_var) {
     }
 
     template<typename Ext>
-    theory_arith<Ext>::~theory_arith() {
-    }
-
-    template<typename Ext>
-    theory* theory_arith<Ext>::mk_fresh(context* new_ctx) { 
-        return alloc(theory_arith<Ext>, new_ctx->get_manager(), m_params); 
+    theory* theory_arith<Ext>::mk_fresh(context* new_ctx) {
+        return alloc(theory_arith<Ext>, *new_ctx);
     }
 
     template<typename Ext>
@@ -1717,14 +1753,14 @@ namespace smt {
     // Add Row
     //
     // -----------------------------------
-    
+
     /**
        \brief Set: row1 <- row1 + coeff * row2
     */
     template<typename Ext>
     void theory_arith<Ext>::add_row(unsigned rid1, const numeral & coeff, unsigned rid2, bool apply_gcd_test) {
         m_stats.m_add_rows++;
-        if (propagation_mode() != BP_NONE)
+        if (propagation_mode() != bound_prop_mode::BP_NONE)
             mark_row_for_bound_prop(rid1);
         row & r1 = m_rows[rid1];
         row & r2 = m_rows[rid2];
@@ -1735,8 +1771,8 @@ namespace smt {
         CASSERT("arith", check_null_var_pos());
 
         r1.save_var_pos(m_var_pos);
-        
-        // 
+
+        //
         // loop over variables in row2,
         // add terms in row2 to row1.
         //
@@ -1785,7 +1821,7 @@ namespace smt {
                     r_entry.m_coeff -= it->m_coeff);
         }
         else {
-            ADD_ROW(r_entry.m_coeff = it->m_coeff; r_entry.m_coeff *= coeff, 
+            ADD_ROW(r_entry.m_coeff = it->m_coeff; r_entry.m_coeff *= coeff,
                     r_entry.m_coeff += it->m_coeff * coeff);
         }
 
@@ -1797,17 +1833,17 @@ namespace smt {
             theory_var v = r1.get_base_var();
             if (is_int(v) && !get_value(v).is_int())
                 gcd_test(r1);
-        }        
+        }
     }
 
     /**
        \brief Set r1 <- r1 + a_xs[0].m_coeff * get_var_row(a_xs[0].m_var) + ... + a_xs[0].m_coeff * get_var_row(a_xs[sz-1].m_var)
-       
+
        \pre For all i in [0..sz-1]. not is_non_base(a_xs[i])
     */
     template<typename Ext>
     void theory_arith<Ext>::add_rows(unsigned r1, unsigned sz, linear_monomial * a_xs) {
-        if (sz == 0) 
+        if (sz == 0)
             return;
         for (unsigned i = 0; i < sz; i++) {
             linear_monomial & m = a_xs[i];
@@ -1816,7 +1852,7 @@ namespace smt {
             SASSERT(!is_non_base(v));
             add_row(r1, c, get_var_row(v), false);
         }
-        get_manager().limit().inc(sz);
+        m.limit().inc(sz);
     }
 
     // -----------------------------------
@@ -1833,11 +1869,11 @@ namespace smt {
             SASSERT(m_value[v] == get_value(v));
             m_old_value[v] = m_value[v];
             m_update_trail_stack.push_back(v);
-            TRACE("save_value", tout << "v" << v << " = " << get_value(v) << "\n";);
+            TRACE(save_value, tout << "v" << v << " = " << get_value(v) << "\n";);
         }
         m_changed_assignment = true;
     }
-    
+
     template<typename Ext>
     void theory_arith<Ext>::discard_update_trail() {
         m_in_update_trail_stack.reset();
@@ -1847,12 +1883,9 @@ namespace smt {
     template<typename Ext>
     void theory_arith<Ext>::restore_assignment() {
         CASSERT("arith", valid_row_assignment());
-        TRACE("restore_assignment_bug", tout << "START restore_assignment...\n";);
-        typename svector<unsigned>::iterator it  = m_update_trail_stack.begin();
-        typename svector<unsigned>::iterator end = m_update_trail_stack.end();
-        for(; it != end; ++it) {
-            theory_var v = *it;
-            TRACE("restore_assignment_bug", tout << "restoring v" << v << " <- " << m_old_value[v] << "\n";);
+        TRACE(restore_assignment_bug, tout << "START restore_assignment...\n";);
+        for (theory_var v : m_update_trail_stack) {
+            TRACE(restore_assignment_bug, tout << "restoring v" << v << " <- " << m_old_value[v] << "\n";);
             SASSERT(!is_quasi_base(v));
             SASSERT(m_in_update_trail_stack.contains(v));
             m_value[v] = m_old_value[v];
@@ -1872,29 +1905,27 @@ namespace smt {
         if (is_base(v) && !m_to_patch.contains(v) && (below_lower(v) || above_upper(v))) {
             m_to_patch.insert(v);
         }
-        get_manager().limit().inc();
+        m.limit().inc();
     }
 
     /**
-       \brief m_value[v] += delta, and update dependent (non-base) variables. 
+       \brief m_value[v] += delta, and update dependent (non-base) variables.
     */
     template<typename Ext>
     void theory_arith<Ext>::update_value(theory_var v, inf_numeral const & delta) {
         update_value_core(v, delta);
-        
+
         column & c = m_columns[v];
         c.compress_if_needed(m_rows);
-    
+
         inf_numeral delta2;
-        typename svector<col_entry>::const_iterator it  = c.begin_entries();
-        typename svector<col_entry>::const_iterator end = c.end_entries();
-        for (; it != end; ++it) {
-            if (!it->is_dead()) {
-                row & r      = m_rows[it->m_row_id];
+        for (auto& ce : c) {
+            if (!ce.is_dead()) {
+                row & r      = m_rows[ce.m_row_id];
                 theory_var s = r.get_base_var();
                 if (s != null_theory_var && !is_quasi_base(s)) {
                     delta2   = delta;
-                    delta2  *= r[it->m_row_idx].m_coeff;
+                    delta2  *= r[ce.m_row_idx].m_coeff;
                     delta2.neg();
                     update_value_core(s, delta2);
                 }
@@ -1922,14 +1953,14 @@ namespace smt {
     template<typename Ext>
     template<bool Lazy>
     void theory_arith<Ext>::pivot(theory_var x_i, theory_var x_j, numeral const & a_ij, bool apply_gcd_test) {
-        TRACE("arith_pivoting", tout << "pivoting: v" << x_i << ", v" << x_j << "\n";);
+        TRACE(arith_pivoting, tout << "pivoting: v" << x_i << ", v" << x_j << "\n";);
         m_stats.m_pivots++;
         SASSERT(is_base(x_i) || is_quasi_base(x_i));
         SASSERT(x_i != x_j);
 
         int r_id = get_var_row(x_i);
         row & r  = m_rows[r_id];
-        
+
         SASSERT(r.is_coeff_of(x_j, a_ij));
 
 #define DIVIDE_ROW(_ADJUST_COEFF_)                                      \
@@ -1949,37 +1980,37 @@ namespace smt {
             DIVIDE_ROW(it->m_coeff /= tmp);
         }
 
-        get_manager().limit().inc(r.size());
+        m.limit().inc(r.size());
 
         set_var_row(x_i, -1);
         set_var_row(x_j, r_id);
-        
+
         SASSERT(r.m_base_var == x_i);
         r.m_base_var  = x_j;
 
         set_var_kind(x_i, NON_BASE);
         set_var_kind(x_j, BASE);
-    
-        eliminate<Lazy>(x_j, apply_gcd_test);        
+
+        eliminate<Lazy>(x_j, apply_gcd_test);
 
         CASSERT("arith", wf_rows());
         CASSERT("arith", wf_columns());
         CASSERT("arith", valid_row_assignment());
-        TRACE("arith_pivot", tout << "after pivoting:\n";
+        TRACE(arith_pivot, tout << "after pivoting:\n";
               display(tout););
-        TRACE("pivot_shape", display_rows_shape(tout););
-        TRACE("pivot_stats", display_rows_stats(tout););
+        TRACE(pivot_shape, display_rows_shape(tout););
+        TRACE(pivot_stats, display_rows_stats(tout););
         TRACE_CODE({
             static unsigned val = 0;
             val ++;
             if (val % 100 == 0) {
-                TRACE("pivot_bignums", display_rows_bignums(tout););
+                TRACE(pivot_bignums, display_rows_bignums(tout););
             }});
     }
 
     /**
        \brief Eliminate x_i from the rows different from get_var_row(x_i)
-       
+
        If Lazy = true, then x_i is only eliminated from base rows.
     */
     template<typename Ext>
@@ -1998,20 +2029,20 @@ namespace smt {
                 unsigned r1_sz = m_rows[r_id].size();
                 if (it->m_row_id != static_cast<int>(r_id)) {
                     row & r2      = m_rows[it->m_row_id];
-                    theory_var s2 = r2.m_base_var; 
+                    theory_var s2 = r2.m_base_var;
                     if (s2 != null_theory_var && (!Lazy || is_base(s2))) {
                         a_kj = r2[it->m_row_idx].m_coeff;
                         a_kj.neg();
                         add_row(it->m_row_id, a_kj, r_id, apply_gcd_test);
-                        get_manager().limit().inc((r1_sz + r2.size()) * (a_kj.storage_size()));
+                        m.limit().inc((r1_sz + r2.size()) * (a_kj.storage_size()));
                     }
                 }
-                else { 
+                else {
                     s_pos = i;
                 }
             }
-        }        
-        CTRACE("eliminate", !Lazy && c.size() != 1, 
+        }
+        CTRACE(eliminate, !Lazy && c.size() != 1,
                tout << "eliminating v" << x_i << ", Lazy: " << Lazy << ", c.size: " << c.size() << "\n";
                display(tout););
         SASSERT(Lazy || c.size() == 1);
@@ -2032,16 +2063,16 @@ namespace smt {
     template<typename Ext>
     void theory_arith<Ext>::update_and_pivot(theory_var x_i, theory_var x_j, numeral const & a_ij, inf_numeral const & x_i_new_val) {
         CASSERT("arith", valid_row_assignment());
-        TRACE("update_and_pivot_bug_detail", display(tout););
+        TRACE(update_and_pivot_bug_detail, display(tout););
         SASSERT(is_base(x_i));
         inf_numeral theta = m_value[x_i];
-        TRACE("update_and_pivot_bug", tout << "theta 1) " << theta << " " << x_i_new_val << "\n";);
+        TRACE(update_and_pivot_bug, tout << "theta 1) " << theta << " " << x_i_new_val << "\n";);
         theta -= x_i_new_val;
-        TRACE("update_and_pivot_bug", tout << "theta 2) " << theta << " " << a_ij << "\n";);
+        TRACE(update_and_pivot_bug, tout << "theta 2) " << theta << " " << a_ij << "\n";);
         theta /= a_ij;
-        TRACE("update_and_pivot_bug", tout << "theta 3) " << theta << "\n";);
+        TRACE(update_and_pivot_bug, tout << "theta 3) " << theta << "\n";);
         update_value(x_j, theta);
-        CTRACE("arith", get_value(x_i) != x_i_new_val,
+        CTRACE(arith, get_value(x_i) != x_i_new_val,
                tout << "x_i: " << x_i << ", x_j: " << x_j << ", a_ij: " << a_ij << ", x_i_new_val: " << x_i_new_val << "\n";
                tout << "new val: " << get_value(x_i) << ", theta: " << theta << "\n";
                display(tout););
@@ -2051,7 +2082,7 @@ namespace smt {
         pivot<true>(x_i, x_j, a_ij, m_eager_gcd);
         CASSERT("arith", valid_row_assignment());
     }
-    
+
     /**
        \brief Return the number of base variables that are non free and are v dependent.
        The function adds 1 to the result if v is non free.
@@ -2077,9 +2108,9 @@ namespace smt {
         }
         return result;
     }
-    
+
     /**
-       \brief Using Bland's rule, select a variable x_j in the row r defining the base var x_i, 
+       \brief Using Bland's rule, select a variable x_j in the row r defining the base var x_i,
        s.t. x_j can be used to patch the error in x_i.  Return null_theory_var
        if there is no x_j. Otherwise, return x_j and store its coefficient
        in out_a_ij.
@@ -2090,29 +2121,29 @@ namespace smt {
         theory_var max    = get_num_vars();
         theory_var result = max;
         row const & r     = m_rows[get_var_row(x_i)];
-    
+
         typename vector<row_entry>::const_iterator it  = r.begin_entries();
         typename vector<row_entry>::const_iterator end = r.end_entries();
-        for (; it != end; ++it) {                                                                                   
-            if (!it->is_dead()) {                                                                                   
-                theory_var x_j       = it->m_var;                                                                             
-                numeral const & a_ij = it->m_coeff;                
+        for (; it != end; ++it) {
+            if (!it->is_dead()) {
+                theory_var x_j       = it->m_var;
+                numeral const & a_ij = it->m_coeff;
                 bool is_neg = is_below ? a_ij.is_neg() : a_ij.is_pos();
-                bool is_pos = !is_neg;                                                                              
+                bool is_pos = !is_neg;
                 if (x_i != x_j && ((is_pos && above_lower(x_j)) || (is_neg && below_upper(x_j)))) {
                     SASSERT(is_non_base(x_j));
-                    if (x_j < result) { 
-                        result = x_j; 
-                        out_a_ij = a_ij; 
+                    if (x_j < result) {
+                        result = x_j;
+                        out_a_ij = a_ij;
                     }
                 }
             }
         }
         return result < max ? result : null_theory_var;
     }
-    
+
     /**
-       \brief Select a variable x_j in the row r defining the base var x_i, 
+       \brief Select a variable x_j in the row r defining the base var x_i,
        s.t. x_j can be used to patch the error in x_i.  Return null_theory_var
        if there is no x_j. Otherwise, return x_j and store its coefficient
        in out_a_ij.
@@ -2135,13 +2166,13 @@ namespace smt {
 
         for (; it != end; ++it) {
 
-            if (!it->is_dead()) {                                                                                   
-                theory_var x_j       = it->m_var;                                                                             
-                numeral const & a_ij = it->m_coeff;  
-                                                               
+            if (!it->is_dead()) {
+                theory_var x_j       = it->m_var;
+                numeral const & a_ij = it->m_coeff;
+
                 bool is_neg = is_below ? a_ij.is_neg() : a_ij.is_pos();
-                bool is_pos = !is_neg;                                                                              
-                if (x_i != x_j && ((is_pos && above_lower(x_j)) || (is_neg && below_upper(x_j)))) {                 
+                bool is_pos = !is_neg;
+                if (x_i != x_j && ((is_pos && above_lower(x_j)) || (is_neg && below_upper(x_j)))) {
                     int num       = get_num_non_free_dep_vars(x_j, best_so_far);
                     int col_sz    = m_columns[x_j].size();
                     if (num < best_so_far || (num == best_so_far && col_sz < best_col_sz)) {
@@ -2157,20 +2188,35 @@ namespace smt {
                             result      = x_j;
                             out_a_ij    = a_ij;
                         }
-                    }  
+                    }
                 }
             }
         }
         return result < max ? result : null_theory_var;
     }
-    
+
+    template<typename Ext>
+    lbool theory_arith<Ext>::get_phase(bool_var bv) {
+        atom* a = get_bv2a(bv);
+        theory_var v = a->get_var();
+        auto const& k = a->get_k();
+        switch (a->get_bound_kind()) {
+        case B_LOWER:
+            return get_value(v) >= k ? l_true : l_false;
+        case B_UPPER:
+            return get_value(v) <= k ? l_true : l_false;
+        default:
+            return l_undef;
+        }
+    }
+
     /**
        \brief Wrapper for select_blands_pivot_core and select_pivot_core
     */
     template<typename Ext>
     theory_var theory_arith<Ext>::select_pivot(theory_var x_i, bool is_below, numeral & out_a_ij) {
-        TRACE("select_pivot", tout << "m_blands_rule: " << m_blands_rule << " v" << x_i << "\n";);
-        CTRACE("select_pivot_info", x_i > 500, get_context().display(tout););
+        TRACE(select_pivot, tout << "m_blands_rule: " << m_blands_rule << " v" << x_i << "\n";);
+        CTRACE(select_pivot_info, x_i > 500, ctx.display(tout););
         if (m_blands_rule)
             return select_blands_pivot_core(x_i, is_below, out_a_ij);
         else if (is_below)
@@ -2184,7 +2230,7 @@ namespace smt {
     // Make feasible
     //
     // -----------------------------------
-    
+
     /**
        \brief Make the given variable feasible.  This method assumes
        that x_i is a base var.  Return false if it was not possible to
@@ -2192,8 +2238,8 @@ namespace smt {
     */
     template<typename Ext>
     bool theory_arith<Ext>::make_var_feasible(theory_var x_i) {
-        CTRACE("arith_bug", !is_base(x_i), 
-               tout << "x_i: " << x_i << ", below_lower(x_i): " << below_lower(x_i) << 
+        CTRACE(arith_bug, !is_base(x_i),
+               tout << "x_i: " << x_i << ", below_lower(x_i): " << below_lower(x_i) <<
                ", above_upper(x_i): " << above_upper(x_i) << "\n"; display(tout););
         SASSERT(is_base(x_i));
 
@@ -2209,13 +2255,13 @@ namespace smt {
             return true;
         }
 
-        TRACE("make_var_feasible", display_row(tout, get_var_row(x_i), false););
+        TRACE(make_var_feasible, display_row(tout, get_var_row(x_i), false););
 
         numeral a_ij;
         theory_var x_j = select_pivot(x_i, is_below, a_ij);
         if (x_j != null_theory_var) {
             SASSERT(is_base(x_i));
-            TRACE("pivot_bug", display_row_info(tout, get_var_row(x_i)););
+            TRACE(pivot_bug, display_row_info(tout, get_var_row(x_i)););
             update_and_pivot(x_i, x_j, a_ij, get_bound(x_i, !is_below)->get_value());
             return true;
         }
@@ -2228,15 +2274,11 @@ namespace smt {
 
     template<typename Ext>
     theory_var theory_arith<Ext>::select_lg_error_var(bool least) {
-        TRACE("select_pivot", tout << "starting...\n";);
+        TRACE(select_pivot, tout << "starting...\n";);
         theory_var  best = null_theory_var;
         inf_numeral best_error;
         inf_numeral curr_error;
-        typename var_heap::iterator it  = m_to_patch.begin();
-        typename var_heap::iterator end = m_to_patch.end();
-        //unsigned n = 0;
-        for (; it != end; ++it) {
-            theory_var v = *it;
+        for (theory_var v : m_to_patch) {
             if (below_lower(v))
                 curr_error = lower(v)->get_value() - get_value(v);
             else if (above_upper(v))
@@ -2245,20 +2287,11 @@ namespace smt {
                 continue;
             SASSERT(curr_error > inf_numeral(0));
             if (best == null_theory_var || (!least && curr_error > best_error) || (least && curr_error < best_error)) {
-                TRACE("select_pivot", tout << "best: " << best << " v" << v 
+                TRACE(select_pivot, tout << "best: " << best << " v" << v
                       << ", best_error: " << best_error << ", curr_error: " << curr_error << "\n";);
                 best = v;
                 best_error = curr_error;
-                //n = 2;
             }
-#if 0
-            else if (false && n > 0 && curr_error == best_error) {
-                n++;
-                if (m_random()%n == 0) {
-                    best = v;
-                }
-            }
-#endif
         }
         if (best == null_theory_var)
             m_to_patch.clear(); // all variables are satisfied
@@ -2266,7 +2299,7 @@ namespace smt {
             m_to_patch.erase(best);
         return best;
     }
-    
+
     template<typename Ext>
     theory_var theory_arith<Ext>::select_smallest_var() {
         return m_to_patch.erase_min();
@@ -2277,21 +2310,22 @@ namespace smt {
         if (m_blands_rule)
             return select_smallest_var();
         switch (m_params.m_arith_pivot_strategy) {
-        case ARITH_PIVOT_GREATEST_ERROR: 
+        case arith_pivot_strategy::ARITH_PIVOT_GREATEST_ERROR:
             return select_greatest_error_var();
-        case ARITH_PIVOT_LEAST_ERROR:
+        case arith_pivot_strategy::ARITH_PIVOT_LEAST_ERROR:
             return select_least_error_var();
         default:
             return select_smallest_var();
         }
     }
 
+
     /**
        \brief Return true if it was possible to patch all variables in m_to_patch.
     */
     template<typename Ext>
     bool theory_arith<Ext>::make_feasible() {
-        TRACE("arith_make_feasible", tout << "make_feasible\n"; display(tout););
+        TRACE(arith_make_feasible, tout << "make_feasible\n"; display(tout););
         CASSERT("arith", wf_rows());
         CASSERT("arith", wf_columns());
         CASSERT("arith", valid_row_assignment());
@@ -2310,7 +2344,7 @@ namespace smt {
                 if (m_left_basis.contains(v)) {
                     num_repeated++;
                     if (num_repeated > blands_rule_threshold()) {
-                        TRACE("blands_rule", tout << "using blands rule, " << num_repeated << "\n";);
+                        TRACE(blands_rule, tout << "using blands rule, " << num_repeated << "\n";);
                         // std::cerr << "BLANDS RULE...\n";
                         m_blands_rule = true;
                     }
@@ -2319,16 +2353,16 @@ namespace smt {
                     m_left_basis.insert(v);
                 }
             }
-            if (!make_var_feasible(v)) { 
-                TRACE("arith_make_feasible", tout << "make_feasible: unsat\n"; display(tout););
+            if (!make_var_feasible(v)) {
+                TRACE(arith_make_feasible, tout << "make_feasible: unsat\n"; display(tout););
                 return false;
             }
-            TRACE("arith_make_feasible_detail", display(tout););
-            if (get_context().get_cancel_flag()) {                
+            TRACE(arith_make_feasible_detail, display(tout););
+            if (ctx.get_cancel_flag()) {
                 return true;
             }
         }
-        TRACE("arith_make_feasible", tout << "make_feasible: sat\n"; display(tout););
+        TRACE(arith_make_feasible, tout << "make_feasible: sat\n"; display(tout););
         CASSERT("arith", wf_rows());
         CASSERT("arith", wf_columns());
         CASSERT("arith", valid_row_assignment());
@@ -2339,7 +2373,7 @@ namespace smt {
     /**
        \brief A row is in a sign inconsistency when it is implying a
        lower (upper) bound on x_i, which is above (below) its known
-       upper (lower) bound. 
+       upper (lower) bound.
     */
     template<typename Ext>
     void theory_arith<Ext>::sign_row_conflict(theory_var x_i, bool is_below) {
@@ -2353,7 +2387,7 @@ namespace smt {
         // if x_i is an integer variable, then delta can be negative:
         //
         // Example: x_i <= 0   get_value(x_i) = 1/4
-        // 
+        //
         // The value is above the upper bound.
         // Since x_i is an integer, get_epsilon(x_i) = 1, and delta = -3/4
 
@@ -2383,13 +2417,14 @@ namespace smt {
         antecedents ante(*this);
         explain_bound(r, idx, !is_below, delta, ante);
         b->push_justification(ante, numeral(1), coeffs_enabled());
-       
-        TRACE("sign_row_conflict", tout << "v" << x_i << " is_below: " << is_below << " delta: " << delta << "\n"; display_var(tout, x_i);
+
+        TRACE(sign_row_conflict, tout << "v" << x_i << " is_below: " << is_below << " delta: " << delta << "\n"; display_var(tout, x_i);
               tout << "is_below_lower: " << below_lower(x_i) << ", is_above_upper: " << above_upper(x_i) << "\n";
+              display_row(tout, r, true);
+              display_row(tout, r, false);
               ante.display(tout););
 
         set_conflict(ante, ante, "farkas");
-        // display_bounds_in_smtlib();
     }
 
     // -----------------------------------
@@ -2397,7 +2432,7 @@ namespace smt {
     // Assert bound
     //
     // -----------------------------------
-    
+
     /**
        \brief Assert x >= k, return false if a conflict is detected.
     */
@@ -2409,7 +2444,7 @@ namespace smt {
 
         bound * u = upper(v);
         bound * l = lower(v);
-        
+
         if (u && k > u->get_value()) {
             sign_bound_conflict(u, b);
             return false;
@@ -2419,14 +2454,14 @@ namespace smt {
             // redundant
             return true;
         }
-        
+
         switch (get_var_kind(v)) {
         case QUASI_BASE:
             quasi_base_row2base_row(get_var_row(v));
             SASSERT(get_var_kind(v) == BASE);
         case BASE:
             if (!m_to_patch.contains(v) && get_value(v) < k) {
-                TRACE("to_patch_bug", tout << "need to be patched (assert_lower): "; display_var(tout, v););
+                TRACE(to_patch_bug, tout << "need to be patched (assert_lower): "; display_var(tout, v););
                 m_to_patch.insert(v);
             }
             break;
@@ -2438,10 +2473,10 @@ namespace smt {
 
         push_bound_trail(v, l, false);
         set_bound(b, false);
-    
-        if (propagation_mode() != BP_NONE)
-            mark_rows_for_bound_prop(v);
-        
+
+        if (propagation_mode() != bound_prop_mode::BP_NONE)
+            add_column_rows_to_touched_rows(v);
+
         return true;
     }
 
@@ -2454,15 +2489,15 @@ namespace smt {
         theory_var          v = b->get_var();
         inf_numeral const & k = b->get_value();
 
-        TRACE("arith", display_bound(tout, b); tout << "v" << v << " <= " << k << "\n";);
+        TRACE(arith, display_bound(tout, b); tout << "v" << v << " <= " << k << "\n";);
         bound * u = upper(v);
         bound * l = lower(v);
-        
+
         if (l && k < l->get_value()) {
             sign_bound_conflict(l, b);
             return false;
         }
-    
+
         if (u && k >= u->get_value()) {
             // redundant
             return true;
@@ -2474,7 +2509,7 @@ namespace smt {
             SASSERT(get_var_kind(v) == BASE);
         case BASE:
             if (!m_to_patch.contains(v) && get_value(v) > k) {
-                TRACE("to_patch_bug", tout << "need to be patched (assert upper): "; display_var(tout, v);); 
+                TRACE(to_patch_bug, tout << "need to be patched (assert upper): "; display_var(tout, v););
                 m_to_patch.insert(v);
             }
             break;
@@ -2486,20 +2521,20 @@ namespace smt {
 
         push_bound_trail(v, u, true);
         set_bound(b, true);
-        
-        if (propagation_mode() != BP_NONE)
-            mark_rows_for_bound_prop(v);
+
+        if (propagation_mode() != bound_prop_mode::BP_NONE)
+            add_column_rows_to_touched_rows(v);
 
         return true;
-    } 
+    }
 
     template<typename Ext>
     bool theory_arith<Ext>::assert_bound(bound * b) {
-        TRACE("assert_bound", display_bound(tout, b); display(tout););
+        TRACE(assert_bound, display_bound(tout, b); display(tout););
         theory_var v = b->get_var();
 
         if (b->is_atom()) {
-            CTRACE("unassigned_atoms", m_unassigned_atoms[v] <= 0, display_var(tout, v););
+            CTRACE(unassigned_atoms, m_unassigned_atoms[v] <= 0, display_var(tout, v););
             SASSERT(m_unassigned_atoms[v] > 0);
             push_dec_unassigned_atoms_trail(v);
             m_unassigned_atoms[v]--;
@@ -2507,7 +2542,7 @@ namespace smt {
 
         bool result = true;
         switch (b->get_bound_kind()) {
-        case B_LOWER: 
+        case B_LOWER:
             m_stats.m_assert_lower++;
             result = assert_lower(b);
             break;
@@ -2516,8 +2551,8 @@ namespace smt {
             result = assert_upper(b);
             break;
         }
-        
-        TRACE("arith_bound", tout << "result: " << result << "\n"; display(tout););
+
+        TRACE(arith_bound, tout << "result: " << result << "\n"; display(tout););
         return result;
     }
 
@@ -2530,10 +2565,10 @@ namespace smt {
         antecedents ante(*this);
         b1->push_justification(ante, numeral(1), coeffs_enabled());
         b2->push_justification(ante, numeral(1), coeffs_enabled());
-
+        TRACE(arith_conflict, tout << "bound conflict v" << b1->get_var() << "\n";
+              display_bound(tout, b1, 0);
+              display_bound(tout, b2, 0););
         set_conflict(ante, ante, "farkas");
-        TRACE("arith_conflict", tout << "bound conflict v" << b1->get_var() << "\n";
-              tout << "bounds: " << b1 << " " << b2 << "\n";);
     }
 
     // -----------------------------------
@@ -2541,7 +2576,7 @@ namespace smt {
     // Bound propagation
     //
     // -----------------------------------
-    
+
     /**
        \brief Mark the row r1 for bound propagation.
     */
@@ -2554,16 +2589,13 @@ namespace smt {
     }
 
     /**
-       \brief Mark all rows that contain v for bound propagation. 
+       \brief Mark all rows that contain v for bound propagation.
     */
     template<typename Ext>
-    void theory_arith<Ext>::mark_rows_for_bound_prop(theory_var v) {
-        column const & c = m_columns[v];
-        typename svector<col_entry>::const_iterator it  = c.begin_entries();
-        typename svector<col_entry>::const_iterator end = c.end_entries();
-        for (; it != end; ++it) {
-            if (!it->is_dead())
-                mark_row_for_bound_prop(it->m_row_id);
+    void theory_arith<Ext>::add_column_rows_to_touched_rows(theory_var v) {
+        for (col_entry const& ce : m_columns[v]) {
+            if (!ce.is_dead())
+                mark_row_for_bound_prop(ce.m_row_id);
         }
     }
 
@@ -2600,7 +2632,7 @@ namespace smt {
        - lower_idx >= 0  : row can imply a lower bound for the monomial at 'lower_idx'
        - lower_idx == -1 : row can imply a lower bound for every monomial in the row.
        - lower_idx == -2 : row cannot be used to imply a lower bound.
- 
+
        - upper_idx >= 0  : row can imply a upper bound for the monomial at 'upper_idx'
        - upper_idx == -1 : row can imply a upper bound for every monomial in the row.
        - upper_idx == -2 : row cannot be used to imply a upper bound.
@@ -2608,14 +2640,14 @@ namespace smt {
     template<typename Ext>
     void theory_arith<Ext>::is_row_useful_for_bound_prop(row const & r, int & lower_idx, int & upper_idx) const {
         lower_idx = -1;
-        upper_idx = -1; 
+        upper_idx = -1;
         typename vector<row_entry>::const_iterator it  = r.begin_entries();
         typename vector<row_entry>::const_iterator end = r.end_entries();
         for (int i = 0; it != end; ++it, ++i) {
             if (!it->is_dead()) {
 #define UPDATE_IDX(IDX) IDX = IDX == -1 ? i : -2
                 if (skip_big_coeffs() && it->m_coeff.is_big()) {
-                    TRACE("is_row_useful", tout << "skipping row that contains big number...\n"; display_row_info(tout, r););
+                    TRACE(is_row_useful, tout << "skipping row that contains big number...\n"; display_row_info(tout, r););
                     lower_idx = -2;
                     upper_idx = -2;
                     return;
@@ -2648,8 +2680,9 @@ namespace smt {
        Then this bound is used to produce a bound for the monomial variable.
     */
     template<typename Ext>
-    void theory_arith<Ext>::imply_bound_for_monomial(row const & r, int idx, bool is_lower) {
+    unsigned theory_arith<Ext>::imply_bound_for_monomial(row const & r, int idx, bool is_lower) {
         row_entry const & entry = r[idx];
+        unsigned count = 0;
         if (m_unassigned_atoms[entry.m_var] > 0) {
             inf_numeral implied_k;
             typename vector<row_entry>::const_iterator it  = r.begin_entries();
@@ -2667,52 +2700,53 @@ namespace smt {
                 // implied_k is a lower bound for entry.m_var
                 bound * curr = lower(entry.m_var);
                 if (curr == nullptr || implied_k > curr->get_value()) {
-                    TRACE("arith_imply_bound", 
+                    TRACE(arith_imply_bound,
                           tout << "implying lower bound for v" << entry.m_var << " " << implied_k << " using row:\n";
                           display_row_info(tout, r);
                           display_var(tout, entry.m_var););
-                    mk_implied_bound(r, idx, is_lower, entry.m_var, B_LOWER, implied_k);
+                    count += mk_implied_bound(r, idx, is_lower, entry.m_var, B_LOWER, implied_k);
                 }
             }
             else {
-                // implied_k is an upper bound for it->m_var 
+                // implied_k is an upper bound for it->m_var
                 bound * curr = upper(entry.m_var);
                 if (curr == nullptr || implied_k < curr->get_value()) {
-                    TRACE("arith_imply_bound", 
+                    TRACE(arith_imply_bound,
                           tout << "implying upper bound for v" << entry.m_var << " " << implied_k << " using row:\n";
                           display_row_info(tout, r);
                           display_var(tout, entry.m_var););
-                    mk_implied_bound(r, idx, is_lower, entry.m_var, B_UPPER, implied_k);
+                    count += mk_implied_bound(r, idx, is_lower, entry.m_var, B_UPPER, implied_k);
                 }
             }
-        } 
+        }
+        return count;
     }
 
     /**
-       \brief Auxiliary method. See is_row_useful_for_bound_prop 
+       \brief Auxiliary method. See is_row_useful_for_bound_prop
 
        If is_lower = true (false), then imply a lower (upper) bound for all
        monomials in the row. The monomial bounds are used to compute bounds
        for the monomial variables.
     */
     template<typename Ext>
-    void theory_arith<Ext>::imply_bound_for_all_monomials(row const & r, bool is_lower) {
-        // Traverse the row once and compute 
+    unsigned theory_arith<Ext>::imply_bound_for_all_monomials(row const & r, bool is_lower) {
+        // Traverse the row once and compute
         // bb = (Sum_{a_i < 0} -a_i*lower(x_i)) + (Sum_{a_j > 0} -a_j * upper(x_j))  If is_lower = true
         // bb = (Sum_{a_i > 0} -a_i*lower(x_i)) + (Sum_{a_j < 0} -a_j * upper(x_j))  If is_lower = false
         inf_numeral bb;
-        typename vector<row_entry>::const_iterator it  = r.begin_entries();
-        typename vector<row_entry>::const_iterator end = r.end_entries();
-        for (; it != end; ++it) {
-            if (!it->is_dead()) {
-                inf_numeral const & b = get_bound(it->m_var, is_lower ? it->m_coeff.is_pos() : it->m_coeff.is_neg())->get_value();
-                // bb -= it->m_coeff * b;
-                bb.submul(it->m_coeff, b);
+        for (row_entry const& re : r) {
+            if (!re.is_dead()) {
+                inf_numeral const & b = get_bound(re.m_var, is_lower ? re.m_coeff.is_pos() : re.m_coeff.is_neg())->get_value();
+                // bb -= re.m_coeff * b;
+                bb.submul(re.m_coeff, b);
             }
         }
-        
+
+        unsigned count = 0;
         inf_numeral implied_k;
-        it = r.begin_entries();
+        typename vector<row_entry>::const_iterator it  = r.begin();
+        typename vector<row_entry>::const_iterator end = r.end();
         for (int idx = 0; it != end; ++it, ++idx) {
             if (!it->is_dead() && m_unassigned_atoms[it->m_var] > 0) {
                 inf_numeral const & b = get_bound(it->m_var, is_lower ? it->m_coeff.is_pos() : it->m_coeff.is_neg())->get_value();
@@ -2721,7 +2755,7 @@ namespace smt {
                 implied_k.addmul(it->m_coeff, b);
                 // implied_k is a bound for the monomial in position it
                 implied_k /= it->m_coeff;
-                TRACE("arith_imply_bound", 
+                TRACE(arith_imply_bound,
                       display_var(tout, it->m_var);
                       tout << "implied bound: " << (it->m_coeff.is_pos() ? ">=" : "<=") << implied_k << "\n";);
                 if (it->m_coeff.is_pos() == is_lower) {
@@ -2729,48 +2763,51 @@ namespace smt {
                     bound * curr = lower(it->m_var);
                     if (curr == nullptr || implied_k > curr->get_value()) {
                         // improved lower bound
-                        TRACE("arith_imply_bound",
+                        TRACE(arith_imply_bound,
                               tout << "implying lower bound for v" << it->m_var << " " << implied_k << " using row:\n";
                               display_row_info(tout, r);
                               display_var(tout, it->m_var););
-                        mk_implied_bound(r, idx, is_lower, it->m_var, B_LOWER, implied_k);
+                        count += mk_implied_bound(r, idx, is_lower, it->m_var, B_LOWER, implied_k);
                     }
                 }
                 else {
-                    // implied_k is an upper bound for it->m_var 
+                    // implied_k is an upper bound for it->m_var
                     bound * curr = upper(it->m_var);
                     if (curr == nullptr || implied_k < curr->get_value()) {
                         // improved upper bound
-                        TRACE("arith_imply_bound",
+                        TRACE(arith_imply_bound,
                               tout << "implying upper bound for v" << it->m_var << " " << implied_k << " using row:\n";
                               display_row_info(tout, r);
                               display_var(tout, it->m_var););
-                        mk_implied_bound(r, idx, is_lower, it->m_var, B_UPPER, implied_k);
+                        count += mk_implied_bound(r, idx, is_lower, it->m_var, B_UPPER, implied_k);
                     }
                 }
             }
         }
+        return count;
     }
 
     /**
        \brief Create an explanation for the lower/upper bound of the variable at position idx.
-       
+
        \remark delta is used for relaxing the explanation. That is, the implied bound can be delta weaker the the
        computed value.
 
-       \remark the is_lower parameter is a little bit counterintuitive. It says if the other monomials 
+       \remark the is_lower parameter is a little bit counterintuitive. It says if the other monomials
        imply a lower (upper) bound for the monomial at position idx.
-       
+
        Store the result in 'antecedent'
     */
     template<typename Ext>
     void theory_arith<Ext>::explain_bound(row const & r, int idx, bool is_lower, inf_numeral & delta, antecedents& ante) {
         SASSERT(delta >= inf_numeral::zero());
-        if (!relax_bounds() && (!ante.lits().empty() || !ante.eqs().empty()))
+        TRACE(arith_conflict, tout << "delta: " << delta << " relax: " << relax_bounds() << " lits: " << ante.lits().size() << " eqs: " << ante.eqs().size() << " idx: " << idx << "\n";);
+               
+        if (!relax_bounds() && (!ante.lits().empty() || !ante.eqs().empty())) {
             return;
-        context & ctx = get_context();
+        }
         row_entry const & entry = r[idx];
-        numeral           coeff = entry.m_coeff; 
+        numeral           coeff = entry.m_coeff;
         if (relax_bounds()) {
             // if the variable v at position idx can have a delta increase (decrease) of 'delta', then
             // the monomial (coeff * v) at position idx can have a delta increase (decrease) of '|coeff| * delta'
@@ -2780,14 +2817,16 @@ namespace smt {
         }
         typename vector<row_entry>::const_iterator it  = r.begin_entries();
         typename vector<row_entry>::const_iterator end = r.end_entries();
-        TRACE("arith_proof", display_row(tout, r, false); );
+        TRACE(arith_proof, display_row(tout, r, false); );
         for (int idx2 = 0; it != end; ++it, ++idx2) {
             if (!it->is_dead() && idx != idx2) {
                 bound * b  = get_bound(it->m_var, is_lower ? it->m_coeff.is_pos() : it->m_coeff.is_neg());
                 SASSERT(b);
-                if (!b->has_justification())
+                if (!b->has_justification()) {
                     continue;
+                }
                 if (!relax_bounds() || delta.is_zero()) {
+                    TRACE(propagate_bounds, tout << "push justification: v" << it->m_var << "\n";);
                     b->push_justification(ante, it->m_coeff, coeffs_enabled());
                     continue;
                 }
@@ -2811,15 +2850,12 @@ namespace smt {
                     // limit_k1 += delta * coeff;
                     limit_k1.addmul(inv_coeff, delta);
                 }
-                TRACE("propagate_bounds_bug", tout << "is_b_lower: " << is_b_lower << " k1: " << k_1 << " limit_k1: " 
+                TRACE(propagate_bounds_bug, tout << "is_b_lower: " << is_b_lower << " k1: " << k_1 << " limit_k1: "
                       << limit_k1 << " delta: " << delta << " coeff: " << coeff << "\n";);
                 inf_numeral k_2 = k_1;
                 atom * new_atom = nullptr;
                 atoms const & as           = m_var_occs[it->m_var];
-                typename atoms::const_iterator it  = as.begin();
-                typename atoms::const_iterator end = as.end();
-                for (; it != end; ++it) {
-                    atom * a    = *it;
+                for (atom * a : as) {
                     if (a == b)
                         continue;
                     bool_var bv = a->get_bool_var();
@@ -2827,7 +2863,7 @@ namespace smt {
                     if (val == l_undef)
                         continue;
                     // TODO: check if the following line is a bottleneck
-                    TRACE("arith", tout << "v" << a->get_bool_var() << " " << (val == l_true) << "\n";);
+                    TRACE(arith, tout << "v" << a->get_bool_var() << " " << (val == l_true) << "\n";);
 
                     a->assign_eh(val == l_true, get_epsilon(a->get_var()));
                     if (val != l_undef && a->get_bound_kind() == b->get_bound_kind()) {
@@ -2856,14 +2892,14 @@ namespace smt {
                 SASSERT(!is_b_lower || k_2 < k_1);
                 SASSERT(is_b_lower  || k_2 > k_1);
                 if (is_b_lower) {
-                    TRACE("propagate_bounds", tout << "coeff: " << coeff << ", k_1 - k_2: " << k_1 - k_2 << ", delta: " << delta << "\n";);
+                    TRACE(propagate_bounds, tout << "coeff: " << coeff << ", k_1 - k_2: " << k_1 - k_2 << ", delta: " << delta << "\n";);
                     delta -= coeff*(k_1 - k_2);
                 }
                 else {
-                    TRACE("propagate_bounds", tout << "coeff: " << coeff << ", k_2 - k_1: " << k_2 - k_1 << ", delta: " << delta << "\n";);
+                    TRACE(propagate_bounds, tout << "coeff: " << coeff << ", k_2 - k_1: " << k_2 - k_1 << ", delta: " << delta << "\n";);
                     delta -= coeff*(k_2 - k_1);
                 }
-                TRACE("propagate_bounds", tout << "delta (after replace): " << delta << "\n";);
+                TRACE(propagate_bounds, tout << "delta (after replace): " << delta << "\n";);
                 new_atom->push_justification(ante, coeff, coeffs_enabled());
                 SASSERT(delta >= inf_numeral::zero());
             }
@@ -2871,17 +2907,15 @@ namespace smt {
     }
 
     template<typename Ext>
-    void theory_arith<Ext>::mk_implied_bound(row const & r, unsigned idx, bool is_lower, theory_var v, bound_kind kind, inf_numeral const & k) {
+    unsigned theory_arith<Ext>::mk_implied_bound(row const & r, unsigned idx, bool is_lower, theory_var v, bound_kind kind, inf_numeral const & k) {
         atoms const & as                 = m_var_occs[v];
         inf_numeral const & epsilon      = get_epsilon(v);
         inf_numeral delta;
-        typename atoms::const_iterator     it  = as.begin();
-        typename atoms::const_iterator     end = as.end();
-        for (; it != end; ++it) {
-            atom * a = *it;
+        unsigned count = 0;
+        for (atom* a : as) {
             bool_var bv = a->get_bool_var();
             literal  l(bv);
-            if (get_context().get_assignment(bv) == l_undef) {
+            if (ctx.get_assignment(bv) == l_undef) {
                 inf_numeral const & k2 = a->get_k();
                 delta.reset();
                 if (a->get_atom_kind() == A_LOWER) {
@@ -2891,9 +2925,10 @@ namespace smt {
                             delta  = k;
                             delta -= k2;
                         }
-                        TRACE("propagate_bounds", tout << "v" << v << " >= " << k << ", v" << v << " >= " << k2 << ", delta: " << delta << "\n"; 
+                        TRACE(propagate_bounds, tout << "v" << v << " >= " << k << ", v" << v << " >= " << k2 << ", delta: " << delta << "\n";
                               display_row(tout, r););
                         assign_bound_literal(l, r, idx, is_lower, delta);
+                        ++count;
                     }
                     // v <= k  k <  k2  |-  v < k2  |- not v >= k2
                     if (kind == B_UPPER && k <  k2) {
@@ -2901,15 +2936,16 @@ namespace smt {
                         // example:
                         //   k = -1/5*epsilon
                         //   k2 = 0
-                        //   Thus, v <= -1/5*epsilon  
+                        //   Thus, v <= -1/5*epsilon
                         //         (not v >= 0) which is equivalent to v <= -epsilon.
                         delta  = k2;
                         delta -= k;
                         delta -= epsilon;
                         if (delta.is_nonneg()) {
-                            TRACE("propagate_bounds", tout << "v" << v << " <= " << k << ", not v" << v << " >= " << k2 << ", delta: " << delta << "\n"; 
+                            TRACE(propagate_bounds, tout << "v" << v << " <= " << k << ", not v" << v << " >= " << k2 << ", delta: " << delta << "\n";
                                   display_row(tout, r););
                             assign_bound_literal(~l, r, idx, is_lower, delta);
+                            ++count;
                         }
                     }
                 }
@@ -2922,78 +2958,63 @@ namespace smt {
                         delta -= k2;
                         delta -= epsilon;
                         if (delta.is_nonneg()) {
-                            TRACE("propagate_bounds", tout << "v" << v << " >= " << k << ", not v" << v << " <= " << k2 << ", delta: " << delta << "\n"; 
+                            TRACE(propagate_bounds, tout << "v" << v << " >= " << k << ", not v" << v << " <= " << k2 << ", delta: " << delta << "\n";
                                   display_row(tout, r););
                             assign_bound_literal(~l, r, idx, is_lower, delta);
+                            ++count;
                         }
                     }
-                    // v <= k  k <= k2 |-  v <= k2 
+                    // v <= k  k <= k2 |-  v <= k2
                     if (kind == B_UPPER && k <= k2) {
                         if (relax_bounds()) {
                             delta  = k2;
                             delta -= k;
                         }
-                        TRACE("propagate_bounds", tout << "v" << v << " <= " << k << ", v" << v << " <= " << k2 << ", delta: " << delta << "\n"; 
+                        TRACE(propagate_bounds, tout << "v" << v << " <= " << k << ", v" << v << " <= " << k2 << ", delta: " << delta << "\n";
                               display_row(tout, r););
                         assign_bound_literal(l, r, idx, is_lower, delta);
+                        ++count;
                     }
                 }
             }
         }
+        return count;
     }
 
-    template<typename Ext>
-    void theory_arith<Ext>::dump_lemmas(literal l, antecedents const& ante) {
-        context & ctx = get_context();
-        if (dump_lemmas()) {
-            TRACE("arith", ante.display(tout) << " --> "; ctx.display_detailed_literal(tout, l); tout << "\n";);
-            ctx.display_lemma_as_smt_problem(ante.lits().size(), ante.lits().c_ptr(), 
-                                             ante.eqs().size(), ante.eqs().c_ptr(), l);
-        }
-    }
 
-    template<typename Ext>
-    void theory_arith<Ext>::dump_lemmas(literal l, derived_bound const& ante) {
-        context & ctx = get_context();
-        if (dump_lemmas()) {
-            ctx.display_lemma_as_smt_problem(ante.lits().size(), ante.lits().c_ptr(), 
-                                             ante.eqs().size(), ante.eqs().c_ptr(), l);
-        }
-    }
 
     template<typename Ext>
     void theory_arith<Ext>::assign_bound_literal(literal l, row const & r, unsigned idx, bool is_lower, inf_numeral & delta) {
         m_stats.m_bound_props++;
-        context & ctx = get_context();
         antecedents ante(*this);
         explain_bound(r, idx, is_lower, delta, ante);
-        dump_lemmas(l, ante);
-        
-        TRACE("propagate_bounds", 
+
+
+        TRACE(propagate_bounds,
               ante.display(tout) << " --> ";
-              ctx.display_detailed_literal(tout, l); 
-              tout << "\n";);
+              ctx.display_detailed_literal(tout, l) << "\n");
+
+        TRACE(arith, tout << "@" << ctx.get_scope_level() << ": ";
+              ante.display(tout) << " --> ";
+              ctx.display_detailed_literal(tout, l) << "\n");
+
         if (ante.lits().size() < small_lemma_size() && ante.eqs().empty()) {
             literal_vector & lits = m_tmp_literal_vector2;
             lits.reset();
             lits.push_back(l);
-            literal_vector::const_iterator it  = ante.lits().begin();
-            literal_vector::const_iterator end = ante.lits().end();
-            for (; it != end; ++it)
-                lits.push_back(~(*it));
+            for (auto const& lit : ante.lits())
+                lits.push_back(~lit);
             justification * js = nullptr;
-            if (proofs_enabled()) {
-                js = alloc(theory_lemma_justification, get_id(), ctx, lits.size(), lits.c_ptr(),
+            if (proofs_enabled()) 
+                js = alloc(theory_lemma_justification, get_id(), ctx, lits.size(), lits.data(),
                            ante.num_params(), ante.params("assign-bounds"));
-            }
-            ctx.mk_clause(lits.size(), lits.c_ptr(), js, CLS_AUX_LEMMA, nullptr);
+            ctx.mk_clause(lits.size(), lits.data(), js, CLS_TH_LEMMA, nullptr);
         }
         else {
-            region & r = ctx.get_region();
             ctx.assign(l, ctx.mk_justification(
                            ext_theory_propagation_justification(
-                               get_id(), r, ante.lits().size(), ante.lits().c_ptr(), 
-                               ante.eqs().size(), ante.eqs().c_ptr(), l, 
+                               get_id(), ctx, ante.lits().size(), ante.lits().data(),
+                               ante.eqs().size(), ante.eqs().data(), l,
                                ante.num_params(), ante.params("assign-bounds"))));
         }
     }
@@ -3004,45 +3025,32 @@ namespace smt {
     */
     template<typename Ext>
     void theory_arith<Ext>::propagate_bounds() {
-        TRACE("propagate_bounds_detail", display(tout););
-        typename svector<unsigned>::iterator it  = m_to_check.begin();
-        typename svector<unsigned>::iterator end = m_to_check.end();
-        for (; it != end; ++it) {
-            row & r = m_rows[*it];
+        TRACE(propagate_bounds_detail, display(tout););
+        unsigned count = 0;
+        for (unsigned r_idx : m_to_check) {
+            row & r = m_rows[r_idx];
             if (r.get_base_var() != null_theory_var) {
                 if (r.size() < max_lemma_size()) { // Ignore big rows.
                     int lower_idx;
                     int upper_idx;
                     is_row_useful_for_bound_prop(r, lower_idx, upper_idx);
+
+                    if (lower_idx >= 0) 
+                        count += imply_bound_for_monomial(r, lower_idx, true);
+                    else if (lower_idx == -1) 
+                        count += imply_bound_for_all_monomials(r, true);
                     
-                    if (lower_idx >= 0) {
-                        imply_bound_for_monomial(r, lower_idx, true);
-                    }
-                    else if (lower_idx == -1) {
-                        imply_bound_for_all_monomials(r, true);
-                    }
-                    
-                    if (upper_idx >= 0) {
-                        imply_bound_for_monomial(r, upper_idx, false);
-                    }
-                    else if (upper_idx == -1) {
-                        imply_bound_for_all_monomials(r, false);
-                    }
-                    
-                    // sneaking cheap eq detection in this loop 
-                    propagate_cheap_eq(*it);
+                    if (upper_idx >= 0) 
+                        count += imply_bound_for_monomial(r, upper_idx, false);
+                    else if (upper_idx == -1) 
+                        count += imply_bound_for_all_monomials(r, false);
+
+                    // sneaking cheap eq detection in this loop
+                    propagate_cheap_eq(r_idx);
                 }
-                
-#if 0
-                theory_var v = r.get_base_var();
-                if (!is_int(v) || get_value(v).is_int()) {
-                    // If an integer value is not assigned to an integer value, then 
-                    // bound propagation can diverge.
-                    m_in_to_check.remove(v);
-                }
-#endif
             }
         }
+
         m_to_check.reset();
         m_in_to_check.reset();
     }
@@ -3055,25 +3063,24 @@ namespace smt {
 
     template<typename Ext>
     void theory_arith<Ext>::set_conflict(antecedents const& ante, antecedents& bounds, char const* proof_rule) {
-        dump_lemmas(false_literal, ante);
-        set_conflict(ante.lits().size(), ante.lits().c_ptr(), ante.eqs().size(), ante.eqs().c_ptr(), bounds, proof_rule);
+        set_conflict(ante.lits().size(), ante.lits().data(), ante.eqs().size(), ante.eqs().data(), bounds, proof_rule);
     }
 
     template<typename Ext>
     void theory_arith<Ext>::set_conflict(derived_bound const& ante, antecedents& bounds, char const* proof_rule) {
-        dump_lemmas(false_literal, ante);
-        set_conflict(ante.lits().size(), ante.lits().c_ptr(), ante.eqs().size(), ante.eqs().c_ptr(), bounds, proof_rule);
+        set_conflict(ante.lits().size(), ante.lits().data(), ante.eqs().size(), ante.eqs().data(), bounds, proof_rule);
     }
-    
+
     template<typename Ext>
-    void theory_arith<Ext>::set_conflict(unsigned num_literals, literal const * lits, unsigned num_eqs, enode_pair const * eqs, 
+    void theory_arith<Ext>::set_conflict(unsigned num_literals, literal const * lits, unsigned num_eqs, enode_pair const * eqs,
                                          antecedents& bounds, char const* proof_rule) {
         SASSERT(num_literals != 0 || num_eqs != 0);
-        context & ctx = get_context();
         m_stats.m_conflicts++;
         m_num_conflicts++;
-        TRACE("arith_conflict", 
-              tout << "scope: " << ctx.get_scope_level() << "\n";
+        TRACE(arith_conflict,
+              if (proof_rule)
+                  tout << proof_rule << "\n";
+              tout << "@" << ctx.get_scope_level() << "\n";
               for (unsigned i = 0; i < num_literals; i++) {
                   ctx.display_detailed_literal(tout, lits[i]);
                   tout << " ";
@@ -3095,22 +3102,20 @@ namespace smt {
         record_conflict(num_literals, lits, num_eqs, eqs, bounds.num_params(), bounds.params(proof_rule));
         ctx.set_conflict(
             ctx.mk_justification(
-                ext_theory_conflict_justification(get_id(), ctx.get_region(), num_literals, lits, num_eqs, eqs, 
+                ext_theory_conflict_justification(get_id(), ctx, num_literals, lits, num_eqs, eqs,
                                                   bounds.num_params(), bounds.params(proof_rule))));
     }
 
     /**
        \brief Collect the proofs for the fixed variables in the given row.  Store
-       the proofs in result. 
+       the proofs in result.
     */
     template<typename Ext>
         void theory_arith<Ext>::collect_fixed_var_justifications(row const & r, antecedents& antecedents) const {
-        typename vector<row_entry>::const_iterator it  = r.begin_entries();
-        typename vector<row_entry>::const_iterator end = r.end_entries();
-        for (; it != end; ++it) {
-            if (!it->is_dead() && is_fixed(it->m_var)) {
-                lower(it->m_var)->push_justification(antecedents, it->m_coeff, coeffs_enabled());
-                upper(it->m_var)->push_justification(antecedents, it->m_coeff, coeffs_enabled());                
+        for (row_entry const& re : r) {
+            if (!re.is_dead() && is_fixed(re.m_var)) {
+                lower(re.m_var)->push_justification(antecedents, re.m_coeff, coeffs_enabled());
+                upper(re.m_var)->push_justification(antecedents, re.m_coeff, coeffs_enabled());
             }
         }
     }
@@ -3124,33 +3129,33 @@ namespace smt {
     //
     // The arithmetic module uses infinitesimals. So,
     // an inf_numeral (n,k) represents  n + k*epsilon
-    // where epsilon is a very small number. 
+    // where epsilon is a very small number.
     // In order to generate a model, we need to compute
     // a value for epsilon in a way all bounds remain
     // satisfied.
     //
     // 1) Handling inequalities: (n1, k1) <= (n2, k2)
-    // 
-    // The only intersting case is n1 < n2 and k1 > k2. 
+    //
+    // The only interesting case is n1 < n2 and k1 > k2.
     // Using the definition of infinitesimal numbers
     // we have:
     // n1 + k1 * epsilon <= n2 + k2 - epsilon
     // Therefore:
     // epsilon <= (n2 - n1) / (k1 - k2)
-    // 
+    //
     // Starting at Z3 V2.0, we split disequalities.
     // So, we do not need to handle them. If we decide
     // to support them again in the future:
     //
     // 2) Handling disequalities: (n1, k1) /= n2
-    // 
+    //
     // case a) k1 is positive and n1 < n2
     // Thus, epsilon < (n2 - n1) / k1
     // => epsilon <= (n2 - n1) / 2*k1
     //
     // case b) k1 is negative and n1 > n2
-    // Similarly, epsilon <= (n2 - n1) / 2*k1 
-    // 
+    // Similarly, epsilon <= (n2 - n1) / 2*k1
+    //
 
     /**
        \brief Update the value of epsilon using the inequality l <= u
@@ -3166,7 +3171,7 @@ namespace smt {
         }
         SASSERT(m_epsilon.is_pos());
     }
-    
+
     template<typename Ext>
     void theory_arith<Ext>::compute_epsilon() {
         m_epsilon = numeral(1);
@@ -3179,26 +3184,26 @@ namespace smt {
             if (u != nullptr)
                 update_epsilon(get_value(v), u->get_value());
         }
-        TRACE("epsilon_bug", tout << "epsilon: " << m_epsilon << "\n";);
+        TRACE(epsilon_bug, tout << "epsilon: " << m_epsilon << "\n";);
     }
 
     /**
        The epsilon computed by compute_epsilon may accidentally make two shared
-       variables to have the same assignment. This method keeps dividing 
+       variables to have the same assignment. This method keeps dividing
        epsilon by 2 until this "clash" does not occur.
        Here is an example of the problem
-       
+
        Assignment:
        x -> 9.5
-       y -> 10 - epsilon 
-       
+       y -> 10 - epsilon
+
        x and y have different assignments. However, if compute_epsilon sets epsilon
        to 0.5, then x and y become 9.5. However, an equality is not propagated to the core
        since in the assignment above they are assigned to distinct values.
-       
-       This bug was reported by Marcello Bersani.  
+
+       This bug was reported by Marcello Bersani.
        Remark: this is not really a soundness bug. The result sat/unsat produced by Z3 was still correct.
-       However, the model construction was incorrect. Perhaps, this explains why this bug was not 
+       However, the model construction was incorrect. Perhaps, this explains why this bug was not
        detected before.
     */
     template<typename Ext>
@@ -3210,7 +3215,7 @@ namespace smt {
             for (theory_var v = 0; v < num; v++) {
                 if (is_int_src(v))
                     continue;
-                if (!get_context().is_shared(get_enode(v)))
+                if (!ctx.is_shared(get_enode(v)))
                     continue;
                 inf_numeral const & val = get_value(v);
                 if (Ext::is_infinite(val)) {
@@ -3221,9 +3226,9 @@ namespace smt {
                 if (mapping.find(value, v2)) {
                     SASSERT(!is_int_src(v2));
                     if (get_value(v) != get_value(v2)) {
-                        // v and v2 are not known to be equal. 
+                        // v and v2 are not known to be equal.
                         // The choice of m_epsilon is making them equal.
-                        TRACE("refine_epsilon",
+                        TRACE(refine_epsilon,
                               tout << "v" << v << " v" << v2 << " " << get_value(v) << " " << get_value(v2) << " " << value << std::endl;
                               );
                         refine = true;
@@ -3238,20 +3243,34 @@ namespace smt {
                 return;
             numeral two(2);
             m_epsilon = m_epsilon / two;
-            TRACE("refine_epsilon", tout << "new epsilon..." << m_epsilon << std::endl;);
+            TRACE(refine_epsilon, tout << "new epsilon..." << m_epsilon << std::endl;);
         }
     }
 
     template<typename Ext>
-    void theory_arith<Ext>::init_model(model_generator & m) {
-        TRACE("theory_arith", tout << "init model invoked...\n";);
-        m_factory = alloc(arith_factory, get_manager());
-        m.register_factory(m_factory);
-        compute_epsilon();
+    void theory_arith<Ext>::init_model(model_generator & mg) {
+        TRACE(theory_arith, tout << "init model invoked...\n";
+              for (app* n : m_underspecified_ops) {
+                  tout << mk_pp(n, m) << "\n";
+              });
+        m_factory = alloc(arith_factory, m);
+        mg.register_factory(m_factory);
         if (!m_model_depends_on_computed_epsilon) {
+            compute_epsilon();
             refine_epsilon();
         }
     }
+
+    template<typename Ext>
+    bool theory_arith<Ext>::include_func_interp(func_decl* f) {        
+        return 
+            m_util.is_div0(f) ||
+            m_util.is_idiv0(f) ||
+            m_util.is_power0(f) ||
+            m_util.is_rem0(f) ||
+            m_util.is_mod0(f);
+    }
+
 
     template<typename Ext>
     model_value_proc * theory_arith<Ext>::mk_value(enode * n, model_generator & mg) {
@@ -3260,7 +3279,7 @@ namespace smt {
         inf_numeral const & val = get_value(v);
         rational num = val.get_rational().to_rational() + m_epsilon.to_rational() * val.get_infinitesimal().to_rational();
         if (is_int(v) && !num.is_int()) {
-            TRACE("arith", tout << "Truncating non-integer value. This is possible for non-linear constraints v" << v << " " << num << "\n";);
+            TRACE(arith, tout << "Truncating non-integer value. This is possible for non-linear constraints v" << v << " " << num << "\n";);
             num = floor(num);
         }
         return alloc(expr_wrapper_proc, m_factory->mk_num_value(num, m_util.is_int(var2expr(v))));
@@ -3274,7 +3293,7 @@ namespace smt {
 
     template<typename Ext>
     bool theory_arith<Ext>::to_expr(inf_numeral const& val, bool is_int, expr_ref & r) {
-        if (val.get_infinitesimal().is_zero()) {            
+        if (val.get_infinitesimal().is_zero()) {
             numeral _val = val.get_rational();
             r = m_util.mk_numeral(_val.to_rational(), is_int);
             return true;
@@ -3292,25 +3311,39 @@ namespace smt {
     }
 
     template<typename Ext>
-    bool theory_arith<Ext>::get_lower(enode * n, expr_ref & r) {        
+    bool theory_arith<Ext>::get_lower(enode * n, expr_ref & r) {
         theory_var v = n->get_th_var(get_id());
         bound* b = (v == null_theory_var) ? nullptr : lower(v);
         return b && to_expr(b->get_value(), is_int(v), r);
     }
-    
+
     template<typename Ext>
-    bool theory_arith<Ext>::get_upper(enode * n, expr_ref & r) {        
+    bool theory_arith<Ext>::get_upper(enode * n, expr_ref & r) {
         theory_var v = n->get_th_var(get_id());
         bound* b = (v == null_theory_var) ? nullptr : upper(v);
         return b && to_expr(b->get_value(), is_int(v), r);
     }
-    
+
+    template<typename Ext>
+    bool theory_arith<Ext>::get_lower(enode * n, rational& r, bool& is_strict) {
+        theory_var v = n->get_th_var(get_id());
+        bound* b = (v == null_theory_var) ? nullptr : lower(v);
+        return b && (r = b->get_value().get_rational().to_rational(), is_strict = b->get_value().get_infinitesimal().is_pos(), true);
+    }
+
+    template<typename Ext>
+    bool theory_arith<Ext>::get_upper(enode * n, rational& r, bool& is_strict) {
+        theory_var v = n->get_th_var(get_id());
+        bound* b = (v == null_theory_var) ? nullptr : upper(v);
+        return b && (r = b->get_value().get_rational().to_rational(), is_strict = b->get_value().get_infinitesimal().is_neg(), true);
+    }
+
     // -----------------------------------
     //
     // Backtracking
     //
     // -----------------------------------
-    
+
     template<typename Ext>
     void theory_arith<Ext>::push_scope_eh() {
         theory::push_scope_eh();
@@ -3335,7 +3368,7 @@ namespace smt {
         CASSERT("arith", wf_rows());
         CASSERT("arith", wf_columns());
         CASSERT("arith", valid_row_assignment());
-        TRACE("arith_pop_scope_bug", display(tout););
+        TRACE(arith_pop_scope_bug, display(tout););
         // The m_update_trail_stack may not be empty.
         // In an old version, only propagate_core and methods invoked by propagate_core were
         // inserting elements in the m_update_trail_stack stack.
@@ -3351,7 +3384,6 @@ namespace smt {
         restore_unassigned_atoms(s.m_unassigned_atoms_trail_lim);
         m_asserted_bounds.shrink(s.m_asserted_bounds_lim);
         m_asserted_qhead = s.m_asserted_qhead_old;
-        TRACE("arith_pop_scope_bug", tout << "num_vars: " << get_num_vars() << ", num_old_vars: " << get_old_num_vars(num_scopes) << "\n";);
         restore_nl_propagated_flag(s.m_nl_propagated_lim);
         m_nl_monomials.shrink(s.m_nl_monomials_lim);
         del_atoms(s.m_atoms_lim);
@@ -3415,7 +3447,7 @@ namespace smt {
             --it;
             m_unassigned_atoms[*it]++;
         }
-        
+
         m_unassigned_atoms_trail.shrink(old_trail_size);
     }
 
@@ -3432,7 +3464,7 @@ namespace smt {
             SASSERT(m_var_occs[v].back() == a);
             m_var_occs[v].pop_back();
             dealloc(a);
-        }    
+        }
         m_atoms.shrink(old_size);
     }
 
@@ -3444,7 +3476,7 @@ namespace smt {
             --it;
             bound * b = *it;
             dealloc(b);
-        }    
+        }
         m_bounds_to_delete.shrink(old_size);
     }
 
@@ -3460,13 +3492,13 @@ namespace smt {
                 case QUASI_BASE:
                     SASSERT(m_columns[v].size() == 1);
                     del_row(get_var_row(v));
-                    TRACE("arith_make_feasible", tout << "del row v" << v << "\n";);
-                    break; 
+                    TRACE(arith_make_feasible, tout << "del row v" << v << "\n";);
+                    break;
                 case BASE:
                     SASSERT(lazy_pivoting_lvl() != 0 || m_columns[v].size() == 1);
                     if (lazy_pivoting_lvl() > 0)
                         eliminate<false>(v, false);
-                    TRACE("arith_make_feasible", tout << "del row v" << v << "\n";);
+                    TRACE(arith_make_feasible, tout << "del row v" << v << "\n";);
                     del_row(get_var_row(v));
                     break;
                 case NON_BASE: {
@@ -3478,10 +3510,10 @@ namespace smt {
                         pivot<false>(r.get_base_var(), v, r[entry->m_row_idx].m_coeff, false);
                         SASSERT(is_base(v));
                         del_row(get_var_row(v));
-                        TRACE("arith_make_feasible", tout << "del row v" << v << "\n";);
+                        TRACE(arith_make_feasible, tout << "del row v" << v << "\n";);
                     }
                     else {
-                        TRACE("arith_make_feasible", tout << "no row v" << v << "\n";);
+                        TRACE(arith_make_feasible, tout << "no row v" << v << "\n";);
                     }
                     break;
                 } }
@@ -3506,22 +3538,19 @@ namespace smt {
     template<typename Ext>
     void theory_arith<Ext>::del_row(unsigned r_id) {
         row & r      = m_rows[r_id];
-        typename vector<row_entry>::const_iterator it  = r.begin_entries();
-        typename vector<row_entry>::const_iterator end = r.end_entries();
-        for (; it != end; ++it) {
-            if (!it->is_dead()) {
-                theory_var v = it->m_var;
-                column & c   = m_columns[v];
-                c.del_col_entry(it->m_col_idx);
+        for (row_entry const& re : r) {
+            if (!re.is_dead()) {
+                column & c   = m_columns[re.m_var];
+                c.del_col_entry(re.m_col_idx);
             }
         }
         r.m_base_var = null_theory_var;
         r.reset();
         m_dead_rows.push_back(r_id);
     }
-    
+
     /**
-       \brief reset and retrieve built-in explanation hints for arithmetic lemmmas.
+       \brief reset and retrieve built-in explanation hints for arithmetic lemmas.
     */
 
     template<typename Ext>
@@ -3540,6 +3569,4 @@ namespace smt {
 
 
 };
-
-#endif /* THEORY_ARITH_CORE_H_ */
 

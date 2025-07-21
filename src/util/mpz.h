@@ -16,21 +16,22 @@ Author:
 Revision History:
 
 --*/
-#ifndef MPZ_H_
-#define MPZ_H_
+#pragma once
 
-#include<limits.h>
 #include<string>
+#include "util/mutex.h"
 #include "util/util.h"
 #include "util/small_object_allocator.h"
 #include "util/trace.h"
 #include "util/scoped_numeral.h"
 #include "util/scoped_numeral_vector.h"
-#include "util/z3_omp.h"
 #include "util/mpn.h"
 
 unsigned u_gcd(unsigned u, unsigned v);
 uint64_t u64_gcd(uint64_t u, uint64_t v);
+unsigned trailing_zeros(uint64_t);
+unsigned trailing_zeros(uint32_t);
+
 
 #ifdef _MP_GMP
 typedef unsigned digit_t;
@@ -43,7 +44,7 @@ typedef unsigned digit_t;
 template<bool SYNCH> class mpz_manager;
 template<bool SYNCH> class mpq_manager;
 
-#if !defined(_MP_GMP) && !defined(_MP_MSBIGNUM) && !defined(_MP_INTERNAL)
+#if !defined(_MP_GMP) && !defined(_MP_INTERNAL)
 #ifdef _WINDOWS
 #define _MP_INTERNAL
 #else
@@ -51,19 +52,15 @@ template<bool SYNCH> class mpq_manager;
 #endif
 #endif
 
-#if defined(_MP_MSBIGNUM)
-typedef size_t digit_t;
-#elif defined(_MP_INTERNAL)
-typedef unsigned int digit_t;
-#endif
-
 #ifndef _MP_GMP
+typedef unsigned int digit_t;
 class mpz_cell {
     unsigned  m_size;
     unsigned  m_capacity;
     digit_t   m_digits[0];
     friend class mpz_manager<true>;
     friend class mpz_manager<false>;
+    friend class mpz_stack;
 };
 #else
 #include<gmp.h>
@@ -72,17 +69,26 @@ class mpz_cell {
 /**
    \brief Multi-precision integer.
    
-   If m_ptr == 0, the it is a small number and the value is stored at m_val.
-   Otherwise, m_val contains the sign (-1 negative, 1 positive), and m_ptr points to a mpz_cell that
-   store the value. <<< This last statement is true only in Windows.
+   If m_kind == mpz_small, it is a small number and the value is stored in m_val.
+   If m_kind == mpz_large,   the value is stored in m_ptr and m_ptr != nullptr.
+                           m_val contains the sign (-1 negative, 1 positive)   
+                           under winodws, m_ptr points to a mpz_cell that store the value. 
 */
+
+enum mpz_kind { mpz_small = 0, mpz_large = 1};
+enum mpz_owner { mpz_self = 0, mpz_ext = 1};
+
 class mpz {
-    int        m_val; 
 #ifndef _MP_GMP
-    mpz_cell * m_ptr;
+    typedef mpz_cell mpz_type;
 #else
-    mpz_t * m_ptr;
+    typedef mpz_t mpz_type;
 #endif
+protected:
+    int        m_val; 
+    unsigned   m_kind:1;
+    unsigned   m_owner:1;
+    mpz_type * m_ptr;
     friend class mpz_manager<true>;
     friend class mpz_manager<false>;
     friend class mpq_manager<true>;
@@ -90,127 +96,182 @@ class mpz {
     friend class mpq;
     friend class mpbq;
     friend class mpbq_manager;
-    mpz & operator=(mpz const & other) { UNREACHABLE(); return *this; }
+    friend class mpz_stack;
 public:
-    mpz(int v):m_val(v), m_ptr(nullptr) {}
-    mpz():m_val(0), m_ptr(nullptr) {}
-    mpz(mpz && other) : m_val(other.m_val), m_ptr(nullptr) {
+    mpz(int v):m_val(v), m_kind(mpz_small), m_owner(mpz_self), m_ptr(nullptr) {}
+    mpz():m_val(0), m_kind(mpz_small), m_owner(mpz_self), m_ptr(nullptr) {}
+    mpz(mpz_type* ptr): m_val(0), m_kind(mpz_small), m_owner(mpz_ext), m_ptr(ptr) { SASSERT(ptr);}
+    mpz(mpz && other) noexcept : m_val(other.m_val), m_kind(other.m_kind), m_owner(other.m_owner), m_ptr(nullptr) {
         std::swap(m_ptr, other.m_ptr);
     }
-    void swap(mpz & other) { 
+
+    mpz& operator=(mpz const& other) = delete;
+    mpz& operator=(mpz &&other) noexcept {
+        swap(other);
+        return *this;
+    }
+
+    void swap(mpz & other) noexcept {
         std::swap(m_val, other.m_val);
         std::swap(m_ptr, other.m_ptr);
+        unsigned o = m_owner; m_owner = other.m_owner; other.m_owner = o;
+        unsigned k = m_kind; m_kind = other.m_kind; other.m_kind = k;
     }
+
+    void set(int v) {
+        m_val = v;
+        m_kind = mpz_small;
+    }
+
+    inline bool is_small() const { return m_kind == mpz_small; }
+
+    inline int value() const { SASSERT(is_small());  return m_val; }
+
+    inline int sign() const { SASSERT(!is_small()); return m_val; }
 };
 
-inline void swap(mpz & m1, mpz & m2) { m1.swap(m2); }
+#ifndef _MP_GMP
+class mpz_stack : public mpz {
+    static const unsigned capacity = 8;
+    unsigned char m_bytes[sizeof(mpz_cell) + sizeof(digit_t) * capacity];
+public:
+    mpz_stack():mpz(reinterpret_cast<mpz_cell*>(m_bytes)) {
+        m_ptr->m_capacity = capacity;
+    }
+};
+#else
+class mpz_stack : public mpz {};
+#endif
+
+inline void swap(mpz & m1, mpz & m2) noexcept { m1.swap(m2); }
 
 template<bool SYNCH = true>
 class mpz_manager {
-    small_object_allocator  m_allocator;
-    omp_nest_lock_t         m_lock;
-#define MPZ_BEGIN_CRITICAL() if (SYNCH) omp_set_nest_lock(&m_lock);
-#define MPZ_END_CRITICAL()   if (SYNCH) omp_unset_nest_lock(&m_lock);
-    mpn_manager             m_mpn_manager;
+    mutable small_object_allocator  m_allocator;
+#ifndef SINGLE_THREAD
+    mutable std::recursive_mutex    m_lock;
+#define MPZ_BEGIN_CRITICAL() if (SYNCH) m_lock.lock()
+#define MPZ_END_CRITICAL()   if (SYNCH) m_lock.unlock()
+#else
+#define MPZ_BEGIN_CRITICAL() {}
+#define MPZ_END_CRITICAL()   {}
+#endif
+    mutable mpn_manager             m_mpn_manager;
 
 #ifndef _MP_GMP
     unsigned                m_init_cell_capacity;
-    mpz_cell *              m_tmp[2];
-    mpz_cell *              m_arg[2];
     mpz                     m_int_min;
     
-    static unsigned cell_size(unsigned capacity) { return sizeof(mpz_cell) + sizeof(digit_t) * capacity; }
-
-    mpz_cell * allocate(unsigned capacity) {
-        SASSERT(capacity >= m_init_cell_capacity);
-        mpz_cell * cell  = reinterpret_cast<mpz_cell *>(m_allocator.allocate(cell_size(capacity)));
-        cell->m_capacity = capacity;
-        return cell;
+    static unsigned cell_size(unsigned capacity) { 
+        return sizeof(mpz_cell) + sizeof(digit_t) * capacity; 
     }
+
+    mpz_cell * allocate(unsigned capacity);
     
     // make sure that n is a big number and has capacity equal to at least c.
     void allocate_if_needed(mpz & n, unsigned c) {
-        if (c < m_init_cell_capacity)
-            c = m_init_cell_capacity;
-        if (is_small(n)) {
+        if (m_init_cell_capacity > c) c = m_init_cell_capacity;
+        if (n.m_ptr == nullptr || capacity(n) < c) {
+            deallocate(n);
             n.m_val             = 1;
+            n.m_kind            = mpz_large;
+            n.m_owner           = mpz_self;
             n.m_ptr             = allocate(c);
-            n.m_ptr->m_capacity = c;
         }
-        else if (capacity(n) < c) {
-            deallocate(n.m_ptr);
-            n.m_val             = 1;
-            n.m_ptr             = allocate(c);
-            n.m_ptr->m_capacity = c;
+        else {
+            n.m_kind = mpz_large;
         }
     }
 
-    void deallocate(mpz_cell * ptr) { 
-        m_allocator.deallocate(cell_size(ptr->m_capacity), ptr); 
-    }
-
-    /**
-      \brief Make sure that m_tmp[IDX] can hold the given number of digits
-    */
-    template<int IDX>
-    void ensure_tmp_capacity(unsigned capacity) {
-        if (m_tmp[IDX]->m_capacity >= capacity)
-            return;
-        deallocate(m_tmp[IDX]);
-        unsigned new_capacity = (3 * capacity + 1) >> 1;
-        m_tmp[IDX] = allocate(new_capacity);
-        SASSERT(m_tmp[IDX]->m_capacity >= capacity);
-    }
+    void deallocate(bool is_heap, mpz_cell * ptr);
     
     // Expand capacity of a while preserving its content.
     void ensure_capacity(mpz & a, unsigned sz);
 
     void normalize(mpz & a);
+
+    void clear(mpz& n) { reset(n); }
+
+    /**
+       \brief Set \c a with the value stored at src, and the given sign.
+       \c sz is an overapproximation of the size of the number stored at \c src.
+    */
+    void set(mpz_cell& src, mpz & a, int sign, unsigned sz); 
+
+
 #else
     // GMP code
-    mpz_t     m_tmp, m_tmp2;
-    mpz_t     m_two32;
+    mutable mpz_t     m_tmp, m_tmp2;
+    mutable mpz_t     m_two32;
     mpz_t  *  m_arg[2];
-    mpz_t     m_uint64_max;
-    mpz_t     m_int64_max;
-    mpz_t     m_int64_min;
+    mutable mpz_t     m_uint64_max;
+    mutable mpz_t     m_int64_max;
+    mutable mpz_t     m_int64_min;
 
-    mpz_t * allocate() {
-        mpz_t * cell = reinterpret_cast<mpz_t*>(m_allocator.allocate(sizeof(mpz_t)));
+    mpz_t * allocate() {        
+        mpz_t * cell;
+#ifdef SINGLE_THREAD
+        cell = reinterpret_cast<mpz_t*>(m_allocator.allocate(sizeof(mpz_t)));        
+#else
+        if (SYNCH) {
+            cell = reinterpret_cast<mpz_t*>(memory::allocate(sizeof(mpz_t)));
+        }
+        else {
+            cell = reinterpret_cast<mpz_t*>(m_allocator.allocate(sizeof(mpz_t)));        
+        }
+#endif
         mpz_init(*cell);
         return cell;
     }
 
-    void deallocate(mpz_t * ptr) { mpz_clear(*ptr); m_allocator.deallocate(sizeof(mpz_t), ptr); }
+    void deallocate(bool is_heap, mpz_t * ptr) { 
+        mpz_clear(*ptr); 
+        if (is_heap) {
+#ifdef SINGLE_THREAD
+            m_allocator.deallocate(sizeof(mpz_t), ptr); 
+#else
+            if (SYNCH) {
+                memory::deallocate(ptr);
+            }
+            else {
+                m_allocator.deallocate(sizeof(mpz_t), ptr); 
+            }
 #endif
+        }
+    }
+
+    void clear(mpz& n) { if (n.m_ptr) { mpz_clear(*n.m_ptr); }}
+#endif
+
+    void deallocate(mpz& n) {
+        if (n.m_ptr) {
+            deallocate(n.m_owner == mpz_self, n.m_ptr);
+            n.m_ptr = nullptr;
+            n.m_kind = mpz_small;
+        }
+    }
+
     mpz                     m_two64;
 
-    /**
-       \brief Set \c a with the value stored at m_tmp[IDX], and the given sign.
-       \c sz is an overapproximation of the size of the number stored at \c tmp.
-    */
-    template<int IDX>
-    void set(mpz & a, int sign, unsigned sz);
 
-    static int64_t i64(mpz const & a) { return static_cast<int64_t>(a.m_val); }
+    static int64_t i64(mpz const & a) { return static_cast<int64_t>(a.value()); }
 
     void set_big_i64(mpz & c, int64_t v);
 
     void set_i64(mpz & c, int64_t v) {
         if (v >= INT_MIN && v <= INT_MAX) {
-            del(c);
-            c.m_val = static_cast<int>(v); 
+            c.set(static_cast<int>(v));             
         }
         else {
-            MPZ_BEGIN_CRITICAL();
             set_big_i64(c, v);
-            MPZ_END_CRITICAL();
         }
     }
 
     void set_big_ui64(mpz & c, uint64_t v);
 
+
 #ifndef _MP_GMP
+
     static unsigned capacity(mpz const & c) { return c.m_ptr->m_capacity; }
 
     static unsigned size(mpz const & c) { return c.m_ptr->m_size; }
@@ -241,51 +302,66 @@ class mpz_manager {
             return ((static_cast<uint64_t>(digits(a)[1]) << 32) | (static_cast<uint64_t>(digits(a)[0])));
     }
 
-    template<int IDX>
-    void get_sign_cell(mpz const & a, int & sign, mpz_cell * & cell) {
+    class sign_cell {
+        static const unsigned capacity = 2;
+        unsigned char m_bytes[sizeof(mpz_cell) + sizeof(digit_t) * capacity];
+        mpz m_local;
+        mpz const& m_a;
+        int m_sign;
+        mpz_cell* m_cell;
+    public:
+        sign_cell(mpz_manager& m, mpz const& a);
+        int             sign() { return m_sign; }
+        mpz_cell const* cell() { return m_cell; }
+    };
+
+    void get_sign_cell(mpz const & a, int & sign, mpz_cell * & cell, mpz_cell* reserve) {
         if (is_small(a)) {
-            if (a.m_val == INT_MIN) {
+            if (a.value() == INT_MIN) {
                 sign = -1;
                 cell = m_int_min.m_ptr;
             }
             else {
-                cell = m_arg[IDX];
-                SASSERT(cell->m_size == 1);
-                if (a.m_val < 0) {
+                cell = reserve;
+                cell->m_size = 1;
+                if (a.value() < 0) {
                     sign = -1;
-                    cell->m_digits[0] = -a.m_val;
+                    cell->m_digits[0] = -a.value();
                 }
                 else {
                     sign = 1;
-                    cell->m_digits[0] = a.m_val;
+                    cell->m_digits[0] = a.value();
                 }
             }
         }
         else {
-            sign = a.m_val;
+            sign = a.sign();
             cell = a.m_ptr;
         }
     }
+
 #else
     // GMP code
 
-    template<int IDX>
-    void get_arg(mpz const & a, mpz_t * & result) {
-        if (is_small(a)) {
-            result = m_arg[IDX];
-            mpz_set_si(*result, a.m_val);
-        }
-        else {
-            result = a.m_ptr;
-        }
-    }
+    class ensure_mpz_t {
+        mpz_t m_local;
+        mpz_t* m_result;
+    public:
+        ensure_mpz_t(mpz const& a);
+        ~ensure_mpz_t();
+        mpz_t& operator()() { return *m_result; }
+    };
     
     void mk_big(mpz & a) {
-        if (a.m_ptr == 0) {
+        if (a.m_ptr == nullptr) {
             a.m_val = 0;
             a.m_ptr = allocate();
+            a.m_owner = mpz_self;
         }
+        a.m_kind = mpz_large;
     }
+
+
 #endif 
 
 #ifndef _MP_GMP
@@ -333,245 +409,51 @@ public:
 
     ~mpz_manager();
 
-    static bool is_small(mpz const & a) { return a.m_ptr == nullptr; }
+    static bool is_small(mpz const & a) { return a.is_small(); }
 
     static mpz mk_z(int val) { return mpz(val); }
     
-    void del(mpz & a) { 
-        if (a.m_ptr != nullptr) {
-            MPZ_BEGIN_CRITICAL();
-            deallocate(a.m_ptr); 
-            MPZ_END_CRITICAL();
-            a.m_ptr = nullptr;
-        } 
-    }
-    
-    void add(mpz const & a, mpz const & b, mpz & c) {
-        STRACE("mpz", tout << "[mpz] " << to_string(a) << " + " << to_string(b) << " == ";); 
-        if (is_small(a) && is_small(b)) {
-            set_i64(c, i64(a) + i64(b));
-        }
-        else {
-            MPZ_BEGIN_CRITICAL();
-            big_add(a, b, c);
-            MPZ_END_CRITICAL();
-        }
-        STRACE("mpz", tout << to_string(c) << "\n";);
-    }
+    void del(mpz & a) { del(this, a); }
 
-    void sub(mpz const & a, mpz const & b, mpz & c) {
-        STRACE("mpz", tout << "[mpz] " << to_string(a) << " - " << to_string(b) << " == ";); 
-        if (is_small(a) && is_small(b)) {
-            set_i64(c, i64(a) - i64(b));
-        }
-        else {
-            MPZ_BEGIN_CRITICAL();
-            big_sub(a, b, c);
-            MPZ_END_CRITICAL();
-        }
-        STRACE("mpz", tout << to_string(c) << "\n";);
-    }
+    static void del(mpz_manager* m, mpz & a);
+    
+    void add(mpz const & a, mpz const & b, mpz & c);
+
+    void sub(mpz const & a, mpz const & b, mpz & c);
     
     void inc(mpz & a) { add(a, mpz(1), a); }
 
     void dec(mpz & a) { add(a, mpz(-1), a); }
 
-    void mul(mpz const & a, mpz const & b, mpz & c) {
-        STRACE("mpz", tout << "[mpz] " << to_string(a) << " * " << to_string(b) << " == ";); 
-        if (is_small(a) && is_small(b)) {
-            set_i64(c, i64(a) * i64(b));
-        }
-        else {
-            MPZ_BEGIN_CRITICAL();
-            big_mul(a, b, c);
-            MPZ_END_CRITICAL();
-        }
-        STRACE("mpz", tout << to_string(c) << "\n";);
-    }
+    void mul(mpz const & a, mpz const & b, mpz & c);
 
     // d <- a + b*c
-    void addmul(mpz const & a, mpz const & b, mpz const & c, mpz & d) {
-        if (is_one(b)) {
-            add(a, c, d);
-        }
-        else if (is_minus_one(b)) {
-            sub(a, c, d);
-        }
-        else {
-            mpz tmp;
-            mul(b,c,tmp);
-            add(a,tmp,d);
-            del(tmp);
-        }
-    }
-
+    void addmul(mpz const & a, mpz const & b, mpz const & c, mpz & d);
 
     // d <- a - b*c
-    void submul(mpz const & a, mpz const & b, mpz const & c, mpz & d) {
-        if (is_one(b)) {
-            sub(a, c, d);
-        }
-        else if (is_minus_one(b)) {
-            add(a, c, d);
-        }
-        else {
-            mpz tmp;
-            mul(b,c,tmp);
-            sub(a,tmp,d);
-            del(tmp);
-        }
-    }
+    void submul(mpz const & a, mpz const & b, mpz const & c, mpz & d);
 
+    void machine_div_rem(mpz const & a, mpz const & b, mpz & q, mpz & r);
 
-    void machine_div_rem(mpz const & a, mpz const & b, mpz & q, mpz & r) {
-        STRACE("mpz", tout << "[mpz-ext] divrem(" << to_string(a) << ",  " << to_string(b) << ") == ";); 
-        if (is_small(a) && is_small(b)) {
-            int64_t _a = i64(a);
-            int64_t _b = i64(b);
-            set_i64(q, _a / _b);
-            set_i64(r, _a % _b);
-        }
-        else {
-            MPZ_BEGIN_CRITICAL();
-            big_div_rem(a, b, q, r);
-            MPZ_END_CRITICAL();
-        }
-        STRACE("mpz", tout << "(" << to_string(q) << ", " << to_string(r) << ")\n";);
-    }
+    void machine_div(mpz const & a, mpz const & b, mpz & c);
 
-    void machine_div(mpz const & a, mpz const & b, mpz & c) {
-        STRACE("mpz", tout << "[mpz-ext] machine-div(" << to_string(a) << ",  " << to_string(b) << ") == ";); 
-        if (is_small(a) && is_small(b)) {
-            set_i64(c, i64(a) / i64(b));
-        }
-        else {
-            MPZ_BEGIN_CRITICAL();
-            big_div(a, b, c);
-            MPZ_END_CRITICAL();
-        }
-        STRACE("mpz", tout << to_string(c) << "\n";);
-    }
+    void rem(mpz const & a, mpz const & b, mpz & c);
 
-    void rem(mpz const & a, mpz const & b, mpz & c) {
-        STRACE("mpz", tout << "[mpz-ext] rem(" << to_string(a) << ",  " << to_string(b) << ") == ";); 
-        if (is_small(a) && is_small(b)) {
-            set_i64(c, i64(a) % i64(b));
-        }
-        else {
-            MPZ_BEGIN_CRITICAL();
-            big_rem(a, b, c);
-            MPZ_END_CRITICAL();
-        }
-        STRACE("mpz", tout << to_string(c) << "\n";);
-    }
+    void div_gcd(mpz const & a, mpz const & b, mpz & c);
 
-    void div(mpz const & a, mpz const & b, mpz & c) {
-        STRACE("mpz", tout << "[mpz-ext] div(" << to_string(a) << ",  " << to_string(b) << ") == ";); 
-        if (is_neg(a)) {
-            mpz tmp;
-            machine_div_rem(a, b, c, tmp);
-            if (!is_zero(tmp)) {
-                if (is_neg(b))
-                    add(c, mk_z(1), c);
-                else
-                    sub(c, mk_z(1), c);
-            }
-            del(tmp);
-        }
-        else {
-            machine_div(a, b, c);
-        }
-        STRACE("mpz", tout << to_string(c) << "\n";);
-    }
+    void div(mpz const & a, mpz const & b, mpz & c);
 
-    void mod(mpz const & a, mpz const & b, mpz & c) {
-        STRACE("mpz", tout << "[mpz-ext] mod(" << to_string(a) << ",  " << to_string(b) << ") == ";); 
-        rem(a, b, c);
-        if (is_neg(c)) {
-            if (is_pos(b))
-                add(c, b, c);
-            else
-                sub(c, b, c);
-        }
-        STRACE("mpz", tout << to_string(c) << "\n";);
-    }
+    void mod(mpz const & a, mpz const & b, mpz & c);
 
-    void neg(mpz & a) {
-        STRACE("mpz", tout << "[mpz] 0 - " << to_string(a) << " == ";); 
-        if (is_small(a) && a.m_val == INT_MIN) {
-            // neg(INT_MIN) is not a small int
-            MPZ_BEGIN_CRITICAL();
-            set_big_i64(a, - static_cast<long long>(INT_MIN)); 
-            MPZ_END_CRITICAL();
-            return;
-        }
-#ifndef _MP_GMP
-        a.m_val = -a.m_val;
-#else
-        if (is_small(a)) {
-            a.m_val = -a.m_val;
-        }
-        else {
-            mpz_neg(*a.m_ptr, *a.m_ptr);
-        }
-#endif
-        STRACE("mpz", tout << to_string(a) << "\n";); 
-    }
+    void neg(mpz & a);
 
-    void abs(mpz & a) {
-        if (is_small(a)) {
-            if (a.m_val < 0) {
-                if (a.m_val == INT_MIN) {
-                    // abs(INT_MIN) is not a small int
-                    MPZ_BEGIN_CRITICAL();
-                    set_big_i64(a, - static_cast<long long>(INT_MIN)); 
-                    MPZ_END_CRITICAL();
-                }
-                else
-                    a.m_val = -a.m_val;
-            }
-        }
-        else {
-#ifndef _MP_GMP
-            a.m_val = 1;
-#else
-            mpz_abs(*a.m_ptr, *a.m_ptr);
-#endif
-        }
-    }
+    void abs(mpz & a);
 
-    static bool is_pos(mpz const & a) { 
-#ifndef _MP_GMP
-        return a.m_val > 0; 
-#else
-        if (is_small(a))
-            return a.m_val > 0;
-        else
-            return mpz_sgn(*a.m_ptr) > 0;
-#endif
-    }
+    static bool is_pos(mpz const & a) { return sign(a) > 0; }
 
-    static bool is_neg(mpz const & a) { 
-#ifndef _MP_GMP
-        return a.m_val < 0; 
-#else
-        if (is_small(a))
-            return a.m_val < 0;
-        else
-            return mpz_sgn(*a.m_ptr) < 0;
-#endif
-    }
+    static bool is_neg(mpz const & a) { return sign(a) < 0; }
     
-    static bool is_zero(mpz const & a) { 
-#ifndef _MP_GMP
-        return a.m_val == 0; 
-#else
-        if (is_small(a))
-            return a.m_val == 0;
-        else
-            return mpz_sgn(*a.m_ptr) == 0;
-#endif
-    }
+    static bool is_zero(mpz const & a) { return sign(a) == 0; }
 
     static int sign(mpz const & a) {
 #ifndef _MP_GMP
@@ -590,19 +472,16 @@ public:
 
     bool eq(mpz const & a, mpz const & b) {
         if (is_small(a) && is_small(b)) {
-            return a.m_val == b.m_val;
+            return a.value() == b.value();
         }
         else {
-            MPZ_BEGIN_CRITICAL();
-            bool res = big_compare(a, b) == 0;
-            MPZ_END_CRITICAL();
-            return res;
+            return big_compare(a, b) == 0;
         }
     }
 
     bool lt(mpz const& a, int b) {
         if (is_small(a)) {
-            return a.m_val < b;
+            return a.value() < b;
         }
         else {
             return lt(a, mpz(b));
@@ -611,13 +490,10 @@ public:
 
     bool lt(mpz const & a, mpz const & b) {
         if (is_small(a) && is_small(b)) {
-            return a.m_val < b.m_val;
+            return a.value() < b.value();
         }
         else {
-            MPZ_BEGIN_CRITICAL();
-            bool res = big_compare(a, b) < 0;
-            MPZ_END_CRITICAL();
-            return res;
+            return big_compare(a, b) < 0;
         }
     }
 
@@ -661,25 +537,15 @@ public:
 
     void set(mpz & target, mpz const & source) {
         if (is_small(source)) {
-            del(target);
-            target.m_val = source.m_val;
+            target.set(source.value());
         }
         else {
-            MPZ_BEGIN_CRITICAL();
             big_set(target, source);
-            MPZ_END_CRITICAL();
         }
-    }
-
-    void set(mpz & target, mpz && source) {
-        del(target);
-        target.m_val = source.m_val;
-        std::swap(target.m_ptr, source.m_ptr);
     }
 
     void set(mpz & a, int val) {
-        del(a);
-        a.m_val = val;
+        a.set(val);
     }
 
     void set(mpz & a, unsigned val) {
@@ -697,17 +563,14 @@ public:
 
     void set(mpz & a, uint64_t val) {
         if (val < INT_MAX) {
-            del(a);
-            a.m_val = static_cast<int>(val);
+            a.set(static_cast<int>(val));
         }
         else {
-            MPZ_BEGIN_CRITICAL();
             set_big_ui64(a, val);
-            MPZ_END_CRITICAL();
         }
     }
 
-    void set(mpz & target, unsigned sz, digit_t const * digits);
+    void set_digits(mpz & target, unsigned sz, digit_t const * digits);
 
     mpz dup(const mpz & source) {
         mpz temp;
@@ -715,14 +578,11 @@ public:
         return temp;
     }
 
-    void reset(mpz & a) {
-        del(a);
-        a.m_val = 0;
-    }
+    // deallocates any memory.
+    void reset(mpz & a);
 
-    void swap(mpz & a, mpz & b) {
-        std::swap(a.m_val, b.m_val);
-        std::swap(a.m_ptr, b.m_ptr);
+    void swap(mpz & a, mpz & b) noexcept {
+        a.swap(b);
     }
 
     bool is_uint64(mpz const & a) const;
@@ -753,24 +613,36 @@ public:
     */
     void display_smt2(std::ostream & out, mpz const & a, bool decimal) const;
 
+    /**
+       \brief Displays the num_bits least significant bits of a mpz number in hexadecimal format.
+       num_bits must be divisible by 4.
+    */
+    void display_hex(std::ostream & out, mpz const & a, unsigned num_bits) const;
+
+    /**
+       \brief Displays the num_bits least significant bits of a mpz number in binary format.
+    */
+    void display_bin(std::ostream & out, mpz const & a, unsigned num_bits) const;
+
+
     static unsigned hash(mpz const & a);
 
     static bool is_one(mpz const & a) {
 #ifndef _MP_GMP
-        return is_small(a) && a.m_val == 1;
+        return is_small(a) && a.value() == 1;
 #else
         if (is_small(a))
-            return a.m_val == 1;
+            return a.value() == 1;
         return mpz_cmp_si(*a.m_ptr, 1) == 0;
 #endif
     }
 
     static bool is_minus_one(mpz const & a) {
 #ifndef _MP_GMP
-        return is_small(a) && a.m_val == -1;
+        return is_small(a) && a.value() == -1;
 #else
         if (is_small(a))
-            return a.m_val == -1;
+            return a.value() == -1;
         return mpz_cmp_si(*a.m_ptr, -1) == 0;
 #endif
     }
@@ -825,6 +697,13 @@ public:
        \remark Return 0 if a is not positive.
     */
     unsigned prev_power_of_two(mpz const & a) { return log2(a); }
+
+    /**
+       \brief Return the smallest k s.t. a <= 2^k.
+
+       \remark Return 0 if a is not positive.
+    */
+    unsigned next_power_of_two(mpz const & a);
     
     /**
        \brief Return true if a^{1/n} is an integer, and store the result in a.
@@ -838,7 +717,7 @@ public:
 
     bool is_even(mpz const & a) {
         if (is_small(a))
-            return !(a.m_val & 0x1);
+            return !(a.value() & 0x1);
 #ifndef _MP_GMP
         return !(0x1 & digits(a)[0]);
 #else
@@ -850,14 +729,18 @@ public:
     
     // Store the digits of n into digits, and return the sign.
     bool decompose(mpz const & n, svector<digit_t> & digits);
+
+    bool get_bit(mpz const& a, unsigned bit);
+
 };
 
+#ifndef SINGLE_THREAD
 typedef mpz_manager<true> synch_mpz_manager;
+#else
+typedef mpz_manager<false> synch_mpz_manager;
+#endif
 typedef mpz_manager<false> unsynch_mpz_manager;
 
 typedef _scoped_numeral<unsynch_mpz_manager> scoped_mpz;
 typedef _scoped_numeral<synch_mpz_manager> scoped_synch_mpz;
 typedef _scoped_numeral_vector<unsynch_mpz_manager> scoped_mpz_vector;
-
-#endif /* MPZ_H_ */
-

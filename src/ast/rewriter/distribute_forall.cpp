@@ -92,7 +92,7 @@ void distribute_forall::reduce1_app(app * a) {
     }
 
     if (reduced) {
-        na = m_manager.mk_app(a->get_decl(), num_args, m_new_args.c_ptr());
+        na = m_manager.mk_app(a->get_decl(), num_args, m_new_args.data());
     }
 
     cache_result(a, na);
@@ -100,7 +100,7 @@ void distribute_forall::reduce1_app(app * a) {
 
 void distribute_forall::reduce1_quantifier(quantifier * q) {
     // This transformation is applied after skolemization/quantifier elimination. So, all quantifiers are universal.
-    SASSERT(q->is_forall());
+    SASSERT(q->get_kind() == forall_k);
 
     // This transformation is applied after basic pre-processing steps.
     // So, we can assume that
@@ -126,14 +126,12 @@ void distribute_forall::reduce1_quantifier(quantifier * q) {
             br.mk_not(arg, not_arg);
             quantifier_ref tmp_q(m_manager);
             tmp_q = m_manager.update_quantifier(q, not_arg);
-            expr_ref new_q(m_manager);
-            elim_unused_vars(m_manager, tmp_q, params_ref(), new_q);
-            new_args.push_back(new_q);
+            new_args.push_back(elim_unused_vars(m_manager, tmp_q, params_ref()));
         }
         expr_ref result(m_manager);
         // m_bsimp.mk_and actually constructs a (not (or ...)) formula,
         // it will also apply basic simplifications.
-        br.mk_and(new_args.size(), new_args.c_ptr(), result);
+        br.mk_and(new_args.size(), new_args.data(), result);
         cache_result(q, result);
     }
     else {
@@ -157,7 +155,7 @@ void distribute_forall::operator()(expr * f, expr_ref & result) {
 
     result = get_cached(f);
     SASSERT(result!=0);
-    TRACE("distribute_forall", tout << mk_ll_pp(f, m_manager) << "======>\n"
+    TRACE(distribute_forall, tout << mk_ll_pp(f, m_manager) << "======>\n"
           << mk_ll_pp(result, m_manager););
 }
 

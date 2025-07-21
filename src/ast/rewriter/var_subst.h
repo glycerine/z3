@@ -16,8 +16,7 @@ Author:
 Notes:
 
 --*/
-#ifndef VAR_SUBST_H_
-#define VAR_SUBST_H_
+#pragma once
 
 #include "ast/rewriter/rewriter.h"
 #include "ast/used_vars.h"
@@ -48,7 +47,12 @@ public:
 
        Otherwise, (VAR 0) is stored in the first position, (VAR 1) in the second, and so on.
     */
-    void operator()(expr * n, unsigned num_args, expr * const * args, expr_ref & result);
+    expr_ref operator()(expr * n, unsigned num_args, expr * const * args);
+    inline expr_ref operator()(expr* n, expr* arg) { return (*this)(n, 1, &arg); }
+    inline expr_ref operator()(expr * n, expr_ref_vector const& args) { return (*this)(n, args.size(), args.data()); }
+    inline expr_ref operator()(expr * n, var_ref_vector const& args) { return (*this)(n, args.size(), (expr*const*)args.data()); }
+    inline expr_ref operator()(expr * n, app_ref_vector const& args) { return (*this)(n, args.size(), (expr*const*)args.data()); }
+    inline expr_ref operator()(expr * n, ptr_vector<expr> const& args) { return (*this)(n, args.size(), args.data()); }
     void reset() { m_reducer.reset(); }
 };
 
@@ -63,10 +67,10 @@ class unused_vars_eliminator {
     bool          m_ignore_patterns_on_ground_qbody;
 public:
     unused_vars_eliminator(ast_manager & m, params_ref const & params);
-    void operator()(quantifier* q, expr_ref& r);
+    expr_ref operator()(quantifier* q);
 };
 
-void elim_unused_vars(ast_manager & m, quantifier * q, params_ref const & params, expr_ref & r);
+expr_ref elim_unused_vars(ast_manager & m, quantifier * q, params_ref const & params);
 
 /**
    \brief Instantiate quantifier q using the given exprs.
@@ -77,7 +81,7 @@ void elim_unused_vars(ast_manager & m, quantifier * q, params_ref const & params
    ...
    (VAR (q->get_num_decls() - 1)) is stored in the first position of the array.
 */
-void instantiate(ast_manager & m, quantifier * q, expr * const * exprs, expr_ref & result);
+expr_ref instantiate(ast_manager & m, quantifier * q, expr * const * exprs);
 
 /**
    \brief Enumerate set of free variables in expression.
@@ -90,6 +94,8 @@ class expr_free_vars {
     ptr_vector<sort> m_sorts;
     ptr_vector<expr> m_todo;
 public:
+    expr_free_vars() = default;
+    expr_free_vars(expr* e) { (*this)(e); }
     void reset();
     void operator()(expr* e);
     void accumulate(expr* e);
@@ -99,9 +105,8 @@ public:
     bool contains(unsigned idx) const { return idx < m_sorts.size() && m_sorts[idx] != 0; }
     void set_default_sort(sort* s);
     void reverse() { m_sorts.reverse(); }
-    sort*const* c_ptr() const { return m_sorts.c_ptr(); }
+    sort*const* data() const { return m_sorts.data(); }
 };
 
-#endif
 
 

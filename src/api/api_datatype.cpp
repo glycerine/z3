@@ -48,7 +48,7 @@ extern "C" {
             acc.push_back(mk_accessor_decl(m, to_symbol(field_names[i]), type_ref(to_sort(field_sorts[i]))));
         }
 
-        constructor_decl* constrs[1] = { mk_constructor_decl(to_symbol(name), recognizer, acc.size(), acc.c_ptr()) };
+        constructor_decl* constrs[1] = { mk_constructor_decl(to_symbol(name), recognizer, acc.size(), acc.data()) };
 
         {
             datatype_decl * dt = mk_datatype_decl(dt_util, to_symbol(name), 0, nullptr, 1, constrs);
@@ -56,7 +56,7 @@ extern "C" {
             del_datatype_decl(dt);
 
             if (!is_ok) {
-                SET_ERROR_CODE(Z3_INVALID_ARG);
+                SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
                 RETURN_Z3(nullptr);
             }
         }
@@ -102,6 +102,13 @@ extern "C" {
         sort* e;
 
         ptr_vector<constructor_decl> constrs;
+        symbol sname = to_symbol(name);
+
+        if (mk_c(c)->get_dt_plugin()->is_declared(sname)) {
+            SET_ERROR_CODE(Z3_INVALID_ARG, "enumeration sort name is already declared");
+            RETURN_Z3(nullptr);
+        }
+
         for (unsigned i = 0; i < n; ++i) {
             symbol e_name(to_symbol(enum_names[i]));
             std::string recognizer_s("is_");
@@ -112,13 +119,14 @@ extern "C" {
         }
 
 
+
         {
-            datatype_decl * dt = mk_datatype_decl(dt_util, to_symbol(name), 0, nullptr, n, constrs.c_ptr());
+            datatype_decl * dt = mk_datatype_decl(dt_util, sname, 0, nullptr, n, constrs.data());
             bool is_ok = mk_c(c)->get_dt_plugin()->mk_datatypes(1, &dt, 0, nullptr, sorts);
             del_datatype_decl(dt);
 
             if (!is_ok) {
-                SET_ERROR_CODE(Z3_INVALID_ARG);
+                SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
                 RETURN_Z3(nullptr);
             }
         }
@@ -160,69 +168,40 @@ extern "C" {
         LOG_Z3_mk_list_sort(c, name, elem_sort, nil_decl, is_nil_decl, cons_decl, is_cons_decl, head_decl, tail_decl);
         RESET_ERROR_CODE();
         ast_manager& m = mk_c(c)->m();
+        func_decl_ref nil(m), is_nil(m), cons(m), is_cons(m), head(m), tail(m);        
         datatype_util& dt_util = mk_c(c)->dtutil();
         mk_c(c)->reset_last_result();
-        datatype_util data_util(m);
-        accessor_decl* head_tail[2] = {
-            mk_accessor_decl(m, symbol("head"), type_ref(to_sort(elem_sort))),
-            mk_accessor_decl(m, symbol("tail"), type_ref(0))
-        };
-        constructor_decl* constrs[2] = {
-            mk_constructor_decl(symbol("nil"), symbol("is_nil"), 0, nullptr),
-            // Leo: SMT 2.0 document uses 'insert' instead of cons
-            mk_constructor_decl(symbol("cons"), symbol("is_cons"), 2, head_tail)
-        };
-
-        sort_ref_vector sorts(m);
-        {
-            datatype_decl * decl = mk_datatype_decl(dt_util, to_symbol(name), 0, nullptr, 2, constrs);
-            bool is_ok = mk_c(c)->get_dt_plugin()->mk_datatypes(1, &decl, 0, nullptr, sorts);
-            del_datatype_decl(decl);
-
-            if (!is_ok) {
-                SET_ERROR_CODE(Z3_INVALID_ARG);
-                RETURN_Z3(nullptr);
-            }
+        sort_ref s = dt_util.mk_list_datatype(to_sort(elem_sort), to_symbol(name), cons, is_cons, head, tail, nil, is_nil);
+        
+        if (!s) {
+            SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
+            RETURN_Z3(nullptr);
         }
-        sort * s = sorts.get(0);
 
         mk_c(c)->save_multiple_ast_trail(s);
-        ptr_vector<func_decl> const& cnstrs = *data_util.get_datatype_constructors(s);
-        SASSERT(cnstrs.size() == 2);
-        func_decl* f;
         if (nil_decl) {
-            f = cnstrs[0];
-            mk_c(c)->save_multiple_ast_trail(f);
-            *nil_decl = of_func_decl(f);
+            mk_c(c)->save_multiple_ast_trail(nil);
+            *nil_decl = of_func_decl(nil);
         }
         if (is_nil_decl) {
-            f = data_util.get_constructor_is(cnstrs[0]);
-            mk_c(c)->save_multiple_ast_trail(f);
-            *is_nil_decl = of_func_decl(f);
+            mk_c(c)->save_multiple_ast_trail(is_nil);
+            *is_nil_decl = of_func_decl(is_nil);
         }
         if (cons_decl) {
-            f = cnstrs[1];
-            mk_c(c)->save_multiple_ast_trail(f);
-            *cons_decl = of_func_decl(f);
+            mk_c(c)->save_multiple_ast_trail(cons);
+            *cons_decl = of_func_decl(cons);
         }
         if (is_cons_decl) {
-            f = data_util.get_constructor_is(cnstrs[1]);
-            mk_c(c)->save_multiple_ast_trail(f);
-            *is_cons_decl = of_func_decl(f);
+            mk_c(c)->save_multiple_ast_trail(is_cons);
+            *is_cons_decl = of_func_decl(is_cons);
         }
         if (head_decl) {
-            ptr_vector<func_decl> const& acc = *data_util.get_constructor_accessors(cnstrs[1]);
-            SASSERT(acc.size() == 2);
-            f = (acc)[0];
-            mk_c(c)->save_multiple_ast_trail(f);
-            *head_decl = of_func_decl(f);
+            mk_c(c)->save_multiple_ast_trail(head);
+            *head_decl = of_func_decl(head);
         }
         if (tail_decl) {
-            ptr_vector<func_decl> const& acc = *data_util.get_constructor_accessors(cnstrs[1]);
-            SASSERT(acc.size() == 2);
-            f = (acc)[1];
-            mk_c(c)->save_multiple_ast_trail(f);
-            *tail_decl = of_func_decl(f);
+            mk_c(c)->save_multiple_ast_trail(tail);
+            *tail_decl = of_func_decl(tail);
         }
         RETURN_Z3_mk_list_sort(of_sort(s));
         Z3_CATCH_RETURN(nullptr);
@@ -262,6 +241,20 @@ extern "C" {
         Z3_CATCH_RETURN(nullptr);
     }
 
+    unsigned Z3_API Z3_constructor_num_fields(Z3_context c, Z3_constructor constr) {
+        Z3_TRY;
+        LOG_Z3_constructor_num_fields(c, constr);
+        RESET_ERROR_CODE();
+        mk_c(c)->reset_last_result();
+        if (!constr) {
+            SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
+            return 0;
+        }
+        constructor* c = reinterpret_cast<constructor*>(constr);
+        return c->m_field_names.size();
+        Z3_CATCH_RETURN(0);
+    }
+
 
     void Z3_API Z3_query_constructor(Z3_context c,
                                      Z3_constructor constr,
@@ -274,7 +267,7 @@ extern "C" {
         RESET_ERROR_CODE();
         mk_c(c)->reset_last_result();
         if (!constr) {
-            SET_ERROR_CODE(Z3_INVALID_ARG);
+            SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
             return;
         }
         ast_manager& m = mk_c(c)->m();
@@ -282,7 +275,7 @@ extern "C" {
         func_decl* f = reinterpret_cast<constructor*>(constr)->m_constructor.get();
 
         if (!f) {
-            SET_ERROR_CODE(Z3_INVALID_ARG);
+            SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
             return;
         }
         if (constructor_decl) {
@@ -331,9 +324,9 @@ extern "C" {
                     acc.push_back(mk_accessor_decl(m, cn->m_field_names[j], type_ref(cn->m_sort_refs[j])));
                 }
             }
-            constrs.push_back(mk_constructor_decl(cn->m_name, cn->m_tester, acc.size(), acc.c_ptr()));
+            constrs.push_back(mk_constructor_decl(cn->m_name, cn->m_tester, acc.size(), acc.data()));
         }
-        return mk_datatype_decl(dt_util, to_symbol(name), 0, nullptr, num_constructors, constrs.c_ptr());
+        return mk_datatype_decl(dt_util, to_symbol(name), 0, nullptr, num_constructors, constrs.data());
     }
 
     Z3_sort Z3_API Z3_mk_datatype(Z3_context c,
@@ -353,7 +346,7 @@ extern "C" {
             del_datatype_decl(data);
 
             if (!is_ok) {
-                SET_ERROR_CODE(Z3_INVALID_ARG);
+                SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
                 RETURN_Z3(nullptr);
             }
         }
@@ -394,6 +387,20 @@ extern "C" {
         Z3_CATCH;
     }
 
+    Z3_sort Z3_API Z3_mk_datatype_sort(Z3_context c, Z3_symbol name) {
+        Z3_TRY;
+        LOG_Z3_mk_datatype_sort(c, name);
+        RESET_ERROR_CODE();
+        ast_manager& m = mk_c(c)->m();
+        datatype_util adt_util(m);
+        parameter p(to_symbol(name));
+        sort * s = m.mk_sort(adt_util.get_family_id(), DATATYPE_SORT, 1, &p);
+        mk_c(c)->save_ast_trail(s);
+        RETURN_Z3(of_sort(s));
+        Z3_CATCH_RETURN(nullptr);
+    }
+
+
     void Z3_API Z3_mk_datatypes(Z3_context c,
                                 unsigned num_sorts,
                                 Z3_symbol const sort_names[],
@@ -409,14 +416,14 @@ extern "C" {
         ptr_vector<datatype_decl> datas;
         for (unsigned i = 0; i < num_sorts; ++i) {
             constructor_list* cl = reinterpret_cast<constructor_list*>(constructor_lists[i]);
-            datas.push_back(mk_datatype_decl(c, sort_names[i], cl->size(), reinterpret_cast<Z3_constructor*>(cl->c_ptr())));
+            datas.push_back(mk_datatype_decl(c, sort_names[i], cl->size(), reinterpret_cast<Z3_constructor*>(cl->data())));
         }
         sort_ref_vector _sorts(m);
-        bool ok = mk_c(c)->get_dt_plugin()->mk_datatypes(datas.size(), datas.c_ptr(), 0, nullptr, _sorts);
-        del_datatype_decls(datas.size(), datas.c_ptr());
+        bool ok = mk_c(c)->get_dt_plugin()->mk_datatypes(datas.size(), datas.data(), 0, nullptr, _sorts);
+        del_datatype_decls(datas.size(), datas.data());
 
         if (!ok) {
-            SET_ERROR_CODE(Z3_INVALID_ARG);
+            SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
             return;
         }
 
@@ -436,6 +443,16 @@ extern "C" {
         Z3_CATCH;
     }
 
+    bool Z3_API Z3_is_recursive_datatype_sort(Z3_context c, Z3_sort t) {
+        Z3_TRY;
+        LOG_Z3_is_recursive_datatype_sort(c, t);
+        RESET_ERROR_CODE();
+        sort * s = to_sort(t);
+        datatype_util& dt_util = mk_c(c)->dtutil();
+        return dt_util.is_datatype(s) && dt_util.is_recursive(s);
+        Z3_CATCH_RETURN(false);
+    }
+
     unsigned Z3_API Z3_get_datatype_sort_num_constructors(Z3_context c, Z3_sort t) {
         Z3_TRY;
         LOG_Z3_get_datatype_sort_num_constructors(c, t);
@@ -445,7 +462,7 @@ extern "C" {
         datatype_util& dt_util = mk_c(c)->dtutil();
 
         if (!dt_util.is_datatype(_t)) {
-            SET_ERROR_CODE(Z3_INVALID_ARG);
+            SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
             return 0;
         }
         return dt_util.get_datatype_constructors(_t)->size();
@@ -458,12 +475,12 @@ extern "C" {
         sort * _t = to_sort(t);
         datatype_util& dt_util = mk_c(c)->dtutil();
         if (!dt_util.is_datatype(_t)) {
-            SET_ERROR_CODE(Z3_INVALID_ARG);
+            SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
             return nullptr;
         }
         ptr_vector<func_decl> const & decls = *dt_util.get_datatype_constructors(_t);
         if (idx >= decls.size()) {
-            SET_ERROR_CODE(Z3_INVALID_ARG);
+            SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
             return nullptr;
         }
         func_decl* decl = (decls)[idx];
@@ -488,12 +505,12 @@ extern "C" {
         datatype_util& dt_util = mk_c(c)->dtutil();
 
         if (!dt_util.is_datatype(_t)) {
-            SET_ERROR_CODE(Z3_INVALID_ARG);
+            SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
             RETURN_Z3(nullptr);
         }
         ptr_vector<func_decl> const & decls = *dt_util.get_datatype_constructors(_t);
         if (idx >= decls.size()) {
-            SET_ERROR_CODE(Z3_INVALID_ARG);
+            SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
             RETURN_Z3(nullptr);
         }
         func_decl* decl = (decls)[idx];
@@ -511,23 +528,23 @@ extern "C" {
         datatype_util& dt_util = mk_c(c)->dtutil();
 
         if (!dt_util.is_datatype(_t)) {
-            SET_ERROR_CODE(Z3_INVALID_ARG);
+            SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
             RETURN_Z3(nullptr);
         }
         ptr_vector<func_decl> const & decls = *dt_util.get_datatype_constructors(_t);
         if (idx_c >= decls.size()) {
-            SET_ERROR_CODE(Z3_INVALID_ARG);
+            SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
             return nullptr;
         }
         func_decl* decl = (decls)[idx_c];
         if (decl->get_arity() <= idx_a) {
-            SET_ERROR_CODE(Z3_INVALID_ARG);
+            SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
             RETURN_Z3(nullptr);
         }
         ptr_vector<func_decl> const & accs = *dt_util.get_constructor_accessors(decl);
         SASSERT(accs.size() == decl->get_arity());
         if (accs.size() <= idx_a) {
-            SET_ERROR_CODE(Z3_INVALID_ARG);
+            SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
             RETURN_Z3(nullptr);
         }
         decl = (accs)[idx_a];
@@ -543,7 +560,7 @@ extern "C" {
         sort * tuple = to_sort(t);
         datatype_util& dt_util = mk_c(c)->dtutil();
         if (!dt_util.is_datatype(tuple) || dt_util.is_recursive(tuple) || dt_util.get_datatype_num_constructors(tuple) != 1) {
-            SET_ERROR_CODE(Z3_INVALID_ARG);
+            SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
             RETURN_Z3(nullptr);
         }
         Z3_func_decl r = get_datatype_sort_constructor_core(c, t, 0);
@@ -558,12 +575,12 @@ extern "C" {
         sort * tuple = to_sort(t);
         datatype_util& dt_util = mk_c(c)->dtutil();
         if (!dt_util.is_datatype(tuple) || dt_util.is_recursive(tuple) || dt_util.get_datatype_num_constructors(tuple) != 1) {
-            SET_ERROR_CODE(Z3_INVALID_ARG);
+            SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
             return 0;
         }
         ptr_vector<func_decl> const & decls = *dt_util.get_datatype_constructors(tuple);
         if (decls.size() != 1) {
-            SET_ERROR_CODE(Z3_INVALID_ARG);
+            SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
             return 0;
         }
         ptr_vector<func_decl> const & accs = *dt_util.get_constructor_accessors(decls[0]);
@@ -578,17 +595,17 @@ extern "C" {
         sort * tuple = to_sort(t);
         datatype_util& dt_util = mk_c(c)->dtutil();
         if (!dt_util.is_datatype(tuple) || dt_util.is_recursive(tuple) || dt_util.get_datatype_num_constructors(tuple) != 1) {
-            SET_ERROR_CODE(Z3_INVALID_ARG);
+            SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
             RETURN_Z3(nullptr);
         }
         ptr_vector<func_decl> const & decls = *dt_util.get_datatype_constructors(tuple);
         if (decls.size() != 1) {
-            SET_ERROR_CODE(Z3_INVALID_ARG);
+            SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
             RETURN_Z3(nullptr);
         }
         ptr_vector<func_decl> const & accs = *dt_util.get_constructor_accessors((decls)[0]);
         if (accs.size() <= i) {
-            SET_ERROR_CODE(Z3_IOB);
+            SET_ERROR_CODE(Z3_IOB, nullptr);
             RETURN_Z3(nullptr);
         }
         func_decl* acc = (accs)[i];
@@ -597,7 +614,7 @@ extern "C" {
         Z3_CATCH_RETURN(nullptr);
     }
 
-    Z3_ast Z3_datatype_update_field(
+    Z3_ast Z3_API Z3_datatype_update_field(
         Z3_context c,  Z3_func_decl f, Z3_ast t, Z3_ast v) {
         Z3_TRY;
         LOG_Z3_datatype_update_field(c, f, t, v);
@@ -607,9 +624,9 @@ extern "C" {
         expr* _t = to_expr(t);
         expr* _v = to_expr(v);
         expr* args[2] = { _t, _v };
-        sort* domain[2] = { m.get_sort(_t), m.get_sort(_v) };
+        sort* domain[2] = { _t->get_sort(), _v->get_sort() };
         parameter param(_f);
-        func_decl * d = m.mk_func_decl(mk_c(c)->get_array_fid(), OP_DT_UPDATE_FIELD, 1, &param, 2, domain);
+        func_decl * d = m.mk_func_decl(mk_c(c)->get_dt_fid(), OP_DT_UPDATE_FIELD, 1, &param, 2, domain);
         app* r = m.mk_app(d, 2, args);
         mk_c(c)->save_ast_trail(r);
         check_sorts(c, r);

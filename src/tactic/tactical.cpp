@@ -16,32 +16,29 @@ Author:
 Notes:
 
 --*/
-#include "tactic/tactical.h"
 #include "util/scoped_timer.h"
 #include "util/cancel_eh.h"
-#include "util/cooperate.h"
 #include "util/scoped_ptr_vector.h"
-#include "util/z3_omp.h"
+#include "tactic/tactical.h"
+#include "tactic/goal_proof_converter.h"
+#ifndef SINGLE_THREAD
+#include <thread>
+#endif
+#include <vector>
 
 class binary_tactical : public tactic {
 protected:
-    tactic *      m_t1;
-    tactic *      m_t2;
-
+    tactic_ref      m_t1;
+    tactic_ref      m_t2;
+    bool            m_clean = true;
     
 public:
+
     binary_tactical(tactic * t1, tactic * t2):
         m_t1(t1),
         m_t2(t2) {
         SASSERT(m_t1);
         SASSERT(m_t2);
-        m_t1->inc_ref();
-        m_t2->inc_ref();
-    }
-    
-    ~binary_tactical() override {
-        m_t1->dec_ref();
-        m_t2->dec_ref();
     }
     
     void updt_params(params_ref const & p) override {
@@ -59,14 +56,17 @@ public:
         m_t2->collect_statistics(st);
     }
 
-    void reset_statistics() override {
+    void reset_statistics() override { 
         m_t1->reset_statistics();
         m_t2->reset_statistics();
     }
         
     void cleanup() override {
+        if (m_clean)
+            return;
         m_t1->cleanup();
         m_t2->cleanup();
+        m_clean = true;
     }
     
     void reset() override {
@@ -104,116 +104,122 @@ struct false_pred {
 class and_then_tactical : public binary_tactical {
 public:
     and_then_tactical(tactic * t1, tactic * t2):binary_tactical(t1, t2) {}
-    ~and_then_tactical() override {}
 
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
+    char const* name() const override { return "and_then"; }
 
-        bool models_enabled = in->models_enabled();
+    void operator()(goal_ref const & in, goal_ref_buffer& result) override {
+        m_clean = false;
+
         bool proofs_enabled = in->proofs_enabled();
         bool cores_enabled  = in->unsat_core_enabled();
 
-        ast_manager & m = in->m();                                                                          
-        goal_ref_buffer      r1;
-        model_converter_ref mc1;                                                                           
-        proof_converter_ref pc1;                                                                           
-        expr_dependency_ref core1(m);                                                                      
-        result.reset();                                                                                     
-        mc   = nullptr;
-        pc   = nullptr;
-        core = nullptr;
-        m_t1->operator()(in, r1, mc1, pc1, core1);                                                            
-        SASSERT(!is_decided(r1) || (!pc1 && !core1)); // the pc and core of decided goals is 0
+        ast_manager & m = in->m();                                                                         
+        goal_ref_buffer r1;
+        m_t1->operator()(in, r1);
         unsigned r1_size = r1.size();                                                                       
-        SASSERT(r1_size > 0);                                                                               
+        SASSERT(r1_size > 0);  
         if (r1_size == 1) {                                                                                 
             if (r1[0]->is_decided()) {
-                result.push_back(r1[0]);    
-                if (models_enabled) mc = mc1;
-                return;                                                                                     
+                result.push_back(r1[0]);
+                return;
             }                                                                                               
             goal_ref r1_0 = r1[0];      
-            m_t2->operator()(r1_0, result, mc, pc, core);
-            if (models_enabled) mc = concat(mc1.get(), mc.get());
-            if (proofs_enabled) pc = concat(pc1.get(), pc.get()); 
-            if (cores_enabled) core = m.mk_join(core1.get(), core); 
+            m_t2->operator()(r1_0, result);
         }
         else {
-            if (cores_enabled) core = core1;
-            proof_converter_ref_buffer pc_buffer;                                                           
-            model_converter_ref_buffer mc_buffer;                                                           
-            sbuffer<unsigned>          sz_buffer;                                                           
-            goal_ref_buffer            r2;                                                                  
+            goal_ref_buffer r2;
             for (unsigned i = 0; i < r1_size; i++) {                                                        
-                goal_ref g = r1[i];                                                                         
-                r2.reset();                                                                                 
-                model_converter_ref mc2;                                                                   
-                proof_converter_ref pc2;                                                                   
-                expr_dependency_ref  core2(m);                                                              
-                m_t2->operator()(g, r2, mc2, pc2, core2);                                              
+                goal_ref g = r1[i];                                                                       
+                r2.reset();
+                m_t2->operator()(g, r2);
                 if (is_decided(r2)) {
                     SASSERT(r2.size() == 1);
                     if (is_decided_sat(r2)) {                                                          
-                        // found solution...                                                                
+                        // found solution...                                                           
+                        result.reset();
                         result.push_back(r2[0]);
-                        if (models_enabled) {
-                            // mc2 contains the actual model                                                    
-                            model_ref md;     
-                            md = alloc(model, m);
-                            apply(mc2, md, 0);
-                            apply(mc1, md, i);
-                            mc   = model2model_converter(md.get());                                             
-                        }
-                        SASSERT(!pc); SASSERT(!core);
-                        return;                                                                             
+                        return;
                     }                                                                                   
                     else {                                                                                  
                         SASSERT(is_decided_unsat(r2));                                                 
-                        // the proof and unsat core of a decided_unsat goal are stored in the node itself.
-                        // pc2 and core2 must be 0.
-                        SASSERT(!pc2);
-                        SASSERT(!core2);
-                        if (models_enabled) mc_buffer.push_back(nullptr);
-                        if (proofs_enabled) pc_buffer.push_back(proof2proof_converter(m, r2[0]->pr(0)));
-                        if (models_enabled || proofs_enabled) sz_buffer.push_back(0);
-                        if (cores_enabled) core = m.mk_join(core.get(), r2[0]->dep(0));
                     }                                                                         
                 }                                                                                       
                 else {                                                                                      
-                    result.append(r2.size(), r2.c_ptr());
-                    if (models_enabled) mc_buffer.push_back(mc2.get());
-                    if (proofs_enabled) pc_buffer.push_back(pc2.get());
-                    if (models_enabled || proofs_enabled) sz_buffer.push_back(r2.size()); 
-                    if (cores_enabled) core = m.mk_join(core.get(), core2.get());
+                    result.append(r2.size(), r2.data());
                 }                                                                                           
             }
-            
+                        
             if (result.empty()) {                                                                           
                 // all subgoals were shown to be unsat.                                                     
                 // create an decided_unsat goal with the proof
                 in->reset_all();
                 proof_ref pr(m);
-                if (proofs_enabled)
-                    apply(m, pc1, pc_buffer, pr);
-                SASSERT(cores_enabled || core == 0);
+                expr_dependency_ref core(m);
+                if (proofs_enabled) {
+                    apply(m, in->pc(), pr);
+                }
+                dependency_converter* dc = in->dc();
+                if (cores_enabled && dc) {
+                    core = (*dc)();
+                }
                 in->assert_expr(m.mk_false(), pr, core);
-                core = nullptr;
                 result.push_back(in.get());
-                SASSERT(!mc); SASSERT(!pc); SASSERT(!core);
-            }
-            else {
-                if (models_enabled) mc = concat(mc1.get(), mc_buffer.size(), mc_buffer.c_ptr(), sz_buffer.c_ptr());                 
-                if (proofs_enabled) pc = concat(pc1.get(), pc_buffer.size(), pc_buffer.c_ptr(), sz_buffer.c_ptr()); 
-                SASSERT(cores_enabled || core == 0);
             }
         }
     }
 
     tactic * translate(ast_manager & m) override {
         return translate_core<and_then_tactical>(m);
+    }
+
+    void register_on_clause(void* ctx, user_propagator::on_clause_eh_t& on_clause) override {
+        m_t2->register_on_clause(ctx, on_clause);
+    }
+
+    void user_propagate_init(
+        void* ctx,
+        user_propagator::push_eh_t& push_eh,
+        user_propagator::pop_eh_t& pop_eh,
+        user_propagator::fresh_eh_t& fresh_eh) override {
+        m_t2->user_propagate_init(ctx, push_eh, pop_eh, fresh_eh);
+    }
+
+    void user_propagate_register_fixed(user_propagator::fixed_eh_t& fixed_eh) override {
+        m_t2->user_propagate_register_fixed(fixed_eh);
+    }
+
+    void user_propagate_register_final(user_propagator::final_eh_t& final_eh) override {
+        m_t2->user_propagate_register_final(final_eh);
+    }
+
+    void user_propagate_register_eq(user_propagator::eq_eh_t& eq_eh) override {
+        m_t2->user_propagate_register_eq(eq_eh);
+    }
+
+    void user_propagate_register_diseq(user_propagator::eq_eh_t& diseq_eh) override {
+        m_t2->user_propagate_register_diseq(diseq_eh);
+    }
+
+    void user_propagate_register_expr(expr* e) override {
+        m_t1->user_propagate_register_expr(e);
+        m_t2->user_propagate_register_expr(e);
+    }
+
+    void user_propagate_clear() override {
+        m_t1->user_propagate_clear();
+        m_t2->user_propagate_clear();
+    }
+
+    void user_propagate_register_created(user_propagator::created_eh_t& created_eh) override {
+        m_t2->user_propagate_register_created(created_eh);
+    }
+
+    void user_propagate_register_decide(user_propagator::decide_eh_t& decide_eh) override {
+        m_t2->user_propagate_register_decide(decide_eh);
+    }
+
+    void user_propagate_initialize_value(expr* var, expr* value) override {
+        m_t2->user_propagate_initialize_value(var, value);
     }
 
 };
@@ -271,94 +277,58 @@ tactic * and_then(unsigned num, tactic * const * ts) {
 
 class nary_tactical : public tactic {
 protected:
-    ptr_vector<tactic> m_ts;
+    sref_vector<tactic> m_ts;
 
 public:
     nary_tactical(unsigned num, tactic * const * ts) {
         for (unsigned i = 0; i < num; i++) {
             SASSERT(ts[i]);
             m_ts.push_back(ts[i]);
-            ts[i]->inc_ref();
-        }
-    }
-
-    ~nary_tactical() override {
-        unsigned sz = m_ts.size();
-        for (unsigned i = 0; i < sz; i++) {
-            m_ts[i]->dec_ref();
         }
     }
 
     void updt_params(params_ref const & p) override {
-        TRACE("nary_tactical_updt_params", tout << "updt_params: " << p << "\n";);
-        ptr_vector<tactic>::iterator it  = m_ts.begin();
-        ptr_vector<tactic>::iterator end = m_ts.end();
-        for (; it != end; ++it)
-            (*it)->updt_params(p);
+        TRACE(nary_tactical_updt_params, tout << "updt_params: " << p << "\n";);
+        for (tactic* t : m_ts) t->updt_params(p);
     }
     
     void collect_param_descrs(param_descrs & r) override {
-        ptr_vector<tactic>::iterator it  = m_ts.begin();
-        ptr_vector<tactic>::iterator end = m_ts.end();
-        for (; it != end; ++it)
-            (*it)->collect_param_descrs(r);
+        for (tactic* t : m_ts) t->collect_param_descrs(r);
     }
     
     void collect_statistics(statistics & st) const override {
-        ptr_vector<tactic>::const_iterator it  = m_ts.begin();
-        ptr_vector<tactic>::const_iterator end = m_ts.end();
-        for (; it != end; ++it)
-            (*it)->collect_statistics(st);
+        for (tactic const* t : m_ts) t->collect_statistics(st);
     }
 
-    void reset_statistics() override {
-        ptr_vector<tactic>::const_iterator it  = m_ts.begin();
-        ptr_vector<tactic>::const_iterator end = m_ts.end();
-        for (; it != end; ++it)
-            (*it)->reset_statistics();
+    void reset_statistics() override { 
+        for (tactic* t : m_ts) t->reset_statistics();
     }
         
     void cleanup() override {
-        ptr_vector<tactic>::iterator it  = m_ts.begin();
-        ptr_vector<tactic>::iterator end = m_ts.end();
-        for (; it != end; ++it)
-            (*it)->cleanup();
+        for (tactic* t : m_ts) t->cleanup();
     }
     
     void reset() override {
-        ptr_vector<tactic>::iterator it  = m_ts.begin();
-        ptr_vector<tactic>::iterator end = m_ts.end();
-        for (; it != end; ++it)
-            (*it)->reset();
+        for (tactic* t : m_ts) t->reset();
     }
 
     void set_logic(symbol const & l) override {
-        ptr_vector<tactic>::iterator it  = m_ts.begin();
-        ptr_vector<tactic>::iterator end = m_ts.end();
-        for (; it != end; ++it)
-            (*it)->set_logic(l);
+        for (tactic* t : m_ts) t->set_logic(l);
     }
 
     void set_progress_callback(progress_callback * callback) override {
-        ptr_vector<tactic>::iterator it  = m_ts.begin();
-        ptr_vector<tactic>::iterator end = m_ts.end();
-        for (; it != end; ++it)
-            (*it)->set_progress_callback(callback);
+        for (tactic* t : m_ts) t->set_progress_callback(callback);
     }
 
 protected:
 
     template<typename T>
     tactic * translate_core(ast_manager & m) { 
-        ptr_buffer<tactic> new_ts;
-        ptr_vector<tactic>::iterator it  = m_ts.begin();
-        ptr_vector<tactic>::iterator end = m_ts.end();
-        for (; it != end; ++it) {
-            tactic * curr = *it;
-            tactic * new_curr = curr->translate(m);
-            new_ts.push_back(new_curr);
+        sref_vector<tactic> new_ts;
+        for (tactic* curr : m_ts) {
+            new_ts.push_back(curr->translate(m));
         }
-        return alloc(T, new_ts.size(), new_ts.c_ptr());
+        return alloc(T, new_ts.size(), new_ts.data());
     }
 
 };
@@ -367,33 +337,48 @@ class or_else_tactical : public nary_tactical {
 public:
     or_else_tactical(unsigned num, tactic * const * ts):nary_tactical(num, ts) { SASSERT(num > 0); }
 
-    ~or_else_tactical() override {}
+    char const* name() const override { return "or_else"; }
 
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
+    void operator()(goal_ref const & in, goal_ref_buffer& result) override {
         goal orig(*(in.get()));
         unsigned sz = m_ts.size();
         unsigned i;
         for (i = 0; i < sz; i++) {
             tactic * t = m_ts[i];
-            result.reset();
-            mc   = nullptr;
-            pc   = nullptr;
-            core = nullptr;
             SASSERT(sz > 0);
             if (i < sz - 1) {
                 try {
-                    t->operator()(in, result, mc, pc, core);
+                    t->operator()(in, result);
                     return;
                 }
                 catch (tactic_exception &) {
+                    result.reset();
+                }
+                catch (rewriter_exception&) {
+                    result.reset();
+                }
+                catch (z3_error & ex) {
+                    IF_VERBOSE(10, verbose_stream() << "z3 error: " << ex.error_code() << " in or-else\n");
+                    throw;
+                }
+                catch (z3_exception& ex) {
+                    IF_VERBOSE(10, verbose_stream() << ex.what() << " in or-else\n");
+                    throw;
+                }
+                catch (const std::exception &ex) {
+                    IF_VERBOSE(10, verbose_stream() << ex.what() << " in or-else\n");
+                    throw;
+                }
+                catch (...) {
+                    IF_VERBOSE(10, verbose_stream() << " unclassified exception in or-else\n");
+                    // std::current_exception returns a std::exception_ptr, which apparently 
+                    // needs to be re-thrown to extract type information.
+                    // typeid(ex).name() would be nice.
+                    throw;
                 }
             }
             else {
-                t->operator()(in, result, mc, pc, core);
+                t->operator()(in, result);
                 return;
             }
             in->reset_all();
@@ -402,6 +387,12 @@ public:
     }
 
     tactic * translate(ast_manager & m) override { return translate_core<or_else_tactical>(m); }
+
+    void user_propagate_initialize_value(expr* var, expr* value) override {
+        for (auto t : m_ts)
+            t->user_propagate_initialize_value(var, value);
+    }
+
 };
 
 tactic * or_else(unsigned num, tactic * const * ts) {
@@ -453,6 +444,14 @@ tactic * or_else(tactic * t1, tactic * t2, tactic * t3, tactic * t4, tactic * t5
     return or_else(10, ts);
 }
 
+#ifdef SINGLE_THREAD
+
+tactic* par(unsigned num, tactic* const* ts) {
+    return alloc(or_else_tactical, num, ts);
+}
+
+#else
+
 enum par_exception_kind {
     TACTIC_EX,
     DEFAULT_EX,
@@ -461,32 +460,30 @@ enum par_exception_kind {
 
 class par_tactical : public or_else_tactical {
 
+	std::string        ex_msg;
+	unsigned           error_code;
 
 public:
-    par_tactical(unsigned num, tactic * const * ts):or_else_tactical(num, ts) {}
-    ~par_tactical() override {}
+    par_tactical(unsigned num, tactic * const * ts):or_else_tactical(num, ts) {
+		error_code = 0;
+	}
 
-    
+    char const* name() const override { return "par"; }
 
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
+    void operator()(goal_ref const & in, goal_ref_buffer& result) override {
         bool use_seq;
-#ifdef _NO_OMP_
-        use_seq = true;
-#else
-        use_seq = 0 != omp_in_parallel();
-#endif
+        use_seq = false;
         if (use_seq) {
             // execute tasks sequentially
-            or_else_tactical::operator()(in, result, mc, pc, core);
+            or_else_tactical::operator()(in, result);
             return;
         }
         
         ast_manager & m = in->m();
         
+        if (m.has_trace_stream())
+            throw default_exception("threads and trace are incompatible");
+
         scoped_ptr_vector<ast_manager> managers;
         scoped_limits scl(m.limit());
         goal_ref_vector                in_copies;
@@ -503,24 +500,19 @@ public:
 
         unsigned finished_id       = UINT_MAX;
         par_exception_kind ex_kind = DEFAULT_EX;
-        std::string        ex_msg;
-        unsigned           error_code = 0;
-        
-        #pragma omp parallel for
-        for (int i = 0; i < static_cast<int>(sz); i++) {
-            goal_ref_buffer     _result;
-            model_converter_ref _mc; 
-            proof_converter_ref _pc; 
-            expr_dependency_ref _core(*(managers[i]));
-            
+
+        std::mutex         mux;
+
+        auto worker_thread = [&](unsigned i) {
+            goal_ref_buffer     _result;                        
             goal_ref in_copy = in_copies[i];
             tactic & t = *(ts.get(i));
             
             try {
-                t(in_copy, _result, _mc, _pc, _core);
+                t(in_copy, _result);
                 bool first = false;
-                #pragma omp critical (par_tactical)
                 {
+                    std::lock_guard<std::mutex> lock(mux);
                     if (finished_id == UINT_MAX) {
                         finished_id = i;
                         first = true;
@@ -528,24 +520,23 @@ public:
                 }                
                 if (first) {
                     for (unsigned j = 0; j < sz; j++) {
-                        if (static_cast<unsigned>(i) != j) {
+                        if (i != j) {
                             managers[j]->limit().cancel();
                         }
                     }
+                    
                     ast_translation translator(*(managers[i]), m, false);
-                    for (unsigned k = 0; k < _result.size(); k++) {
-                        result.push_back(_result[k]->translate(translator));
+                    for (goal* g : _result) {
+                        result.push_back(g->translate(translator));
                     }
-                    mc   = _mc ? _mc->translate(translator) : nullptr;
-                    pc   = _pc ? _pc->translate(translator) : nullptr;
-                    expr_dependency_translation td(translator);
-                    core = td(_core);
+                    goal_ref in2(in_copy->translate(translator));
+                    in->copy_from(*(in2.get()));
                 }
             }
             catch (tactic_exception & ex) {
                 if (i == 0) {
                     ex_kind = TACTIC_EX;
-                    ex_msg = ex.msg();
+                    ex_msg = ex.what();
                 }
             }
             catch (z3_error & err) {
@@ -557,17 +548,26 @@ public:
             catch (z3_exception & z3_ex) {
                 if (i == 0) {
                     ex_kind = DEFAULT_EX;
-                    ex_msg = z3_ex.msg();
+                    ex_msg = z3_ex.what();
                 }
             }
+        };
+
+        vector<std::thread> threads(sz);
+
+        for (unsigned i = 0; i < sz; ++i) {
+            threads[i] = std::thread([&, i]() { worker_thread(i); });
         }
+        for (unsigned i = 0; i < sz; ++i) {
+            threads[i].join();
+        }
+        
         if (finished_id == UINT_MAX) {
-            mc = nullptr;
             switch (ex_kind) {
             case ERROR_EX: throw z3_error(error_code);
-            case TACTIC_EX: throw tactic_exception(ex_msg.c_str());
+            case TACTIC_EX: throw tactic_exception(std::move(ex_msg));
             default:
-                throw default_exception(ex_msg.c_str());
+                throw default_exception(std::move(ex_msg));
             }
         }
     }    
@@ -578,6 +578,8 @@ public:
 tactic * par(unsigned num, tactic * const * ts) {
     return alloc(par_tactical, num, ts);
 }
+
+#endif
 
 tactic * par(tactic * t1, tactic * t2) {
     tactic * ts[2] = { t1, t2 };
@@ -594,61 +596,49 @@ tactic * par(tactic * t1, tactic * t2, tactic * t3, tactic * t4) {
     return par(4, ts);
 }
 
+
+#ifdef SINGLE_THREAD
+
+tactic * par_and_then(tactic * t1, tactic * t2) {
+    return alloc(and_then_tactical, t1, t2);
+}
+
+#else
 class par_and_then_tactical : public and_then_tactical {
 public:
     par_and_then_tactical(tactic * t1, tactic * t2):and_then_tactical(t1, t2) {}
-    ~par_and_then_tactical() override {}
 
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
+    char const* name() const override { return "par_then"; }
+
+    void operator()(goal_ref const & in, goal_ref_buffer& result) override {
         bool use_seq;
-#ifdef _NO_OMP_
-        use_seq = true;
-#else
-        use_seq = 0 != omp_in_parallel();
-#endif
+        use_seq = false;
         if (use_seq) {
             // execute tasks sequentially
-            and_then_tactical::operator()(in, result, mc, pc, core);
+            and_then_tactical::operator()(in, result);
             return;
         }
 
-        bool models_enabled = in->models_enabled();
+        // enabling proofs is possible, but requires translating subgoals back.
+        fail_if_proof_generation("par_and_then", in);
         bool proofs_enabled = in->proofs_enabled();
         bool cores_enabled  = in->unsat_core_enabled();
 
         ast_manager & m = in->m();                                                                          
-        goal_ref_buffer      r1;
-        model_converter_ref mc1;                                                                           
-        proof_converter_ref pc1;                                                                           
-        expr_dependency_ref core1(m);                                                                      
-        result.reset();                                                                                     
-        mc   = nullptr;
-        pc   = nullptr;
-        core = nullptr;
-        m_t1->operator()(in, r1, mc1, pc1, core1);                                                            
-        SASSERT(!is_decided(r1) || (!pc1 && !core1)); // the pc and core of decided goals is 0
-        unsigned r1_size = r1.size();                                                                       
+        goal_ref_buffer r1;
+        m_t1->operator()(in, r1);                
+        unsigned r1_size = r1.size();                                                                               
         SASSERT(r1_size > 0);                                                                               
         if (r1_size == 1) {                                                                                 
             // Only one subgoal created... no need for parallelism
             if (r1[0]->is_decided()) {
-                result.push_back(r1[0]);                                                                    
-                if (models_enabled) mc = mc1;                                                                                 
-                SASSERT(!pc); SASSERT(!core);
-                return;                                                                                     
+                result.push_back(r1[0]);
+                return;
             }                                                                                               
             goal_ref r1_0 = r1[0];                                                                          
-            m_t2->operator()(r1_0, result, mc, pc, core);                                              
-            if (models_enabled) mc = concat(mc1.get(), mc.get());
-            if (proofs_enabled) pc = concat(pc1.get(), pc.get());
-            if (cores_enabled) core = m.mk_join(core1.get(), core); 
+            m_t2->operator()(r1_0, result);
         }                                                                                     
         else {                                                                                              
-            if (cores_enabled) core = core1;  
 
             scoped_ptr_vector<ast_manager> managers;
             tactic_ref_vector              ts2;
@@ -662,13 +652,9 @@ public:
                 ts2.push_back(m_t2->translate(*new_m));
             }
 
-            proof_converter_ref_buffer             pc_buffer; 
-            model_converter_ref_buffer             mc_buffer; 
             scoped_ptr_vector<expr_dependency_ref> core_buffer;
             scoped_ptr_vector<goal_ref_buffer>     goals_vect;
 
-            pc_buffer.resize(r1_size);
-            mc_buffer.resize(r1_size);
             core_buffer.resize(r1_size);
             goals_vect.resize(r1_size);
 
@@ -677,36 +663,33 @@ public:
             par_exception_kind ex_kind = DEFAULT_EX;
             unsigned error_code = 0;
             std::string  ex_msg;
+            std::mutex mux;
 
-            #pragma omp parallel for
-            for (int i = 0; i < static_cast<int>(r1_size); i++) { 
+            auto worker_thread = [&](unsigned i) {
                 ast_manager & new_m = *(managers[i]);
                 goal_ref new_g = g_copies[i];
 
                 goal_ref_buffer r2;
-                model_converter_ref mc2;                                                                   
-                proof_converter_ref pc2;                                                                   
-                expr_dependency_ref core2(new_m);                                                              
                 
                 bool curr_failed = false;
 
                 try {
-                    ts2[i]->operator()(new_g, r2, mc2, pc2, core2);                                              
+                    ts2[i]->operator()(new_g, r2);                  
                 }
                 catch (tactic_exception & ex) {
-                    #pragma omp critical (par_and_then_tactical)
                     {
+                        std::lock_guard<std::mutex> lock(mux);
                         if (!failed && !found_solution) {
                             curr_failed = true;
                             failed      = true;
                             ex_kind     = TACTIC_EX;
-                            ex_msg      = ex.msg();
+                            ex_msg      = ex.what();
                         }
                     }
                 }
                 catch (z3_error & err) {
-                    #pragma omp critical (par_and_then_tactical)
                     {
+                        std::lock_guard<std::mutex> lock(mux);
                         if (!failed && !found_solution) {
                             curr_failed = true;
                             failed      = true;
@@ -716,13 +699,13 @@ public:
                     }                    
                 }
                 catch (z3_exception & z3_ex) {
-                    #pragma omp critical (par_and_then_tactical)
                     {
+                        std::lock_guard<std::mutex> lock(mux);
                         if (!failed && !found_solution) {
                             curr_failed = true;
                             failed      = true;
                             ex_kind     = DEFAULT_EX;
-                            ex_msg      = z3_ex.msg();
+                            ex_msg      = z3_ex.what();
                         }
                     }
                 }
@@ -740,8 +723,8 @@ public:
                         if (is_decided_sat(r2)) {                                                          
                             // found solution... 
                             bool first = false;
-                            #pragma omp critical (par_and_then_tactical)
                             {
+                                std::lock_guard<std::mutex> lock(mux);
                                 if (!found_solution) {
                                     failed         = false;
                                     found_solution = true;
@@ -756,31 +739,12 @@ public:
                                 }
                                 ast_translation translator(new_m, m, false);
                                 SASSERT(r2.size() == 1);
-                                result.push_back(r2[0]->translate(translator));
-                                if (models_enabled) {
-                                    // mc2 contains the actual model                                                    
-                                    mc2  = mc2 ? mc2->translate(translator) : nullptr;
-                                    model_ref md;     
-                                    md = alloc(model, m);
-                                    apply(mc2, md, 0);
-                                    apply(mc1, md, i);
-                                    mc   = model2model_converter(md.get());
-                                }
-                                SASSERT(!pc); SASSERT(!core);
+                                result.push_back(r2[0]->translate(translator));                                
                             }       
                         }                                                     
                         else {                                                                                  
                             SASSERT(is_decided_unsat(r2));                                                 
-                            // the proof and unsat core of a decided_unsat goal are stored in the node itself.
-                            // pc2 and core2 must be 0.
-                            SASSERT(!pc2);
-                            SASSERT(!core2);
                             
-                            if (models_enabled) mc_buffer.set(i, nullptr);
-                            if (proofs_enabled) {
-                                proof * pr = r2[0]->pr(0);
-                                pc_buffer.push_back(proof2proof_converter(m, pr));
-                            }
                             if (cores_enabled && r2[0]->dep(0) != nullptr) {
                                 expr_dependency_ref * new_dep = alloc(expr_dependency_ref, new_m);
                                 *new_dep = r2[0]->dep(0);
@@ -791,48 +755,54 @@ public:
                     else {                                                                                      
                         goal_ref_buffer * new_r2 = alloc(goal_ref_buffer);
                         goals_vect.set(i, new_r2);
-                        new_r2->append(r2.size(), r2.c_ptr());
-                        mc_buffer.set(i, mc2.get());
-                        pc_buffer.set(i, pc2.get());
-                        if (cores_enabled && core2 != 0) {
+                        new_r2->append(r2.size(), r2.data());
+                        dependency_converter* dc = r1[i]->dc();                           
+                        if (cores_enabled && dc) {
                             expr_dependency_ref * new_dep = alloc(expr_dependency_ref, new_m);
-                            *new_dep = core2;
+                            *new_dep = (*dc)();
                             core_buffer.set(i, new_dep);
                         }
                     }                                                                                           
                 }
+            };
+
+            if (m.has_trace_stream())
+                throw default_exception("threads and trace are incompatible");
+
+            vector<std::thread> threads(r1_size);
+            for (unsigned i = 0; i < r1_size; ++i) {
+                threads[i] = std::thread([&, i]() { worker_thread(i); });
+            }
+            for (unsigned i = 0; i < r1_size; ++i) {
+                threads[i].join();
             }
             
             if (failed) {
                 switch (ex_kind) {
                 case ERROR_EX: throw z3_error(error_code);
-                case TACTIC_EX: throw tactic_exception(ex_msg.c_str());
+                case TACTIC_EX: throw tactic_exception(std::move(ex_msg));
                 default:
-                    throw default_exception(ex_msg.c_str());
+                    throw default_exception(std::move(ex_msg));
                 }
             }
 
             if (found_solution)
                 return;
-
-            core = nullptr;
-            sbuffer<unsigned> sz_buffer;                                                           
+            
+            expr_dependency_ref core(m);
             for (unsigned i = 0; i < r1_size; i++) {
                 ast_translation translator(*(managers[i]), m, false);
                 goal_ref_buffer * r = goals_vect[i];
+                unsigned j = result.size();
                 if (r != nullptr) {
                     for (unsigned k = 0; k < r->size(); k++) {
                         result.push_back((*r)[k]->translate(translator));
                     }
-                    sz_buffer.push_back(r->size());
                 }
-                else {
-                    sz_buffer.push_back(0);
+                if (proofs_enabled) {
+                    // update proof converter of r1[i]
+                    r1[i]->set(concat(r1[i]->pc(), result.size() - j, result.data() + j));
                 }
-                if (mc_buffer[i] != nullptr)
-                    mc_buffer.set(i, mc_buffer[i]->translate(translator));
-                if (pc_buffer[i] != nullptr)
-                    pc_buffer.set(i, pc_buffer[i]->translate(translator));
                 expr_dependency_translation td(translator);
                 if (core_buffer[i] != nullptr) {
                     expr_dependency_ref curr_core(m);
@@ -840,24 +810,24 @@ public:
                     core = m.mk_join(curr_core, core);
                 }
             }
+            if (core) {
+                in->add(dependency_converter::unit(core));
+            }
 
             if (result.empty()) {
                 // all subgoals were shown to be unsat.                                                     
                 // create an decided_unsat goal with the proof
                 in->reset_all();
                 proof_ref pr(m);
-                if (proofs_enabled)
-                    apply(m, pc1, pc_buffer, pr);
-                SASSERT(cores_enabled || core == 0);
+                if (proofs_enabled) {
+                    apply(m, in->pc(), pr);
+                }
+                dependency_converter* dc = in->dc();
+                if (cores_enabled && dc) {
+                    core = (*dc)();
+                }
                 in->assert_expr(m.mk_false(), pr, core);
-                core = nullptr;
                 result.push_back(in.get());
-                SASSERT(!mc); SASSERT(!pc); SASSERT(!core);
-            }
-            else {
-                if (models_enabled) mc = concat(mc1.get(), mc_buffer.size(), mc_buffer.c_ptr(), sz_buffer.c_ptr());                 
-                if (proofs_enabled) pc = concat(pc1.get(), pc_buffer.size(), pc_buffer.c_ptr(), sz_buffer.c_ptr()); 
-                SASSERT(cores_enabled || core == 0);
             }
         }
     }
@@ -872,6 +842,7 @@ public:
 tactic * par_and_then(tactic * t1, tactic * t2) {
     return alloc(par_and_then_tactical, t1, t2);
 }
+#endif
 
 tactic * par_and_then(unsigned num, tactic * const * ts) {
     unsigned i = num - 1;
@@ -885,36 +856,33 @@ tactic * par_and_then(unsigned num, tactic * const * ts) {
 
 class unary_tactical : public tactic {
 protected:
-    tactic * m_t;
+    tactic_ref m_t;
+    bool m_clean = true;
 
 
 public:
     unary_tactical(tactic * t): 
         m_t(t) {
-        SASSERT(t); 
-        t->inc_ref(); 
-    }    
-
-    ~unary_tactical() override {
-        m_t->dec_ref();
+        SASSERT(t);  
     }
 
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
-        m_t->operator()(in, result, mc, pc, core);
+    void operator()(goal_ref const & in, goal_ref_buffer& result) override {
+        m_clean = false;
+        m_t->operator()(in, result);
     }
    
-    void cleanup() override { m_t->cleanup(); }
+    void cleanup(void) override { if (!m_clean) m_t->cleanup(); m_clean = true; }
     void collect_statistics(statistics & st) const override { m_t->collect_statistics(st); }
-    void reset_statistics() override { m_t->reset_statistics(); }
+    void reset_statistics() override { m_t->reset_statistics(); }    
     void updt_params(params_ref const & p) override { m_t->updt_params(p); }
     void collect_param_descrs(param_descrs & r) override { m_t->collect_param_descrs(r); }
     void reset() override { m_t->reset(); }
-    void set_logic(symbol const& l) override { m_t->set_logic(l); }
+    void set_logic(symbol const& l) override { m_t->set_logic(l); }    
     void set_progress_callback(progress_callback * callback) override { m_t->set_progress_callback(callback); }
+    void user_propagate_register_expr(expr* e) override { m_t->user_propagate_register_expr(e); }
+    void user_propagate_clear() override { m_t->user_propagate_clear(); }
+    void user_propagate_initialize_value(expr* var, expr* value) override { m_t->user_propagate_initialize_value(var, value); }
+
 protected:
 
     template<typename T>
@@ -929,125 +897,80 @@ class repeat_tactical : public unary_tactical {
     
     void operator()(unsigned depth,
                     goal_ref const & in, 
-                    goal_ref_buffer & result, 
-                    model_converter_ref & mc, 
-                    proof_converter_ref & pc, 
-                    expr_dependency_ref & core) {
-        // TODO: implement a non-recursive version.
-        if (depth > m_max_depth) {
-            result.push_back(in.get());
-            mc   = nullptr;
-            pc   = nullptr;
-            core = nullptr;
-            return;
-        }
+                    goal_ref_buffer& result) {
 
         bool models_enabled = in->models_enabled();
         bool proofs_enabled = in->proofs_enabled();
         bool cores_enabled  = in->unsat_core_enabled();
 
         ast_manager & m = in->m();                                                                          
-        goal_ref_buffer      r1;                                                                            
-        model_converter_ref mc1;                                                                           
-        proof_converter_ref pc1;                                                                           
-        expr_dependency_ref core1(m);                                                                      
-        result.reset();                                                                                     
-        mc   = nullptr;
-        pc   = nullptr;
-        core = nullptr;
+        goal_ref_buffer      r1;  
+        goal_ref g = in;
+        unsigned r1_size = 0;
+        result.reset();      
+    try_goal:
+        r1.reset();
+        if (depth > m_max_depth) {
+            result.push_back(g.get());
+            return;
+        }
         {
-            goal orig_in(in->m(), proofs_enabled, models_enabled, cores_enabled);
-            orig_in.copy_from(*(in.get()));
-            m_t->operator()(in, r1, mc1, pc1, core1);                                                            
-            if (is_equal(orig_in, *(in.get()))) {
-                result.push_back(r1[0]);                                                                    
-                if (models_enabled) mc = mc1;
-                if (proofs_enabled) pc = pc1;
-                if (cores_enabled)  core = core1; 
+            goal orig_in(g->m(), proofs_enabled, models_enabled, cores_enabled);
+            orig_in.copy_from(*(g.get()));
+            m_t->operator()(g, r1);                                                            
+            if (r1.size() == 1 && is_equal(orig_in, *(r1[0]))) {
+                result.push_back(r1[0]);
                 return;                                                                                     
             }
         }
-        unsigned r1_size = r1.size();                                                                       
-        SASSERT(r1_size > 0);                                                                               
+        r1_size = r1.size();                                                                       
+        SASSERT(r1_size > 0);    
         if (r1_size == 1) {                                                                                 
             if (r1[0]->is_decided()) {
-                result.push_back(r1[0]);                                                                    
-                if (models_enabled) mc = mc1;
-                SASSERT(!pc); SASSERT(!core);
+                result.push_back(r1[0]);  
                 return;                                                                                     
-            }                                                                                               
-            goal_ref r1_0 = r1[0];                                                                          
-            operator()(depth+1, r1_0, result, mc, pc, core); 
-            if (models_enabled) mc = concat(mc.get(), mc1.get());
-            if (proofs_enabled) pc = concat(pc.get(), pc1.get()); 
-            if (cores_enabled)  core = m.mk_join(core1.get(), core); 
-        }                                                                                                   
-        else {
-            if (cores_enabled) core = core1;
-            proof_converter_ref_buffer pc_buffer;                                                           
-            model_converter_ref_buffer mc_buffer;                                                           
-            sbuffer<unsigned>          sz_buffer;                                                           
-            goal_ref_buffer            r2;                                                                  
-            for (unsigned i = 0; i < r1_size; i++) {                                                        
-                goal_ref g = r1[i];                                                                         
-                r2.reset();                                                                                 
-                model_converter_ref mc2;                                                                   
-                proof_converter_ref pc2;                                                                   
-                expr_dependency_ref  core2(m);                                                              
-                operator()(depth+1, g, r2, mc2, pc2, core2);                                              
-                if (is_decided(r2)) {
-                    SASSERT(r2.size() == 1);
-                    if (is_decided_sat(r2)) {                                                          
-                        // found solution...                                                                
-                        result.push_back(r2[0]);
-                        if (models_enabled) {
-                            // mc2 contains the actual model                                                    
-                            model_ref md;                                                                      
-                            if (mc2) (*mc2)(md, 0);                                                             
-                            if (mc1) (*mc1)(md, i);                                                             
-                            mc   = model2model_converter(md.get());                                             
-                        }
-                        SASSERT(!pc); SASSERT(!core);
-                        return;                                                                             
-                    }                                                                                       
-                    else {                                                                                  
-                        SASSERT(is_decided_unsat(r2));
-                        SASSERT(!pc2); 
-                        SASSERT(!core2);
-                        if (models_enabled) mc_buffer.push_back(nullptr);
-                        if (proofs_enabled) pc_buffer.push_back(proof2proof_converter(m, r2[0]->pr(0)));
-                        if (models_enabled || proofs_enabled) sz_buffer.push_back(0);                                                             
-                        if (cores_enabled) core = m.mk_join(core.get(), r2[0]->dep(0));
-                    }                                                                                       
-                }                                                                                           
-                else {                                                                                      
-                    result.append(r2.size(), r2.c_ptr());                                                   
-                    if (models_enabled) mc_buffer.push_back(mc2.get());                                                         
-                    if (proofs_enabled) pc_buffer.push_back(pc2.get());                                                         
-                    if (models_enabled || proofs_enabled) sz_buffer.push_back(r2.size());                                                         
-                    if (cores_enabled) core = m.mk_join(core.get(), core2.get());                                              
-                }                                                                                           
-            }    
-                                                                                           
-            if (result.empty()) {                                                                           
-                // all subgoals were shown to be unsat.                                                     
-                // create an decided_unsat goal with the proof
-                in->reset_all();
-                proof_ref pr(m);
-                if (proofs_enabled)
-                    apply(m, pc1, pc_buffer, pr);
-                SASSERT(cores_enabled || core == 0);
-                in->assert_expr(m.mk_false(), pr, core);
-                core = nullptr;
-                result.push_back(in.get());
-                SASSERT(!mc); SASSERT(!pc); SASSERT(!core);
-            }
-            else {
-                if (models_enabled) mc = concat(mc1.get(), mc_buffer.size(), mc_buffer.c_ptr(), sz_buffer.c_ptr());                 
-                if (proofs_enabled) pc = concat(pc1.get(), pc_buffer.size(), pc_buffer.c_ptr(), sz_buffer.c_ptr());                 
-                SASSERT(cores_enabled || core == 0);
-            }
-        }
+            }                          
+            g = r1[0];   
+            depth++;
+            goto try_goal;
+        }                      
+
+		goal_ref_buffer            r2;
+		for (unsigned i = 0; i < r1_size; i++) {
+			goal_ref g = r1[i];
+			r2.reset();
+			operator()(depth + 1, g, r2);
+			if (is_decided(r2)) {
+				SASSERT(r2.size() == 1);
+				if (is_decided_sat(r2)) {
+					// found solution...                                                                
+					result.push_back(r2[0]);
+					return;
+				}
+				else {
+					SASSERT(is_decided_unsat(r2));
+				}
+			}
+			else {
+				result.append(r2.size(), r2.data());
+			}
+		}
+
+		if (result.empty()) {
+			// all subgoals were shown to be unsat.                                                     
+			// create an decided_unsat goal with the proof
+			g->reset_all();
+			proof_ref pr(m);
+			expr_dependency_ref core(m);
+			if (proofs_enabled) {
+				apply(m, g->pc(), pr);
+			}
+			if (cores_enabled && g->dc()) {
+				core = (*g->dc())();
+			}
+			g->assert_expr(m.mk_false(), pr, core);
+			result.push_back(g.get());
+		}
     }
 
 public:
@@ -1055,16 +978,14 @@ public:
         unary_tactical(t), 
         m_max_depth(max_depth) {
     }
+
+    char const* name() const override { return "repeat"; }
     
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
-        operator()(0, in, result, mc, pc, core);
+    void operator()(goal_ref const & in, goal_ref_buffer& result) override {
+        operator()(0, in, result);
     }
 
-    tactic * translate(ast_manager & m) override {
+    tactic * translate(ast_manager & m) override { 
         tactic * new_t = m_t->translate(m);
         return alloc(repeat_tactical, new_t, m_max_depth);
     }
@@ -1079,22 +1000,17 @@ class fail_if_branching_tactical : public unary_tactical {
 public:
     fail_if_branching_tactical(tactic * t, unsigned threshold):unary_tactical(t), m_threshold(threshold) {}
 
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
-        m_t->operator()(in, result, mc, pc, core);
+    char const* name() const override { return "fail_if_branching"; }
+
+    void operator()(goal_ref const & in, goal_ref_buffer& result) override {
+        m_t->operator()(in, result);
         if (result.size() > m_threshold) {
-            result.reset();
-            mc   = nullptr;
-            pc   = nullptr;
-            core = nullptr;
+            result.reset(); // assumes in is not strenthened to one of the branches
             throw tactic_exception("failed-if-branching tactical");
         }
     };    
 
-    tactic * translate(ast_manager & m) override {
+    tactic * translate(ast_manager & m) override { 
         tactic * new_t = m_t->translate(m);
         return alloc(fail_if_branching_tactical, new_t, m_threshold);
     }
@@ -1108,16 +1024,14 @@ class cleanup_tactical : public unary_tactical {
 public:
     cleanup_tactical(tactic * t):unary_tactical(t) {}
 
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
-        m_t->operator()(in, result, mc, pc, core);
+    char const* name() const override { return "cleanup"; }
+
+    void operator()(goal_ref const & in, goal_ref_buffer& result) override {
+        m_t->operator()(in, result);
         m_t->cleanup();
     }    
 
-    tactic * translate(ast_manager & m) override {
+    tactic * translate(ast_manager & m) override { 
         tactic * new_t = m_t->translate(m);
         return alloc(cleanup_tactical, new_t);
     }
@@ -1131,21 +1045,18 @@ class try_for_tactical : public unary_tactical {
     unsigned m_timeout;
 public:
     try_for_tactical(tactic * t, unsigned ts):unary_tactical(t), m_timeout(ts) {}
+
+    char const* name() const override { return "try_for"; }
     
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
+    void operator()(goal_ref const & in, goal_ref_buffer& result) override {
         cancel_eh<reslimit> eh(in->m().limit());
         { 
-            // Warning: scoped_timer is not thread safe in Linux.
             scoped_timer timer(m_timeout, &eh);
-            m_t->operator()(in, result, mc, pc, core);
+            m_t->operator()(in, result);            
         }
     }
 
-    tactic * translate(ast_manager & m) override {
+    tactic * translate(ast_manager & m) override { 
         tactic * new_t = m_t->translate(m);
         return alloc(try_for_tactical, new_t, m_timeout);
     }
@@ -1162,8 +1073,10 @@ public:
         t->updt_params(p);
     }
 
+    char const* name() const override { return "using_params"; }
+
     void updt_params(params_ref const & p) override {
-        TRACE("using_params", 
+        TRACE(using_params, 
               tout << "before p: " << p << "\n";
               tout << "m_params: " << m_params << "\n";);
         
@@ -1171,13 +1084,13 @@ public:
         new_p.append(m_params);
         unary_tactical::updt_params(new_p);
         
-        TRACE("using_params", 
+        TRACE(using_params, 
               tout << "after p: " << p << "\n";
               tout << "m_params: " << m_params << "\n";
               tout << "new_p: " << new_p << "\n";);
     }
 
-    tactic * translate(ast_manager & m) override {
+    tactic * translate(ast_manager & m) override { 
         tactic * new_t = m_t->translate(m);
         return alloc(using_params_tactical, new_t, m_params);
     }
@@ -1190,7 +1103,7 @@ tactic * using_params(tactic * t, params_ref const & p) {
 class annotate_tactical : public unary_tactical {
     std::string m_name;
     struct scope {
-        std::string m_name;
+        const std::string &m_name;
         scope(std::string const& name) : m_name(name) {
             IF_VERBOSE(TACTIC_VERBOSITY_LVL, verbose_stream() << "(" << m_name << " start)\n";);
         }
@@ -1202,19 +1115,17 @@ public:
     annotate_tactical(char const* name, tactic* t):
         unary_tactical(t), m_name(name) {}
     
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
+    void operator()(goal_ref const & in, goal_ref_buffer& result) override {
         scope _scope(m_name);
-        m_t->operator()(in, result, mc, pc, core);
+        m_t->operator()(in, result);
     }
 
-    tactic * translate(ast_manager & m) override {
+    tactic * translate(ast_manager & m) override { 
         tactic * new_t = m_t->translate(m);
         return alloc(annotate_tactical, m_name.c_str(), new_t);
     }
+
+    char const* name() const override { return "annotate"; }
     
 };
 
@@ -1223,34 +1134,33 @@ tactic * annotate_tactic(char const* name, tactic * t) {
 }
 
 class cond_tactical : public binary_tactical {
-    probe * m_p;
+    probe_ref m_p;
 public:
     cond_tactical(probe * p, tactic * t1, tactic * t2):
         binary_tactical(t1, t2),
         m_p(p) { 
         SASSERT(m_p);
-        m_p->inc_ref(); 
     }
 
-    ~cond_tactical() override {
-        m_p->dec_ref();
-    }
+    char const* name() const override { return "cond"; }
     
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
+    void operator()(goal_ref const & in, goal_ref_buffer & result) override {
+        m_clean = false;
         if (m_p->operator()(*(in.get())).is_true()) 
-            m_t1->operator()(in, result, mc, pc, core);
+            m_t1->operator()(in, result);
         else
-            m_t2->operator()(in, result, mc, pc, core);
+            m_t2->operator()(in, result);
     }
 
     tactic * translate(ast_manager & m) override {
         tactic * new_t1 = m_t1->translate(m);
         tactic * new_t2 = m_t2->translate(m);
-        return alloc(cond_tactical, m_p, new_t1, new_t2);
+        return alloc(cond_tactical, m_p.get(), new_t1, new_t2);
+    }
+
+    void user_propagate_initialize_value(expr* var, expr* value) override {
+        m_t1->user_propagate_initialize_value(var, value);
+        m_t2->user_propagate_initialize_value(var, value);
     }
 };
 
@@ -1263,28 +1173,18 @@ tactic * when(probe * p, tactic * t) {
 }
 
 class fail_if_tactic : public tactic {
-    probe * m_p;
+    probe_ref m_p;
 public:
     fail_if_tactic(probe * p):
         m_p(p) { 
         SASSERT(m_p);
-        m_p->inc_ref(); 
     }
-    
-    ~fail_if_tactic() override {
-        m_p->dec_ref();
-    }
+
+    char const* name() const override { return "fail_if"; }
 
     void cleanup() override {}
 
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
-        mc   = nullptr;
-        pc   = nullptr;
-        core = nullptr;
+    void  operator()(goal_ref const & in, goal_ref_buffer& result) override {
         if (m_p->operator()(*(in.get())).is_true()) {
             throw tactic_exception("fail-if tactic");
         }
@@ -1293,6 +1193,9 @@ public:
 
     tactic * translate(ast_manager & m) override {
         return this;
+    }
+
+    void collect_statistics(statistics& st) const override {
     }
 };
 
@@ -1307,41 +1210,34 @@ tactic * fail_if_not(probe * p) {
 class if_no_proofs_tactical : public unary_tactical {
 public:
     if_no_proofs_tactical(tactic * t):unary_tactical(t) {}
+
+    char const* name() const override { return "if_no_proofs"; }
     
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
+    void operator()(goal_ref const & in, goal_ref_buffer & result) override {
         if (in->proofs_enabled()) {
-            mc = nullptr; pc = nullptr; core = nullptr;
-            result.reset();
             result.push_back(in.get());
         }
         else {
-            m_t->operator()(in, result, mc, pc, core);
+            m_t->operator()(in, result);
         }
     }
 
     tactic * translate(ast_manager & m) override { return translate_core<if_no_proofs_tactical>(m); }
+   
 };
 
 class if_no_unsat_cores_tactical : public unary_tactical {
 public:
     if_no_unsat_cores_tactical(tactic * t):unary_tactical(t) {}
+
+    char const* name() const override { return "if_no_unsat_cores"; }
     
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
+    void operator()(goal_ref const & in, goal_ref_buffer& result) override {
         if (in->unsat_core_enabled()) {
-            mc = nullptr; pc = nullptr; core = nullptr;
-            result.reset();
             result.push_back(in.get());
         }
         else {
-            m_t->operator()(in, result, mc, pc, core);
+            m_t->operator()(in, result);
         }
     }
 
@@ -1351,23 +1247,22 @@ public:
 class if_no_models_tactical : public unary_tactical {
 public:
     if_no_models_tactical(tactic * t):unary_tactical(t) {}
+
+    char const* name() const override { return "if_no_models"; }
     
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
+    void operator()(goal_ref const & in, goal_ref_buffer& result) override {
         if (in->models_enabled()) {
-            mc = nullptr; pc = nullptr; core = nullptr;
-            result.reset();
             result.push_back(in.get());
         }
         else {
-            m_t->operator()(in, result, mc, pc, core);
+            m_t->operator()(in, result);
         }
     }
 
-    tactic * translate(ast_manager & m) override { return translate_core<if_no_models_tactical>(m); }
+    tactic * translate(ast_manager & m) override { 
+        return translate_core<if_no_models_tactical>(m); 
+    }
+
 };
 
 tactic * if_no_proofs(tactic * t) {

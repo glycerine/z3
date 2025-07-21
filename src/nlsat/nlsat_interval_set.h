@@ -16,13 +16,12 @@ Author:
 Revision History:
 
 --*/
-#ifndef NLSAT_INTERVAL_SET_H_
-#define NLSAT_INTERVAL_SET_H_
+#pragma once
 
 #include "nlsat/nlsat_types.h"
 
 namespace nlsat {
-
+      
     class interval_set;
 
     class interval_set_manager {
@@ -30,10 +29,10 @@ namespace nlsat {
         small_object_allocator & m_allocator;
         svector<char>            m_already_visited;
         random_gen               m_rand;
+
         void del(interval_set * s);
     public:
         interval_set_manager(anum_manager & m, small_object_allocator & a);
-        ~interval_set_manager();
         
         void set_seed(unsigned s) { m_rand.set_seed(s); }
 
@@ -47,7 +46,7 @@ namespace nlsat {
         */
         interval_set * mk(bool lower_open, bool lower_inf, anum const & lower, 
                           bool upper_open, bool upper_inf, anum const & upper,
-                          literal justification);
+                          literal justification, clause const* cls);
         
         /**
            \brief Return the union of two sets.
@@ -91,9 +90,9 @@ namespace nlsat {
         /**
            \brief Return a set of literals that justify s.
         */
-        void get_justifications(interval_set const * s, literal_vector & js);
+        void get_justifications(interval_set const * s, literal_vector & js, ptr_vector<clause>& clauses );
         
-        void display(std::ostream & out, interval_set const * s) const;
+        std::ostream& display(std::ostream & out, interval_set const * s) const;
         
         unsigned num_intervals(interval_set const * s) const;
         
@@ -108,7 +107,7 @@ namespace nlsat {
            
            \pre !is_full(s)
         */
-        void peek_in_complement(interval_set const * s, bool is_int, anum & w, bool randomize);
+        void pick_in_complement(interval_set const * s, bool is_int, anum & w, bool randomize);
     };
 
     typedef obj_ref<interval_set, interval_set_manager> interval_set_ref;
@@ -120,4 +119,3 @@ namespace nlsat {
 
 };
 
-#endif

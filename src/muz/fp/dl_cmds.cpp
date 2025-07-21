@@ -30,23 +30,23 @@ Notes:
 #include "util/scoped_ctrl_c.h"
 #include "util/scoped_timer.h"
 #include "util/trail.h"
-#include "muz/base/fixedpoint_params.hpp"
+#include "muz/base/fp_params.hpp"
 #include<iomanip>
 
 
 struct dl_context {
-    smt_params                    m_fparams;
+    scoped_ptr<smt_params>        m_fparams;
     params_ref                    m_params_ref;
-    fixedpoint_params             m_params; 
+    fp_params                     m_params;
     cmd_context &                 m_cmd;
     datalog::register_engine      m_register_engine;
     dl_collected_cmds*            m_collected_cmds;
     unsigned                      m_ref_count;
     datalog::dl_decl_plugin*      m_decl_plugin;
-    scoped_ptr<datalog::context>  m_context; 
-    trail_stack<dl_context>       m_trail;
+    scoped_ptr<datalog::context>  m_context;
+    trail_stack                   m_trail;
 
-    fixedpoint_params const& get_params() { 
+    fp_params const& get_params() {
         init();
         return m_context->get_params();
     }
@@ -56,24 +56,28 @@ struct dl_context {
         m_cmd(ctx),
         m_collected_cmds(collected_cmds),
         m_ref_count(0),
-        m_decl_plugin(nullptr),
-        m_trail(*this) {}
-    
+        m_decl_plugin(nullptr) {}
+
     void inc_ref() {
         ++m_ref_count;
     }
-    
+
     void dec_ref() {
         --m_ref_count;
         if (0 == m_ref_count) {
             dealloc(this);
         }
     }
-    
+
+    smt_params& fparams() {
+        if (!m_fparams) m_fparams = alloc(smt_params);
+        return *m_fparams.get();
+    }
+
     void init() {
         ast_manager& m = m_cmd.m();
         if (!m_context) {
-            m_context = alloc(datalog::context, m, m_register_engine, m_fparams, m_params_ref);
+            m_context = alloc(datalog::context, m, m_register_engine, fparams(), m_params_ref);
         }
         if (!m_decl_plugin) {
             symbol name("datalog_relation");
@@ -83,10 +87,10 @@ struct dl_context {
             else {
                 m_decl_plugin = alloc(datalog::dl_decl_plugin);
                 m.register_plugin(symbol("datalog_relation"), m_decl_plugin);
-            }        
+            }
         }
     }
-    
+
     void reset() {
         m_context = nullptr;
     }
@@ -94,25 +98,25 @@ struct dl_context {
     void register_predicate(func_decl* pred, unsigned num_kinds, symbol const* kinds) {
         if (m_collected_cmds) {
             m_collected_cmds->m_rels.push_back(pred);
-            m_trail.push(push_back_vector<dl_context, func_decl_ref_vector>(m_collected_cmds->m_rels));
+            m_trail.push(push_back_vector<func_decl_ref_vector>(m_collected_cmds->m_rels));
         }
         dlctx().register_predicate(pred, false);
-        dlctx().set_predicate_representation(pred, num_kinds, kinds);        
+        dlctx().set_predicate_representation(pred, num_kinds, kinds);
     }
-    
+
     void add_rule(expr * rule, symbol const& name, unsigned bound) {
         init();
         if (m_collected_cmds) {
             expr_ref rl = m_context->bind_vars(rule, true);
             m_collected_cmds->m_rules.push_back(rl);
             m_collected_cmds->m_names.push_back(name);
-            m_trail.push(push_back_vector<dl_context, expr_ref_vector>(m_collected_cmds->m_rules));
-            m_trail.push(push_back_vector<dl_context, svector<symbol> >(m_collected_cmds->m_names));
+            m_trail.push(push_back_vector<expr_ref_vector>(m_collected_cmds->m_rules));
+            m_trail.push(push_back_vector<svector<symbol> >(m_collected_cmds->m_names));
         }
         else {
         m_context->add_rule(rule, name, bound);
         }
-    }    
+    }
 
     bool collect_query(func_decl* q) {
         if (m_collected_cmds) {
@@ -122,12 +126,12 @@ struct dl_context {
             for (unsigned i = 0; i < q->get_arity(); ++i) {
                 args.push_back(m.mk_var(i, q->get_domain(i)));
             }
-            qr = m.mk_app(q, args.size(), args.c_ptr());
+            qr = m.mk_app(q, args.size(), args.data());
             qr = m_context->bind_vars(qr, false);
             m_collected_cmds->m_queries.push_back(qr);
-            m_trail.push(push_back_vector<dl_context, expr_ref_vector>(m_collected_cmds->m_queries));
+            m_trail.push(push_back_vector<expr_ref_vector>(m_collected_cmds->m_queries));
             return true;
-        }        
+        }
         else {
             return false;
         }
@@ -142,7 +146,7 @@ struct dl_context {
         m_trail.pop_scope(1);
         dlctx().pop();
     }
-    
+
     datalog::context & dlctx() {
         init();
         return *m_context;
@@ -155,17 +159,14 @@ struct dl_context {
 */
 class dl_rule_cmd : public cmd {
     ref<dl_context> m_dl_ctx;
-    mutable unsigned     m_arg_idx;
-    expr*        m_t;
+    mutable unsigned     m_arg_idx = 0;
+    expr* m_t = nullptr;
     symbol       m_name;
-    unsigned     m_bound;
+    unsigned     m_bound = UINT_MAX;
 public:
     dl_rule_cmd(dl_context * dl_ctx):
         cmd("rule"),
-        m_dl_ctx(dl_ctx),       
-        m_arg_idx(0),
-        m_t(nullptr),
-        m_bound(UINT_MAX) {}
+        m_dl_ctx(dl_ctx) {}
     char const * get_usage() const override { return "(forall (q) (=> (and body) head)) :optional-name :optional-recursion-bound"; }
     char const * get_descr(cmd_context & ctx) const override { return "add a Horn rule."; }
     unsigned get_arity() const override { return VAR_ARITY; }
@@ -189,10 +190,9 @@ public:
         m_bound = bound;
         m_arg_idx++;
     }
-    void reset(cmd_context & ctx) override { m_dl_ctx->reset(); prepare(ctx); m_t = nullptr; }
-    void prepare(cmd_context& ctx) override { m_arg_idx = 0; m_name = symbol::null; m_bound = UINT_MAX; }
-    void finalize(cmd_context & ctx) override {
-    }
+    void reset(cmd_context& ctx) override { m_dl_ctx->reset(); prepare(ctx); m_t = nullptr; }
+    void prepare(cmd_context& ctx) override {  m_arg_idx = 0; m_t = nullptr;  m_name = symbol::null; m_bound = UINT_MAX; }
+    void finalize(cmd_context & ctx) override {}
     void execute(cmd_context & ctx) override {
         if (!m_t) throw cmd_exception("invalid rule, expected formula");
         m_dl_ctx->add_rule(m_t, m_name, m_bound);
@@ -210,7 +210,7 @@ public:
     }
     char const * get_usage() const override { return "predicate"; }
     char const * get_main_descr() const override {
-        return "pose a query to a predicate based on the Horn rules."; 
+        return "pose a query to a predicate based on the Horn rules.";
     }
 
     cmd_arg_kind next_arg_kind(cmd_context & ctx) const override {
@@ -221,7 +221,7 @@ public:
     void set_next_arg(cmd_context & ctx, func_decl* t) override {
         m_target = t;
         if (t->get_family_id() != null_family_id) {
-            throw cmd_exception("Invalid query argument, expected uinterpreted function name, but argument is interpreted");
+            throw cmd_exception("Invalid query argument, expected uninterpreted function name, but argument is interpreted");
         }
         datalog::context& dlctx = m_dl_ctx->dlctx();
         if (!dlctx.get_predicates().contains(t)) {
@@ -243,9 +243,10 @@ public:
             return;
         }
         datalog::context& dlctx = m_dl_ctx->dlctx();
-        set_background(ctx);        
+        set_background(ctx);
         dlctx.updt_params(m_params);
-        unsigned timeout   = m_dl_ctx->get_params().timeout(); 
+        unsigned timeout   = ctx.params().m_timeout;
+        unsigned rlimit    = ctx.params().rlimit();
         cancel_eh<reslimit> eh(ctx.m().limit());
         bool query_exn = false;
         lbool status = l_undef;
@@ -253,16 +254,18 @@ public:
             IF_VERBOSE(10, verbose_stream() << "(query)\n";);
             scoped_ctrl_c ctrlc(eh);
             scoped_timer timer(timeout, &eh);
+            scoped_rlimit _rlimit(ctx.m().limit(), rlimit);
             cmd_context::scoped_watch sw(ctx);
             try {
                 status = dlctx.rel_query(1, &m_target);
             }
             catch (z3_error & ex) {
-                ctx.regular_stream() << "(error \"query failed: " << ex.msg() << "\")" << std::endl;
+                ctx.regular_stream() << "(error \"query failed: " << ex.what() << "\")" << std::endl;
+                print_statistics(ctx);
                 throw ex;
             }
             catch (z3_exception& ex) {
-                ctx.regular_stream() << "(error \"query failed: " << ex.msg() << "\")" << std::endl;
+                ctx.regular_stream() << "(error \"query failed: " << ex.what() << "\")" << std::endl;
                 query_exn = true;
             }
         }
@@ -271,12 +274,12 @@ public:
             ctx.regular_stream() << "unsat\n";
             print_certificate(ctx);
             break;
-        case l_true: 
+        case l_true:
             ctx.regular_stream() << "sat\n";
             print_answer(ctx);
             print_certificate(ctx);
             break;
-        case l_undef: 
+        case l_undef:
             if (dlctx.get_status() == datalog::BOUNDED){
                 ctx.regular_stream() << "bounded\n";
                 print_certificate(ctx);
@@ -287,7 +290,7 @@ public:
             case datalog::INPUT_ERROR:
                 ctx.regular_stream() << "input error\n";
                 break;
-                
+
             case datalog::MEMOUT:
                 ctx.regular_stream() << "memory bounds exceeded\n";
                 break;
@@ -295,14 +298,13 @@ public:
             case datalog::TIMEOUT:
                 ctx.regular_stream() << "timeout\n";
                 break;
-               
+
             case datalog::APPROX:
                 ctx.regular_stream() << "approximated relations\n";
                 break;
 
-            case datalog::OK: 
+            case datalog::OK:
                 (void)query_exn;
-                SASSERT(query_exn);
                 break;
 
             case datalog::CANCELED:
@@ -324,15 +326,13 @@ public:
     void init_pdescrs(cmd_context & ctx, param_descrs & p) override {
         m_dl_ctx->dlctx().collect_params(p);
     }
-   
+
 
 private:
     void set_background(cmd_context& ctx) {
         datalog::context& dlctx = m_dl_ctx->dlctx();
-        ptr_vector<expr>::const_iterator it  = ctx.begin_assertions();
-        ptr_vector<expr>::const_iterator end = ctx.end_assertions();
-        for (; it != end; ++it) {
-            dlctx.assert_expr(*it);
+        for (expr * e : ctx.assertions()) {
+            dlctx.assert_expr(e);
         }
     }
 
@@ -343,21 +343,18 @@ private:
             expr_ref query_result(dlctx.get_answer_as_formula(), m);
             sbuffer<symbol> var_names;
             unsigned num_decls = 0;
-            if (is_quantifier(m_target)) {
-                num_decls = to_quantifier(m_target)->get_num_decls();
-            }
             ctx.display(ctx.regular_stream(), query_result, 0, num_decls, "X", var_names);
             ctx.regular_stream() << std::endl;
         }
     }
 
     void print_statistics(cmd_context& ctx) {
-        if (m_dl_ctx->get_params().print_statistics()) {
+        if (ctx.params().m_statistics) {
             statistics st;
             datalog::context& dlctx = m_dl_ctx->dlctx();
             dlctx.collect_statistics(st);
-            st.update("time", ctx.get_seconds());            
-            st.display_smt2(ctx.regular_stream());            
+            st.update("time", ctx.get_seconds());
+            st.display_smt2(ctx.regular_stream());
         }
     }
 
@@ -391,8 +388,8 @@ public:
 
     void prepare(cmd_context & ctx) override {
         ctx.m(); // ensure manager is initialized.
-        m_arg_idx = 0; 
-        m_query_arg_idx = 0; 
+        m_arg_idx = 0;
+        m_query_arg_idx = 0;
         m_domain.reset();
         m_kinds.reset();
     }
@@ -425,9 +422,9 @@ public:
         ast_manager& m = ctx.m();
 
         func_decl_ref pred(
-            m.mk_func_decl(m_rel_name, m_domain.size(), m_domain.c_ptr(), m.mk_bool_sort()), m);
+            m.mk_func_decl(m_rel_name, m_domain.size(), m_domain.data(), m.mk_bool_sort()), m);
         ctx.insert(pred);
-        m_dl_ctx->register_predicate(pred, m_kinds.size(), m_kinds.c_ptr());
+        m_dl_ctx->register_predicate(pred, m_kinds.size(), m_kinds.data());
     }
 
 };
@@ -443,21 +440,21 @@ public:
         m_arg_idx(0),
         m_dl_ctx(dl_ctx)
     {}
-    
+
     char const * get_usage() const override { return "<symbol> <sort>"; }
     char const * get_descr(cmd_context & ctx) const override { return "declare constant as variable"; }
     unsigned get_arity() const override { return 2; }
 
     void prepare(cmd_context & ctx) override {
         ctx.m(); // ensure manager is initialized.
-        m_arg_idx = 0; 
+        m_arg_idx = 0;
     }
     cmd_arg_kind next_arg_kind(cmd_context & ctx) const override {
         SASSERT(m_arg_idx <= 1);
         if (m_arg_idx == 0) {
-            return CPK_SYMBOL;  
+            return CPK_SYMBOL;
         }
-        return CPK_SORT; 
+        return CPK_SORT;
     }
 
     void set_next_arg(cmd_context & ctx, sort* s) override {
@@ -466,7 +463,7 @@ public:
     }
 
     void set_next_arg(cmd_context & ctx, symbol const & s) override {
-        m_var_name = s;   
+        m_var_name = s;
         ++m_arg_idx;
     }
 
@@ -478,44 +475,6 @@ public:
     }
 };
 
-/**
-   \brief fixedpoint-push command.
-*/
-class dl_push_cmd : public cmd {
-    ref<dl_context> m_dl_ctx;
-public:
-    dl_push_cmd(dl_context * dl_ctx):
-      cmd("fixedpoint-push"),
-      m_dl_ctx(dl_ctx)
-    {}
-
-    char const * get_usage() const override { return ""; }
-    char const * get_descr(cmd_context & ctx) const override { return "push the fixedpoint context"; }
-    unsigned get_arity() const override { return 0; }
-    void execute(cmd_context & ctx) override {
-        m_dl_ctx->push();
-    }
-};
-
-/**
-   \brief fixedpoint-pop command.
-*/
-class dl_pop_cmd : public cmd {
-    ref<dl_context> m_dl_ctx;
-public:
-    dl_pop_cmd(dl_context * dl_ctx):
-      cmd("fixedpoint-pop"),
-      m_dl_ctx(dl_ctx)
-    {}
-
-    char const * get_usage() const override { return ""; }
-    char const * get_descr(cmd_context & ctx) const override { return "pop the fixedpoint context"; }
-    unsigned get_arity() const override { return 0; }
-    void execute(cmd_context & ctx) override {
-        m_dl_ctx->pop();
-    }
-};
-
 
 static void install_dl_cmds_aux(cmd_context& ctx, dl_collected_cmds* collected_cmds) {
     dl_context * dl_ctx = alloc(dl_context, ctx, collected_cmds);
@@ -523,8 +482,6 @@ static void install_dl_cmds_aux(cmd_context& ctx, dl_collected_cmds* collected_c
     ctx.insert(alloc(dl_query_cmd, dl_ctx));
     ctx.insert(alloc(dl_declare_rel_cmd, dl_ctx));
     ctx.insert(alloc(dl_declare_var_cmd, dl_ctx));
-    ctx.insert(alloc(dl_push_cmd, dl_ctx)); 
-    ctx.insert(alloc(dl_pop_cmd, dl_ctx));
 }
 
 void install_dl_cmds(cmd_context & ctx) {

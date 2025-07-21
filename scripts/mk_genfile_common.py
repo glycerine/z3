@@ -8,6 +8,7 @@
 # You should **not** import ``mk_util`` here
 # to avoid having this code depend on the
 # of the Python build system.
+import io
 import os
 import pprint
 import logging
@@ -138,7 +139,7 @@ def mk_z3consts_py_internal(api_files, output_dir):
                     assert False, "Invalid %s, line: %s" % (api_file, linenum)
             else:
                 assert mode == IN_ENUM
-                words = re.split('[^\-a-zA-Z0-9_]+', line)
+                words = re.split('[^-a-zA-Z0-9_]+', line)
                 m = closebrace_pat.match(line)
                 if m:
                     name = words[1]
@@ -226,7 +227,7 @@ def mk_z3consts_dotnet_internal(api_files, output_dir):
                     assert False, "Invalid %s, line: %s" % (api_file, linenum)
             else:
                 assert mode == IN_ENUM
-                words = re.split('[^\-a-zA-Z0-9_]+', line)
+                words = re.split('[^-a-zA-Z0-9_]+', line)
                 m = closebrace_pat.match(line)
                 if m:
                     name = words[1]
@@ -314,7 +315,7 @@ def mk_z3consts_java_internal(api_files, package_name, output_dir):
                     assert False, "Invalid %s, line: %s" % (api_file, linenum)
             else:
                 assert mode == IN_ENUM
-                words = re.split('[^\-a-zA-Z0-9_]+', line)
+                words = re.split('[^-a-zA-Z0-9_]+', line)
                 m = closebrace_pat.match(line)
                 if m:
                     name = words[1]
@@ -440,7 +441,7 @@ def mk_z3consts_ml_internal(api_files, output_dir):
                     assert False, "Invalid %s, line: %s" % (api_file, linenum)
             else:
                 assert mode == IN_ENUM
-                words = re.split('[^\-a-zA-Z0-9_]+', line)
+                words = re.split('[^-a-zA-Z0-9_]+', line)
                 m = closebrace_pat.match(line)
                 if m:
                     name = words[1]
@@ -573,7 +574,7 @@ def mk_def_file_internal(defname, dll_name, export_header_files):
         for line in api:
             m = pat1.match(line)
             if m:
-                words = re.split('\W+', line)
+                words = re.split(r'\W+', line)
                 i = 0
                 for w in words:
                     if w == 'Z3_API':
@@ -617,12 +618,12 @@ def mk_gparams_register_modules_internal(h_files_full_path, path):
     fout  = open(fullname, 'w')
     fout.write('// Automatically generated file.\n')
     fout.write('#include "util/gparams.h"\n')
-    reg_pat = re.compile('[ \t]*REG_PARAMS\(\'([^\']*)\'\)')
-    reg_mod_pat = re.compile('[ \t]*REG_MODULE_PARAMS\(\'([^\']*)\', *\'([^\']*)\'\)')
-    reg_mod_descr_pat = re.compile('[ \t]*REG_MODULE_DESCRIPTION\(\'([^\']*)\', *\'([^\']*)\'\)')
+    reg_pat = re.compile(r'[ \t]*REG_PARAMS\(\'([^\']*)\'\)')
+    reg_mod_pat = re.compile(r'[ \t]*REG_MODULE_PARAMS\(\'([^\']*)\', *\'([^\']*)\'\)')
+    reg_mod_descr_pat = re.compile(r'[ \t]*REG_MODULE_DESCRIPTION\(\'([^\']*)\', *\'([^\']*)\'\)')
     for h_file in sorted_headers_by_component(h_files_full_path):
         added_include = False
-        with open(h_file, 'r') as fin:
+        with io.open(h_file, encoding='utf-8', mode='r') as fin:
             for line in fin:
                 m = reg_pat.match(line)
                 if m:
@@ -643,7 +644,7 @@ def mk_gparams_register_modules_internal(h_files_full_path, path):
     for code in cmds:
         fout.write('{ param_descrs d; %s(d); gparams::register_global(d); }\n' % code)
     for (mod, code) in mod_cmds:
-        fout.write('{ param_descrs * d = alloc(param_descrs); %s(*d); gparams::register_module("%s", d); }\n' % (code, mod))
+        fout.write('{ auto f = []() { auto* d = alloc(param_descrs); %s(*d); return d; }; gparams::register_module("%s", f); }\n' % (code, mod))
     for (mod, descr) in mod_descrs:
         fout.write('gparams::register_module_descr("%s", "%s");\n' % (mod, descr))
     fout.write('}\n')
@@ -671,6 +672,7 @@ def mk_install_tactic_cpp_internal(h_files_full_path, path):
         components.
     """
     ADD_TACTIC_DATA = []
+    ADD_SIMPLIFIER_DATA = []
     ADD_PROBE_DATA = []
     def ADD_TACTIC(name, descr, cmd):
         ADD_TACTIC_DATA.append((name, descr, cmd))
@@ -678,9 +680,13 @@ def mk_install_tactic_cpp_internal(h_files_full_path, path):
     def ADD_PROBE(name, descr, cmd):
         ADD_PROBE_DATA.append((name, descr, cmd))
 
+    def ADD_SIMPLIFIER(name, descr, cmd):
+        ADD_SIMPLIFIER_DATA.append((name, descr, cmd))
+
     eval_globals = {
         'ADD_TACTIC': ADD_TACTIC,
         'ADD_PROBE': ADD_PROBE,
+        'ADD_SIMPLIFIER': ADD_SIMPLIFIER
     }
 
     assert isinstance(h_files_full_path, list)
@@ -690,47 +696,61 @@ def mk_install_tactic_cpp_internal(h_files_full_path, path):
     fout.write('// Automatically generated file.\n')
     fout.write('#include "tactic/tactic.h"\n')
     fout.write('#include "cmd_context/tactic_cmds.h"\n')
+    fout.write('#include "cmd_context/simplifier_cmds.h"\n')
     fout.write('#include "cmd_context/cmd_context.h"\n')
-    tactic_pat   = re.compile('[ \t]*ADD_TACTIC\(.*\)')
-    probe_pat    = re.compile('[ \t]*ADD_PROBE\(.*\)')
+    tactic_pat   = re.compile(r'[ \t]*ADD_TACTIC\(.*\)')
+    probe_pat    = re.compile(r'[ \t]*ADD_PROBE\(.*\)')
+    simplifier_pat = re.compile(r'[ \t]*ADD_SIMPLIFIER\(.*\)')
     for h_file in sorted_headers_by_component(h_files_full_path):
         added_include = False
-        with open(h_file, 'r') as fin:
-            for line in fin:
-                if tactic_pat.match(line):
-                    if not added_include:
-                        added_include = True                        
-                        fout.write('#include "%s"\n' % path_after_src(h_file))
-                    try:
-                        eval(line.strip('\n '), eval_globals, None)
-                    except Exception as e:
-                        _logger.error("Failed processing ADD_TACTIC command at '{}'\n{}".format(
-                            fullname, line))
-                        raise e
-                if probe_pat.match(line):
-                    if not added_include:
-                        added_include = True
-                        fout.write('#include "%s"\n' % path_after_src(h_file))
-                    try:
-                        eval(line.strip('\n '), eval_globals, None)
-                    except Exception as e:
-                        _logger.error("Failed processing ADD_PROBE command at '{}'\n{}".format(
-                            fullname, line))
-                        raise e
+        try:
+            with io.open(h_file, encoding='utf-8', mode='r') as fin:
+                for line in fin:
+                    if tactic_pat.match(line):
+                        if not added_include:
+                            added_include = True                        
+                            fout.write('#include "%s"\n' % path_after_src(h_file))
+                        try:
+                            eval(line.strip('\n '), eval_globals, None)
+                        except Exception as e:
+                            _logger.error("Failed processing ADD_TACTIC command at '{}'\n{}".format(
+                                fullname, line))
+                            raise e
+                    if probe_pat.match(line):
+                        if not added_include:
+                            added_include = True
+                            fout.write('#include "%s"\n' % path_after_src(h_file))
+                        try:
+                            eval(line.strip('\n '), eval_globals, None)
+                        except Exception as e:
+                            _logger.error("Failed processing ADD_PROBE command at '{}'\n{}".format(
+                                fullname, line))
+                            raise e
+                    if simplifier_pat.match(line):
+                        if not added_include:
+                            added_include = True
+                            fout.write('#include "%s"\n' % path_after_src(h_file))
+                        try:
+                            eval(line.strip('\n '), eval_globals, None)
+                        except Exception as e:
+                            _logger.error("Failed processing ADD_SIMPLIFIER command at '{}'\n{}".format(
+                                fullname, line))
+                            raise e
+                        
+        except Exception as e:
+           _logger.error("Failed to read file {}\n".format(h_file))
+           raise e
     # First pass will just generate the tactic factories
-    idx = 0
-    for data in ADD_TACTIC_DATA:
-        fout.write('MK_SIMPLE_TACTIC_FACTORY(__Z3_local_factory_%s, %s);\n' % (idx, data[2]))
-        idx = idx + 1
-    fout.write('#define ADD_TACTIC_CMD(NAME, DESCR, FACTORY) ctx.insert(alloc(tactic_cmd, symbol(NAME), DESCR, alloc(FACTORY)))\n')
+    fout.write('#define ADD_TACTIC_CMD(NAME, DESCR, CODE) ctx.insert(alloc(tactic_cmd, symbol(NAME), DESCR, [](ast_manager &m, const params_ref &p) { return CODE; }))\n')
     fout.write('#define ADD_PROBE(NAME, DESCR, PROBE) ctx.insert(alloc(probe_info, symbol(NAME), DESCR, PROBE))\n')
+    fout.write('#define ADD_SIMPLIFIER_CMD(NAME, DESCR, CODE) ctx.insert(alloc(simplifier_cmd, symbol(NAME), DESCR, [](auto& m, auto& p, auto &s) -> dependent_expr_simplifier* { return CODE; }))\n')
     fout.write('void install_tactics(tactic_manager & ctx) {\n')
-    idx = 0
     for data in ADD_TACTIC_DATA:
-        fout.write('  ADD_TACTIC_CMD("%s", "%s", __Z3_local_factory_%s);\n' % (data[0], data[1], idx))
-        idx = idx + 1
+        fout.write('  ADD_TACTIC_CMD("%s", "%s", %s);\n' % data)
     for data in ADD_PROBE_DATA:
         fout.write('  ADD_PROBE("%s", "%s", %s);\n' % data)
+    for data in ADD_SIMPLIFIER_DATA:
+        fout.write('  ADD_SIMPLIFIER_CMD("%s", "%s", %s);\n' % data)
     fout.write('}\n')
     fout.close()
     return fullname
@@ -760,13 +780,13 @@ def mk_mem_initializer_cpp_internal(h_files_full_path, path):
     fullname = os.path.join(path, 'mem_initializer.cpp')
     fout  = open(fullname, 'w')
     fout.write('// Automatically generated file.\n')
-    initializer_pat      = re.compile('[ \t]*ADD_INITIALIZER\(\'([^\']*)\'\)')
+    initializer_pat      = re.compile(r'[ \t]*ADD_INITIALIZER\(\'([^\']*)\'\)')
     # ADD_INITIALIZER with priority
-    initializer_prio_pat = re.compile('[ \t]*ADD_INITIALIZER\(\'([^\']*)\',[ \t]*(-?[0-9]*)\)')
-    finalizer_pat        = re.compile('[ \t]*ADD_FINALIZER\(\'([^\']*)\'\)')
+    initializer_prio_pat = re.compile(r'[ \t]*ADD_INITIALIZER\(\'([^\']*)\',[ \t]*(-?[0-9]*)\)')
+    finalizer_pat        = re.compile(r'[ \t]*ADD_FINALIZER\(\'([^\']*)\'\)')
     for h_file in sorted_headers_by_component(h_files_full_path):
         added_include = False
-        with open(h_file, 'r') as fin:
+        with io.open(h_file, encoding='utf-8', mode='r') as fin:
             for line in fin:
                 m = initializer_pat.match(line)
                 if m:
@@ -887,8 +907,7 @@ def mk_hpp_from_pyg(pyg_file, output_dir):
         hpp = os.path.join(dirname, '%s.hpp' % class_name)
         out = open(hpp, 'w')
         out.write('// Automatically generated file\n')
-        out.write('#ifndef __%s_HPP_\n' % class_name.upper())
-        out.write('#define __%s_HPP_\n' % class_name.upper())
+        out.write('#pragma once\n')
         out.write('#include "util/params.h"\n')
         if export:
             out.write('#include "util/gparams.h"\n')
@@ -920,7 +939,6 @@ def mk_hpp_from_pyg(pyg_file, output_dir):
                 out.write('  %s %s() const { return p.%s("%s", %s); }\n' %
                           (TYPE2CTYPE[param[1]], to_c_method(param[0]), TYPE2GETTER[param[1]], param[0], pyg_default_as_c_literal(param)))
         out.write('};\n')
-        out.write('#endif\n')
         out.close()
         OUTPUT_HPP_FILE.append(hpp)
 
@@ -934,7 +952,7 @@ def mk_hpp_from_pyg(pyg_file, output_dir):
         'UINT_MAX' : UINT_MAX,
         'max_memory_param' : max_memory_param,
         'max_steps_param' : max_steps_param,
-        # Note that once this function is enterred that function
+        # Note that once this function is entered that function
         # executes with respect to the globals of this module and
         # not the globals defined here
         'def_module_params' : def_module_params,

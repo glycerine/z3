@@ -16,8 +16,7 @@ Author:
 Notes:
 
 --*/
-#ifndef TACTIC_EXCEPTION_H_
-#define TACTIC_EXCEPTION_H_
+#pragma once
 
 #include "util/z3_exception.h"
 #include "util/common_msgs.h"
@@ -26,9 +25,8 @@ class tactic_exception : public z3_exception {
 protected:
     std::string m_msg;
 public:
-    tactic_exception(char const * msg):m_msg(msg) {}
-    ~tactic_exception() override {}
-    char const * msg() const override { return m_msg.c_str(); }
+    tactic_exception(std::string && msg) : m_msg(std::move(msg)) {}
+    char const * what() const noexcept override { return m_msg.c_str(); }
 };
 
 #define TACTIC_CANCELED_MSG      Z3_CANCELED_MSG
@@ -38,4 +36,3 @@ public:
 #define TACTIC_MAX_FRAMES_MSG    Z3_MAX_FRAMES_MSG
 #define TACTIC_NO_PROOF_GEN_MSG  Z3_NO_PROOF_GEN_MSG
 
-#endif

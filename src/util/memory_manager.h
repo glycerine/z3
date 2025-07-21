@@ -16,19 +16,21 @@ Author:
 Revision History:
 
 --*/
-#ifndef MEMORY_H_
-#define MEMORY_H_
+#pragma once
 
 #include<cstdlib>
+#include<memory>
 #include<ostream>
+#include<iomanip>
 #include "util/z3_exception.h"
 
 #ifndef __has_builtin
-# define __has_builtin(x) 0
+#define __has_builtin(x) 0
 #endif
 
+
 #ifdef __GNUC__
-# if (__GNUC__ * 100 + __GNUC_MINOR__) >= 409 || __has_builtin(returns_nonnull)
+# if ((__GNUC__ * 100 + __GNUC_MINOR__) >= 409 || __has_builtin(returns_nonnull)) && !defined(__INTEL_COMPILER)
 #  define GCC_RET_NON_NULL __attribute__((returns_nonnull))
 # else
 #  define GCC_RET_NON_NULL
@@ -54,7 +56,7 @@ public:
     static bool above_high_watermark();
     static void set_max_size(size_t max_size);
     static void set_max_alloc_count(size_t max_count);
-    static void finalize();
+    static void finalize(bool shutdown = true);
     static void display_max_usage(std::ostream& os);
     static void display_i_max_usage(std::ostream& os);
     static void deallocate(void* p);
@@ -67,12 +69,13 @@ public:
     static unsigned long long get_allocation_size();
     static unsigned long long get_max_used_memory();
     static unsigned long long get_allocation_count();
+    static unsigned long long get_max_memory_size();
     // temporary hack to avoid out-of-memory crash in z3.exe
     static void exit_when_out_of_memory(bool flag, char const * msg);
 };
 
 
-#if _DEBUG
+#if Z3DEBUG
 
 #define alloc(T,...) new (memory::allocate(__FILE__,__LINE__,#T, sizeof(T))) T(__VA_ARGS__)
 #define dealloc(_ptr_) deallocf(__FILE__,__LINE__,_ptr_)
@@ -103,18 +106,14 @@ ALLOC_ATTR T * alloc_vect(unsigned sz);
 template<typename T>
 T * alloc_vect(unsigned sz) {
     T * r = static_cast<T*>(memory::allocate(sizeof(T) * sz));
-    T * curr = r;
-    for (unsigned i = 0; i < sz; i++, curr++) 
-        new (curr) T();
+    std::uninitialized_default_construct_n(r, sz);
     return r;
 }
 
 template<typename T>
 void dealloc_vect(T * ptr, unsigned sz) {
     if (ptr == nullptr) return;
-    T * curr = ptr;
-    for (unsigned i = 0; i < sz; i++, curr++)
-        curr->~T();
+    std::destroy_n(ptr, sz);
     memory::deallocate(ptr);
 }
 
@@ -126,6 +125,36 @@ void dealloc_svect(T * ptr) {
     memory::deallocate(ptr);
 }
 
+template <typename T>
+struct std_allocator {
+    using value_type = T;
+    // the constructors must be provided according to cpp docs
+    std_allocator() = default;
+    template <class U> constexpr std_allocator(const std_allocator<U>&) noexcept {}
+ 
 
-#endif /* MEMORY_H_ */
+    T* allocate(std::size_t n) {
+        return static_cast<T*>(memory::allocate(n * sizeof(T)));
+    }
+
+    void deallocate(T* p, std::size_t n) {
+        memory::deallocate(p);
+    }
+};
+
+// the comparison operators must be provided according to cpp docs
+template <class T, class U>
+bool operator==(const std_allocator<T>&, const std_allocator<U>&) { return true; }
+template <class T, class U>
+bool operator!=(const std_allocator<T>&, const std_allocator<U>&) { return false; }
+
+struct mem_stat {
+};
+
+inline std::ostream & operator<<(std::ostream & out, mem_stat const & m) {
+    double mem = static_cast<double>(memory::get_allocation_size())/static_cast<double>(1024*1024);
+    return out << std::fixed << std::setprecision(2) << mem;
+}
+
+
 

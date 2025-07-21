@@ -21,6 +21,7 @@ Notes:
 #include "ast/rewriter/bit_blaster/bit_blaster_tpl_def.h"
 #include "ast/rewriter/rewriter_def.h"
 #include "ast/rewriter/bool_rewriter.h"
+#include "ast/rewriter/th_rewriter.h"
 #include "util/ref_util.h"
 #include "ast/ast_smt2_pp.h"
 
@@ -64,6 +65,7 @@ struct blaster_cfg {
     void mk_ite(expr * c, expr * t, expr * e, expr_ref & r) { m_rewriter.mk_ite(c, t, e, r); }
     void mk_nand(expr * a, expr * b, expr_ref & r) { m_rewriter.mk_nand(a, b, r); }
     void mk_nor(expr * a, expr * b, expr_ref & r) { m_rewriter.mk_nor(a, b, r); }
+    void mk_ge2(expr * a, expr * b, expr * c, expr_ref& r) { m_rewriter.mk_ge2(a, b, c, r); }
 };
 
 class blaster : public bit_blaster_tpl<blaster_cfg> {
@@ -74,7 +76,7 @@ public:
         bit_blaster_tpl<blaster_cfg>(blaster_cfg(m_rewriter, m_util)),
         m_rewriter(m),
         m_util(m) {
-        m_rewriter.set_flat(false);
+        m_rewriter.set_flat_and_or(false);
         m_rewriter.set_elim_and(true);
     }
 
@@ -89,9 +91,12 @@ struct blaster_rewriter_cfg : public default_rewriter_cfg {
     expr_ref_vector                          m_out;
     obj_map<func_decl, expr*>                m_const2bits;
     expr_ref_vector                          m_bindings;
+    unsigned_vector                          m_shifts;
     func_decl_ref_vector                     m_keys;
     expr_ref_vector                          m_values;
     unsigned_vector                          m_keyval_lim;
+    func_decl_ref_vector                     m_newbits;
+    unsigned_vector                          m_newbits_lim;
 
     bool                                     m_blast_mul;
     bool                                     m_blast_add;
@@ -118,11 +123,9 @@ struct blaster_rewriter_cfg : public default_rewriter_cfg {
         m_out(m),
         m_bindings(m),
         m_keys(m),
-        m_values(m) {
+        m_values(m),
+        m_newbits(m) {
         updt_params(p);
-    }
-
-    ~blaster_rewriter_cfg() {
     }
 
     void updt_params(params_ref const & p) {
@@ -138,7 +141,6 @@ struct blaster_rewriter_cfg : public default_rewriter_cfg {
     bool rewrite_patterns() const { return true; }
 
     bool max_steps_exceeded(unsigned num_steps) const {
-        cooperate("bit blaster");
         if (memory::get_allocation_size() > m_max_memory)
             throw rewriter_exception(Z3_MAX_MEMORY_MSG);
         return num_steps > m_max_steps;
@@ -160,6 +162,7 @@ struct blaster_rewriter_cfg : public default_rewriter_cfg {
 
     void push() {
         m_keyval_lim.push_back(m_keys.size());
+        m_newbits_lim.push_back(m_newbits.size());
     }
 
     unsigned get_num_scopes() const {
@@ -178,12 +181,36 @@ struct blaster_rewriter_cfg : public default_rewriter_cfg {
             m_keys.resize(lim);
             m_values.resize(lim);
             m_keyval_lim.resize(new_sz);
+
+            lim = m_newbits_lim[new_sz];
+            m_newbits.shrink(lim);
+            m_newbits_lim.shrink(new_sz);
         }
+    }
+
+    unsigned m_keypos { 0 };
+
+    void start_rewrite() {
+        m_keypos = m_keys.size();
+    }
+
+    void end_rewrite(obj_map<func_decl, expr*>& const2bits, ptr_vector<func_decl> & newbits) {
+        for (unsigned i = m_keypos; i < m_keys.size(); ++i) 
+            const2bits.insert(m_keys.get(i), m_values.get(i));
+        for (func_decl* f : m_newbits) 
+            newbits.push_back(f);        
+    }
+
+    void get_translation(obj_map<func_decl, expr*>& const2bits, ptr_vector<func_decl> & newbits) {
+        for (unsigned i = 0; i < m_keys.size(); ++i) 
+            const2bits.insert(m_keys.get(i), m_values.get(i));
+        for (func_decl* f : m_newbits) 
+            newbits.push_back(f);        
     }
 
     template<typename V>
     app * mk_mkbv(V const & bits) {
-        return m().mk_app(butil().get_family_id(), OP_MKBV, bits.size(), bits.c_ptr());
+        return m().mk_app(butil().get_family_id(), OP_MKBV, bits.size(), bits.data());
     }
 
     void mk_const(func_decl * f, expr_ref & result) {
@@ -201,6 +228,7 @@ struct blaster_rewriter_cfg : public default_rewriter_cfg {
         m_out.reset();
         for (unsigned i = 0; i < bv_size; i++) {
             m_out.push_back(m().mk_fresh_const(nullptr, b));
+            m_newbits.push_back(to_app(m_out.back())->get_decl());
         }
         r = mk_mkbv(m_out);
         m_const2bits.insert(f, r);
@@ -214,7 +242,7 @@ void OP(expr * arg, expr_ref & result) {                        \
     m_in1.reset();                                              \
     get_bits(arg, m_in1);                                       \
     m_out.reset();                                              \
-    m_blaster.BB_OP(m_in1.size(), m_in1.c_ptr(), m_out);        \
+    m_blaster.BB_OP(m_in1.size(), m_in1.data(), m_out);        \
     result = mk_mkbv(m_out);                                    \
 }
 
@@ -228,7 +256,7 @@ void OP(expr * arg1, expr * arg2, expr_ref & result) {                  \
     get_bits(arg1, m_in1);                                              \
     get_bits(arg2, m_in2);                                              \
     m_out.reset();                                                      \
-    m_blaster.BB_OP(m_in1.size(), m_in1.c_ptr(), m_in2.c_ptr(), m_out); \
+    m_blaster.BB_OP(m_in1.size(), m_in1.data(), m_in2.data(), m_out); \
     result = mk_mkbv(m_out);                                            \
 }
 
@@ -258,6 +286,7 @@ void OP(unsigned num_args, expr * const * args, expr_ref & result) {    \
     MK_BIN_AC_REDUCE(reduce_add, reduce_bin_add, mk_adder);
     MK_BIN_AC_REDUCE(reduce_mul, reduce_bin_mul, mk_multiplier);
 
+    MK_BIN_AC_REDUCE(reduce_and, reduce_bin_and, mk_and);
     MK_BIN_AC_REDUCE(reduce_or, reduce_bin_or, mk_or);
     MK_BIN_AC_REDUCE(reduce_xor, reduce_bin_xor, mk_xor);
 
@@ -267,7 +296,7 @@ void OP(expr * arg1, expr * arg2, expr_ref & result) {                          
     m_in1.reset(); m_in2.reset();                                               \
     get_bits(arg1, m_in1);                                                      \
     get_bits(arg2, m_in2);                                                      \
-    m_blaster.BB_OP(m_in1.size(), m_in1.c_ptr(), m_in2.c_ptr(), result);        \
+    m_blaster.BB_OP(m_in1.size(), m_in1.data(), m_in2.data(), result);        \
 }
 
     MK_BIN_PRED_REDUCE(reduce_eq,  mk_eq);
@@ -282,7 +311,7 @@ void OP(expr * arg, unsigned n, expr_ref & result) {            \
     m_in1.reset();                                              \
     get_bits(arg, m_in1);                                       \
     m_out.reset();                                              \
-    m_blaster.BB_OP(m_in1.size(), m_in1.c_ptr(), n, m_out);     \
+    m_blaster.BB_OP(m_in1.size(), m_in1.data(), n, m_out);     \
     result = mk_mkbv(m_out);                                    \
 }
 
@@ -294,7 +323,7 @@ MK_PARAMETRIC_UNARY_REDUCE(reduce_sign_extend, mk_sign_extend);
         get_bits(arg2, m_in1);
         get_bits(arg3, m_in2);
         m_out.reset();
-        m_blaster.mk_multiplexer(arg1, m_in1.size(), m_in1.c_ptr(), m_in2.c_ptr(), m_out);
+        m_blaster.mk_multiplexer(arg1, m_in1.size(), m_in1.data(), m_in2.data(), m_out);
         result = mk_mkbv(m_out);
     }
 
@@ -305,7 +334,7 @@ MK_PARAMETRIC_UNARY_REDUCE(reduce_sign_extend, mk_sign_extend);
             i--;
             m_in1.reset();
             get_bits(args[i], m_in1);
-            m_out.append(m_in1.size(), m_in1.c_ptr());
+            m_out.append(m_in1.size(), m_in1.data());
         }
         result = mk_mkbv(m_out);
     }
@@ -330,8 +359,11 @@ MK_PARAMETRIC_UNARY_REDUCE(reduce_sign_extend, mk_sign_extend);
         result = mk_mkbv(m_out);
     }
 
-    void throw_unsupported() {
-        throw rewriter_exception("operator is not supported, you must simplify the goal before applying bit-blasting");
+    void throw_unsupported(func_decl * f) {
+        std::string msg = "operator ";
+        msg += f->get_name().str();
+        msg += " is not supported, you must simplify the goal before applying bit-blasting";
+        throw rewriter_exception(std::move(msg));
     }
 
     void blast_bv_term(expr * t, expr_ref & result, proof_ref & result_pr) {
@@ -347,7 +379,7 @@ MK_PARAMETRIC_UNARY_REDUCE(reduce_sign_extend, mk_sign_extend);
 
     br_status reduce_app(func_decl * f, unsigned num, expr * const * args, expr_ref & result, proof_ref & result_pr) {
         result_pr = nullptr;
-        TRACE("bit_blaster", tout << f->get_name() << " ";
+        TRACE(bit_blaster, tout << f->get_name() << " ";
               for (unsigned i = 0; i < num; ++i) tout << mk_pp(args[i], m()) << " ";
               tout << "\n";);
         if (num == 0 && f->get_family_id() == null_family_id && butil().is_bv_sort(f->get_range())) {
@@ -397,7 +429,7 @@ MK_PARAMETRIC_UNARY_REDUCE(reduce_sign_extend, mk_sign_extend);
             case OP_BUREM:
             case OP_BSMOD:
                 if (m_blast_mul)
-                    throw_unsupported(); // must simplify to DIV_I AND DIV0
+                    throw_unsupported(f); // must simplify to DIV_I AND DIV0
                 return BR_FAILED; // keep them
 
             case OP_BSDIV0:
@@ -444,6 +476,9 @@ MK_PARAMETRIC_UNARY_REDUCE(reduce_sign_extend, mk_sign_extend);
             case OP_SLEQ:
                 SASSERT(num == 2);
                 reduce_sle(args[0], args[1], result);
+                return BR_DONE;
+            case OP_BAND:
+                reduce_and(num, args, result);
                 return BR_DONE;
             case OP_BOR:
                 reduce_or(num, args, result);
@@ -513,12 +548,22 @@ MK_PARAMETRIC_UNARY_REDUCE(reduce_sign_extend, mk_sign_extend);
             case OP_BIT2BOOL:
             case OP_MKBV:
             case OP_INT2BV:
-            case OP_BV2INT:
+            case OP_UBV2INT:
+            case OP_SBV2INT:
                 return BR_FAILED;
-            default:
-                TRACE("bit_blaster", tout << "non-supported operator: " << f->get_name() << "\n";
+            default:                
+                TRACE(bit_blaster, tout << "non-supported operator: " << f->get_name() << "\n";
                       for (unsigned i = 0; i < num; i++) tout << mk_ismt2_pp(args[i], m()) << std::endl;);
-                throw_unsupported();
+                {
+                    expr_ref r(m().mk_app(f, num, args), m());
+                    result = r;
+                    th_rewriter rw(m());
+                    rw(result);
+                    if (!is_app(result) || to_app(result)->get_decl() != f)
+                        return BR_REWRITE_FULL;                    
+                }
+                throw_unsupported(f);
+
             }
         }
 
@@ -556,19 +601,38 @@ MK_PARAMETRIC_UNARY_REDUCE(reduce_sign_extend, mk_sign_extend);
             }
             SASSERT(new_bindings.size() == q->get_num_decls());
             i = q->get_num_decls();
+            unsigned shift = j;
+            if (!m_shifts.empty()) shift += m_shifts.back();
             while (i > 0) {
                 i--;
                 m_bindings.push_back(new_bindings[i]);
+                m_shifts.push_back(shift);
             }
         }
         return true;
     }
 
     bool reduce_var(var * t, expr_ref & result, proof_ref & result_pr) {
-        if (m_blast_quant) {
-            if (t->get_idx() >= m_bindings.size())
+        if (m_blast_quant) {   
+            if (m_bindings.empty())
                 return false;
-            result = m_bindings.get(m_bindings.size() - t->get_idx() - 1);
+            if (!butil().is_bv(t))
+                return false;
+            unsigned shift = m_shifts.back();
+            if (t->get_idx() >= m_bindings.size()) {
+                if (shift == 0)
+                    return false;
+                result = m_manager.mk_var(t->get_idx() + shift, t->get_sort());
+            }
+            else {
+                unsigned offset = m_bindings.size() - t->get_idx() - 1; 
+                result = m_bindings.get(offset);
+                shift = shift - m_shifts[offset];
+                if (shift > 0) {
+                    var_shifter vs(m_manager);
+                    vs(result, shift, result);
+                }
+            }
             result_pr = nullptr;
             return true;
         }
@@ -613,11 +677,12 @@ MK_PARAMETRIC_UNARY_REDUCE(reduce_sign_extend, mk_sign_extend);
                 new_decl_names.push_back(n);
             }
         }
-        result = m().mk_quantifier(old_q->is_forall(), new_decl_sorts.size(), new_decl_sorts.c_ptr(), new_decl_names.c_ptr(),
+        result = m().mk_quantifier(old_q->get_kind(), new_decl_sorts.size(), new_decl_sorts.data(), new_decl_names.data(),
                                    new_body, old_q->get_weight(), old_q->get_qid(), old_q->get_skid(),
                                    old_q->get_num_patterns(), new_patterns, old_q->get_num_no_patterns(), new_no_patterns);
         result_pr = nullptr;
         m_bindings.shrink(old_sz);
+        m_shifts.shrink(old_sz);
         return true;
     }
 };
@@ -635,6 +700,9 @@ struct bit_blaster_rewriter::imp : public rewriter_tpl<blaster_rewriter_cfg> {
     }
     void push() { m_cfg.push(); }
     void pop(unsigned s) { m_cfg.pop(s); }
+    void start_rewrite() { m_cfg.start_rewrite(); }
+    void end_rewrite(obj_map<func_decl, expr*>& const2bits, ptr_vector<func_decl> & newbits) { m_cfg.end_rewrite(const2bits, newbits); }
+    void get_translation(obj_map<func_decl, expr*>& const2bits, ptr_vector<func_decl> & newbits) { m_cfg.get_translation(const2bits, newbits); }
     unsigned get_num_scopes() const { return m_cfg.get_num_scopes(); }
 };
 
@@ -683,3 +751,14 @@ unsigned bit_blaster_rewriter::get_num_scopes() const {
     return m_imp->get_num_scopes();
 }
 
+void bit_blaster_rewriter::start_rewrite() {
+    m_imp->start_rewrite();
+}
+
+void bit_blaster_rewriter::end_rewrite(obj_map<func_decl, expr*>& const2bits, ptr_vector<func_decl> & newbits) {
+    m_imp->end_rewrite(const2bits, newbits);
+}
+
+void bit_blaster_rewriter::get_translation(obj_map<func_decl, expr*>& const2bits, ptr_vector<func_decl> & newbits) {
+    m_imp->get_translation(const2bits, newbits);
+}

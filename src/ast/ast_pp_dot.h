@@ -6,8 +6,8 @@ Abstract: Pretty-printer for proofs in Graphviz format
 
 #pragma once
 
-#include <iostream>
-#include "ast_pp.h"
+#include <ostream>
+#include "ast/ast_pp.h"
 
 class ast_pp_dot {
     ast_manager &       m_manager;
@@ -21,4 +21,7 @@ class ast_pp_dot {
     ast_manager & get_manager() const { return m_manager; }
 };
 
+std::string escape_dot(std::string const & s);
+
 std::ostream &operator<<(std::ostream &out, const ast_pp_dot & p);
+

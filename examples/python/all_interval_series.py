@@ -8,6 +8,8 @@ from __future__ import print_function
 from z3 import *
 import time
 
+set_option("sat.gc.burst", False)      # disable GC at every search. It is wasteful for these small queries.
+
 def diff_at_j_is_i(xs, j, i):
     assert(0 <= j and j + 1 < len(xs))
     assert(1 <= i and i < len(xs))
@@ -63,13 +65,13 @@ def process_model(s, xij, n):
 def all_models(n):
     count = 0
     s, xij = ais(n)
-    start = time.clock()
+    start = time.time()
     while sat == s.check():
         block = process_model(s, xij, n)
         s.add(Not(And(block)))
         count += 1
     print(s.statistics())
-    print(time.clock() - start)
+    print(time.time() - start)
     print(count)
 
 set_option(verbose=1)  

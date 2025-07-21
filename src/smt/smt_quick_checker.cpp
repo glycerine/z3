@@ -19,6 +19,7 @@ Revision History:
 #include "smt/smt_context.h"
 #include "smt/smt_quick_checker.h"
 #include "ast/ast_pp.h"
+#include <tuple>
 
 namespace smt {
 
@@ -51,10 +52,7 @@ namespace smt {
     bool quick_checker::collector::check_arg(enode * n, func_decl * f, unsigned i) {
         if (!f || !m_conservative)
             return true;
-        enode_vector::const_iterator it  = m_context.begin_enodes_of(f);
-        enode_vector::const_iterator end = m_context.end_enodes_of(f);
-        for (; it != end; ++it) {
-            enode * curr = *it;
+        for (enode * curr : m_context.enodes_of(f)) {
             if (m_context.is_relevant(curr) && curr->is_cgr() && i < curr->get_num_args() && curr->get_arg(i)->get_root() == n->get_root())
                 return true;
         }
@@ -76,10 +74,7 @@ namespace smt {
                     if (s.empty())
                         continue;
                     ns.reset();
-                    enode_vector::const_iterator it  = m_context.begin_enodes_of(f);
-                    enode_vector::const_iterator end = m_context.end_enodes_of(f);
-                    for (; it != end; ++it) {
-                        enode * curr = *it;
+                    for (enode * curr : m_context.enodes_of(f)) {
                         if (m_context.is_relevant(curr) && curr->is_cgr() && check_arg(curr, p, i) && j < curr->get_num_args()) {
                             enode * arg = curr->get_arg(j)->get_root();
                             // intersection
@@ -93,10 +88,7 @@ namespace smt {
                 else {
                     m_already_found[idx] = true;
                     enode_set & s  = m_candidates[idx];
-                    enode_vector::const_iterator it  = m_context.begin_enodes_of(f);
-                    enode_vector::const_iterator end = m_context.end_enodes_of(f);
-                    for (; it != end; ++it) {
-                        enode * curr = *it;
+                    for (enode * curr : m_context.enodes_of(f)) {
                         if (m_context.is_relevant(curr) && curr->is_cgr() && check_arg(curr, p, i) && j < curr->get_num_args()) {
                             enode * arg = curr->get_arg(j)->get_root();
                             s.insert(arg);
@@ -133,22 +125,17 @@ namespace smt {
             enode_vector & v        = candidates[i];
             v.reset();
             enode_set & s           = m_candidates[i];
-            enode_set::iterator it  = s.begin();
-            enode_set::iterator end = s.end();
-            for (; it != end; ++it) {
-                enode * curr = *it;
+            for (enode * curr : s) {
                 v.push_back(curr);
             }
         }
-        TRACE("collector", 
+        TRACE(collector, 
               tout << "candidates:\n";
               for (unsigned i = 0; i < m_num_vars; i++) {
                   tout << "var " << i << ":";
                   enode_vector & v           = candidates[i];
-                  enode_vector::iterator it  = v.begin();
-                  enode_vector::iterator end = v.end();
-                  for (; it != end; ++it)
-                      tout << " #" << (*it)->get_owner_id();
+                  for (enode * n : v) 
+                      tout << " #" << n->get_owner_id();
                   tout << "\n";
               });
     }
@@ -156,7 +143,7 @@ namespace smt {
     void quick_checker::collector::operator()(quantifier * q, bool conservative, vector<enode_vector> & candidates) {
         flet<bool> l(m_conservative, conservative);
         init(q);
-        TRACE("collector", tout << "model checking: #" << q->get_id() << "\n" << mk_pp(q, m_manager) << "\n";);
+        TRACE(collector, tout << "model checking: #" << q->get_id() << "\n" << mk_pp(q, m_manager) << "\n";);
         collect(q->get_expr(), nullptr, 0);
         save_result(candidates);
     }
@@ -172,7 +159,7 @@ namespace smt {
        \brief Instantiate instances unsatisfied by the current model. Return true if new instances were generated.
     */
     bool quick_checker::instantiate_unsat(quantifier * q) {
-        TRACE("quick_checker", tout << "instantiate instances unsatisfied by current model\n" << mk_pp(q, m_manager) << "\n";);
+        TRACE(quick_checker, tout << "instantiate instances unsatisfied by current model\n" << mk_pp(q, m_manager) << "\n";);
         m_candidate_vectors.reset();
         m_collector(q, true, m_candidate_vectors);
         m_num_bindings = q->get_num_decls();
@@ -183,7 +170,7 @@ namespace smt {
        \brief Instantiate instances not satisfied by the current model. Return true if new instances were generated.
     */
     bool quick_checker::instantiate_not_sat(quantifier * q) {
-        TRACE("quick_checker", tout << "instantiate instances not satisfied by current model\n" << mk_pp(q, m_manager) << "\n";);
+        TRACE(quick_checker, tout << "instantiate instances not satisfied by current model\n" << mk_pp(q, m_manager) << "\n";);
         m_candidate_vectors.reset();
         m_collector(q, false, m_candidate_vectors);
         m_num_bindings = q->get_num_decls();
@@ -199,7 +186,7 @@ namespace smt {
             m_candidate_vectors[i].reset();
             sort * s = q->get_decl_sort(i);
             for (unsigned j = 0; j < num_candidates; j++) {
-                if (m_manager.get_sort(candidates[j]) == s) {
+                if (candidates[j]->get_sort() == s) {
                     expr * n = candidates[j];
                     m_context.internalize(n, false);
                     enode * e = m_context.get_enode(n);
@@ -211,7 +198,7 @@ namespace smt {
     }
 
     bool quick_checker::process_candidates(quantifier * q, bool unsat) {
-        ptr_vector<enode> empty_used_enodes;
+        vector<std::tuple<enode *, enode *>> empty_used_enodes;
         buffer<unsigned> szs;
         buffer<unsigned> it;
         for (unsigned i = 0; i < m_num_bindings; i++) {
@@ -221,15 +208,13 @@ namespace smt {
             szs.push_back(sz);
             it.push_back(0);
         }
-        TRACE("quick_checker_sizes", tout << mk_pp(q, m_manager) << "\n"; for (unsigned i = 0; i < szs.size(); i++) tout << szs[i] << " "; tout << "\n";);
-        TRACE("quick_checker_candidates", 
+        TRACE(quick_checker_sizes, tout << mk_pp(q, m_manager) << "\n"; for (unsigned i = 0; i < szs.size(); i++) tout << szs[i] << " "; tout << "\n";);
+        TRACE(quick_checker_candidates, 
               tout << "candidates:\n";
               for (unsigned i = 0; i < m_num_bindings; i++) {
                   enode_vector & v           = m_candidate_vectors[i];
-                  enode_vector::iterator it  = v.begin();
-                  enode_vector::iterator end = v.end();
-                  for (; it != end; ++it)
-                      tout << "#" << (*it)->get_owner_id() << " ";
+                  for (enode * n : v) 
+                      tout << "#" << n->get_owner_id() << " ";
                   tout << "\n";
               });
         bool result = false;
@@ -237,9 +222,9 @@ namespace smt {
         do {
             for (unsigned i = 0; i < m_num_bindings; i++)
                 m_bindings[m_num_bindings - i - 1] = m_candidate_vectors[i][it[i]];
-            if (!m_context.contains_instance(q, m_num_bindings, m_bindings.c_ptr())) {
+            if (!m_context.contains_instance(q, m_num_bindings, m_bindings.data())) {
                 bool is_candidate = false;
-                TRACE("quick_checker", tout << "processing bindings:";
+                TRACE(quick_checker, tout << "processing bindings:";
                       for (unsigned i = 0; i < m_num_bindings; i++) tout << " #" << m_bindings[i]->get_owner_id();
                       tout << "\n";);
                 if (unsat)
@@ -247,11 +232,12 @@ namespace smt {
                 else
                     is_candidate = !check_quantifier(q, true);
                 if (is_candidate) {
-                    TRACE("quick_checker", tout << "found new candidate\n";);
-                    TRACE("quick_checker_sizes", tout << "found new candidate\n"; 
+                    TRACE(quick_checker, tout << "found new candidate\n";);
+                    TRACE(quick_checker_sizes, tout << "found new candidate\n"; 
                           for (unsigned i = 0; i < m_num_bindings; i++) tout << "#" << m_bindings[i]->get_owner_id() << " "; tout << "\n";);
-                    unsigned max_generation = get_max_generation(m_num_bindings, m_bindings.c_ptr());
-                    if (m_context.add_instance(q, nullptr /* no pattern was used */, m_num_bindings, m_bindings.c_ptr(), max_generation,
+                    unsigned max_generation = get_max_generation(m_num_bindings, m_bindings.data());
+                    if (m_context.add_instance(q, nullptr /* no pattern was used */, m_num_bindings, m_bindings.data(), nullptr, 
+                                               max_generation,
                                                0,  // min_top_generation is only available for instances created by the MAM
                                                0,  // max_top_generation is only available for instances created by the MAM
                                                empty_used_enodes))
@@ -259,7 +245,7 @@ namespace smt {
                 }
             }
         }
-        while (product_iterator_next(szs.size(), szs.c_ptr(), it.c_ptr()));
+        while (product_iterator_next(szs.size(), szs.data(), it.data()));
         return result;
     }
 
@@ -311,11 +297,6 @@ namespace smt {
                 return is_true ? any_arg(a, true) : all_args(a, false);
             case OP_AND:
                 return is_true ? all_args(a, true) : any_arg(a, false);
-            case OP_IFF:
-                if (is_true)
-                    return (check(a->get_arg(0), true)  && check(a->get_arg(1), true))  || (check(a->get_arg(0), false) && check(a->get_arg(1), false));
-                else
-                    return (check(a->get_arg(0), true)  && check(a->get_arg(1), false)) || (check(a->get_arg(0), false) && check(a->get_arg(1), true));
             case OP_ITE: 
                 if (check(a->get_arg(0), true))
                     return check(a->get_arg(1), is_true);
@@ -324,6 +305,13 @@ namespace smt {
                 else 
                     return check(a->get_arg(1), is_true) && check(a->get_arg(2), is_true);
             case OP_EQ: 
+                if (m_manager.is_iff(a)) {
+                    if (is_true)
+                        return (check(a->get_arg(0), true)  && check(a->get_arg(1), true))  || (check(a->get_arg(0), false) && check(a->get_arg(1), false));
+                    else
+                        return (check(a->get_arg(0), true)  && check(a->get_arg(1), false)) || (check(a->get_arg(0), false) && check(a->get_arg(1), true));
+                }
+
                 if (is_true) {
                     return canonize(a->get_arg(0)) == canonize(a->get_arg(1));
                 }
@@ -341,7 +329,7 @@ namespace smt {
             }
         }
         expr * new_a = canonize(a);
-        TRACE("quick_checker_canonizer", tout << "before:\n" << mk_pp(a, m_manager) << "\nafter:\n" << mk_pp(new_a, m_manager) << "\n";);
+        TRACE(quick_checker_canonizer, tout << "before:\n" << mk_pp(a, m_manager) << "\nafter:\n" << mk_pp(new_a, m_manager) << "\n";);
         if (m_context.lit_internalized(new_a) && m_context.is_relevant(new_a)) {
             lbool val = m_context.get_assignment(new_a);
             if (val != l_undef)
@@ -370,10 +358,10 @@ namespace smt {
             if (idx >= m_num_bindings)
                 return n;
             // VAR 0 is stored in the last position of m_bindings
-            return m_bindings[m_num_bindings - idx - 1]->get_root()->get_owner();
+            return m_bindings[m_num_bindings - idx - 1]->get_root()->get_expr();
         }
         if (m_context.e_internalized(n))
-            return m_context.get_enode(n)->get_root()->get_owner();
+            return m_context.get_enode(n)->get_root()->get_expr();
         if (!is_app(n) || to_app(n)->get_num_args() == 0)
             return n;
         expr * r;
@@ -392,10 +380,10 @@ namespace smt {
                 has_arg_enodes = false;
         }
         if (has_arg_enodes) {
-            enode * e = m_context.get_enode_eq_to(to_app(n)->get_decl(), num_args, new_arg_enodes.c_ptr());
+            enode * e = m_context.get_enode_eq_to(to_app(n)->get_decl(), num_args, new_arg_enodes.data());
             if (e) {
-                m_canonize_cache.insert(n, e->get_root()->get_owner());
-                return e->get_root()->get_owner();
+                m_canonize_cache.insert(n, e->get_root()->get_expr());
+                return e->get_root()->get_expr();
             }
         }
         // substitute by values in the model
@@ -410,7 +398,7 @@ namespace smt {
             }
         }
         expr_ref new_expr(m_manager);
-        new_expr = m_context.get_rewriter().mk_app(to_app(n)->get_decl(), num_args, new_args.c_ptr());
+        new_expr = m_context.get_rewriter().mk_app(to_app(n)->get_decl(), num_args, new_args.data());
         m_new_exprs.push_back(new_expr);
         m_canonize_cache.insert(n, new_expr);
         return new_expr;

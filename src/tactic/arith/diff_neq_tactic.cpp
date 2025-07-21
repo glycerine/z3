@@ -168,7 +168,7 @@ class diff_neq_tactic : public tactic {
             unsigned sz = g.size();
             for (unsigned i = 0; i < sz; i++) {
                 expr * f = g.form(i);
-                TRACE("diff_neq_tactic", tout << "processing: " << mk_ismt2_pp(f, m) << "\n";);
+                TRACE(diff_neq_tactic, tout << "processing: " << mk_ismt2_pp(f, m) << "\n";);
                 if (u.is_le(f, lhs, rhs))
                     process_le(lhs, rhs);
                 else if (u.is_ge(f, lhs, rhs))
@@ -202,7 +202,7 @@ class diff_neq_tactic : public tactic {
             }
         }
         
-        svector<bool>  m_forbidden;
+        bool_vector  m_forbidden;
         
         // make sure m_forbidden.size() > max upper bound
         void init_forbidden() {
@@ -288,16 +288,16 @@ class diff_neq_tactic : public tactic {
             init_forbidden();
             unsigned nvars = num_vars();
             while (m_stack.size() < nvars) {
-                if (m.canceled())
+                if (!m.inc())
                     throw tactic_exception(m.limit().get_cancel_msg());
-                TRACE("diff_neq_tactic", display_model(tout););
+                TRACE(diff_neq_tactic, display_model(tout););
                 var x = m_stack.size();
                 if (extend_model(x))
                     continue;
                 if (!resolve_conflict())
                     return false;
             }
-            TRACE("diff_neq_tactic", display_model(tout););
+            TRACE(diff_neq_tactic, display_model(tout););
             return true;
         }
 
@@ -313,13 +313,9 @@ class diff_neq_tactic : public tactic {
         }
 
         void operator()(goal_ref const & g, 
-                        goal_ref_buffer & result, 
-                        model_converter_ref & mc, 
-                        proof_converter_ref & pc,
-                        expr_dependency_ref & core) {
-            SASSERT(g->is_well_sorted());
+                        goal_ref_buffer & result) {
             m_produce_models = g->models_enabled();
-            mc = nullptr; pc = nullptr; core = nullptr; result.reset();
+            result.reset();
             tactic_report report("diff-neq", *g);
             fail_if_proof_generation("diff-neq", g);
             fail_if_unsat_core_generation("diff-neq", g);
@@ -328,12 +324,13 @@ class diff_neq_tactic : public tactic {
                 return;
             }
             compile(*g);
-            TRACE("diff_neq_tactic", g->display(tout); display(tout););
+            TRACE(diff_neq_tactic, g->display(tout); display(tout););
             bool r = search();
             report_tactic_progress(":conflicts", m_num_conflicts);
             if (r) {
-                if (m_produce_models)
-                    mc = model2model_converter(mk_model());
+                if (m_produce_models) {
+                    g->add(model2model_converter(mk_model()));
+                }
                 g->reset();
             }
             else {
@@ -341,8 +338,6 @@ class diff_neq_tactic : public tactic {
             }
             g->inc_depth();
             result.push_back(g.get());
-            TRACE("diff_neq", g->display(tout););
-            SASSERT(g->is_well_sorted());
         }
     };
 
@@ -362,13 +357,15 @@ public:
         dealloc(m_imp);
     }
 
+    char const* name() const override { return "diff_neq"; }
+
     void updt_params(params_ref const & p) override {
-        m_params = p;
-        m_imp->updt_params(p);
+        m_params.append(p);
+        m_imp->updt_params(m_params);
     }
 
     void collect_param_descrs(param_descrs & r) override {
-        r.insert("diff_neq_max_k", CPK_UINT, "(default: 1024) maximum variable upper bound for diff neq solver.");
+        r.insert("diff_neq_max_k", CPK_UINT, "maximum variable upper bound for diff neq solver.", "1024");
     }
 
     void collect_statistics(statistics & st) const override {
@@ -383,12 +380,9 @@ public:
        \brief Fix a DL variable in s to 0.
        If s is not really in the difference logic fragment, then this is a NOOP.
     */
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
-        (*m_imp)(in, result, mc, pc, core);
+    void operator()(goal_ref const & in, 
+                    goal_ref_buffer & result) override {
+        (*m_imp)(in, result);
     }
     
     void cleanup() override {

@@ -16,8 +16,7 @@ Author:
 Revision History:
 
 --*/
-#ifndef NLSAT_TYPES_H_
-#define NLSAT_TYPES_H_
+#pragma once
 
 #include "math/polynomial/polynomial.h"
 #include "util/buffer.h"
@@ -33,6 +32,7 @@ namespace nlsat {
 #define NLSAT_VB_LVL 10
     typedef void *                     assumption;
     typedef void *                     assumption_set;
+    typedef void *                     internal_assumption;
 
     typedef sat::bool_var              bool_var;
     typedef sat::bool_var_vector       bool_var_vector;
@@ -75,6 +75,7 @@ namespace nlsat {
         }
     protected:
         friend class solver;
+        friend class simplify;
         kind     m_kind;
         unsigned m_ref_count;
         bool_var m_bool_var;
@@ -93,7 +94,7 @@ namespace nlsat {
         void dec_ref() { SASSERT(m_ref_count > 0); m_ref_count--; }
     };
 
-    typedef ptr_vector<atom> atom_vector;
+    typedef std_vector<atom*> atom_vector;
 
     class ineq_atom : public atom {
         friend class solver;
@@ -161,4 +162,3 @@ namespace nlsat {
     }
 };
 
-#endif

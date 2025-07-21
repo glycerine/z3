@@ -16,30 +16,19 @@ Author:
 Revision History:
 
 --*/
-#ifndef UINT_SET_H_
-#define UINT_SET_H_
+#pragma once
 
 #include "util/util.h"
 #include "util/vector.h"
 
 
 class uint_set : unsigned_vector {
-
+    
 public:
-
+    
     typedef unsigned data;
 
-    uint_set() {}
-
-    uint_set(const uint_set & source) {
-        for (unsigned i = 0; i < source.size(); ++i) {
-            push_back(source[i]);
-        }
-    }
-
-    ~uint_set() {}
-
-    void swap(uint_set & other) {
+    void swap(uint_set & other) noexcept {
         unsigned_vector::swap(other);
     }
 
@@ -91,7 +80,7 @@ public:
 
     // Insert in the this object the elements in the set source.
     uint_set & operator |=(const uint_set & source) {
-        unsigned source_size = source.size();
+        auto source_size = source.size();
         if (source_size > size()) {
             resize(source_size + 1);
         }
@@ -102,7 +91,7 @@ public:
     }
 
     uint_set& operator &=(const uint_set& source) {
-        unsigned source_size = source.size();
+        auto source_size = source.size();
         if (source_size < size()) {
             resize(source_size);
         }
@@ -113,7 +102,7 @@ public:
     }
 
     bool operator==(const uint_set & source) const {
-        unsigned min_size = size();
+        auto min_size = size();
         if (source.size() < min_size) {
             min_size = source.size();
         }
@@ -122,12 +111,12 @@ public:
                 return false;
             }
         }
-        for (unsigned i = min_size; i < size(); ++i) {
+        for (auto i = min_size; i < size(); ++i) {
             if ((*this)[i]) {
                 return false;
             }
         }
-        for (unsigned i = min_size; i < source.size(); ++i) {
+        for (auto i = min_size; i < source.size(); ++i) {
             if (source[i]) {
                 return false;
             }
@@ -142,7 +131,7 @@ public:
 
     // Return true if the this set is a subset of source.
     bool subset_of(const uint_set & source) const {
-        unsigned min_size = size();
+        auto min_size = size();
         if (source.size() < min_size) {
             min_size = source.size();
         }
@@ -151,7 +140,7 @@ public:
                 return false;
             }
         }
-        for (unsigned i = min_size; i < size(); ++i) {
+        for (auto i = min_size; i < size(); ++i) {
             if ((*this)[i]) {
                 return false;
             }
@@ -203,18 +192,11 @@ public:
             m_set(&s), m_index(at_end?s.get_max_elem():0), m_last(s.get_max_elem()) {
             scan();
             SASSERT(invariant());
-          }
+        }
         unsigned operator*() const { return m_index; }
-        bool operator==(iterator const& it) const { return m_index == it.m_index; }
         bool operator!=(iterator const& it) const { return m_index != it.m_index; }
         iterator & operator++() { ++m_index; scan(); return *this; }
         iterator operator++(int) { iterator tmp = *this; ++*this; return tmp; }
-        iterator & operator=(iterator const& other) { 
-            m_set = other.m_set;
-            m_index = other.m_index;
-            m_last = other.m_last;
-            return *this;
-        }
     };
 
     iterator const begin() const { return iterator(*this, false); }
@@ -252,5 +234,152 @@ inline std::ostream & operator<<(std::ostream & target, const uint_set & s) {
     return target;
 }
 
-#endif /* UINT_SET_H_ */
 
+class tracked_uint_set {
+    svector<char>        m_in_set;
+    svector<unsigned>    m_set;
+public:
+    typedef svector<unsigned>::const_iterator iterator;
+    void insert(unsigned v) {
+        m_in_set.reserve(v+1, false);
+        if (m_in_set[v])
+            return;
+        m_in_set[v] = true;
+        m_set.push_back(v);
+    }
+    
+    void remove(unsigned v) {
+        if (contains(v)) {
+            m_in_set[v] = false;
+            auto i = m_set.size();
+            for (; i > 0 && m_set[--i] != v; ) 
+                ;
+            SASSERT(m_set[i] == v);
+            m_set[i] = m_set.back();
+            m_set.pop_back();
+        }
+    }
+    
+    bool contains(unsigned v) const {
+        return v < m_in_set.size() && m_in_set[v] != 0;
+    }
+    
+    bool empty() const {
+        return m_set.empty();
+    }
+    
+    // erase some variable from the set
+    unsigned erase() {
+        SASSERT(!empty());
+        unsigned v = m_set.back();
+        m_set.pop_back();
+        m_in_set[v] = false;
+        return v;
+    }
+    unsigned size() const { return m_set.size(); }
+    iterator begin() const { return m_set.begin(); }
+    iterator end() const { return m_set.end(); }
+    // void reset() { m_set.reset(); m_in_set.reset(); }
+    void reset() { 
+        auto sz = m_set.size();
+        for (unsigned i = 0; i < sz; ++i) m_in_set[m_set[i]] = false;
+        m_set.reset(); 
+    }
+    void finalize() { m_set.finalize(); m_in_set.finalize(); }
+    tracked_uint_set& operator&=(tracked_uint_set const& other) {
+        unsigned j = 0;
+        for (unsigned i = 0; i < m_set.size(); ++i) {
+            if (other.contains(m_set[i])) {
+                m_set[j] = m_set[i];
+                ++j;
+            }
+            else {
+                m_in_set[m_set[i]] = false;
+            }
+        }
+        m_set.resize(j);
+        return *this;
+    }
+    tracked_uint_set& operator|=(tracked_uint_set const& other) {
+        for (unsigned i = 0; i < other.m_set.size(); ++i) {
+            insert(other.m_set[i]);
+        }
+        return *this;
+    }
+};
+
+class indexed_uint_set {
+    unsigned        m_size;
+    unsigned_vector m_elems;
+    unsigned_vector m_index;
+public:
+    indexed_uint_set():
+        m_size(0)
+    {}
+
+    void insert_fresh(unsigned x) {
+        SASSERT(!contains(x));
+        m_index.reserve(x + 1, UINT_MAX);
+        m_elems.reserve(m_size + 1);
+        m_index[x] = m_size;
+        m_elems[m_size] = x;
+        m_size++;
+        SASSERT(contains(x));
+    }
+
+    void insert(unsigned x) {
+        if (!contains(x))
+            insert_fresh(x);
+    }
+    
+    void remove(unsigned x) {
+        SASSERT(contains(x));
+        unsigned y = m_elems[--m_size];
+        if (x != y) {
+            unsigned idx = m_index[x];
+            m_index[y] = idx;
+            m_elems[idx] = y;
+            m_index[x] = m_size;
+            m_elems[m_size] = x; 
+        }
+        SASSERT(!contains(x));
+    }
+
+    unsigned elem_at(unsigned index) {
+        SASSERT(index < m_size);
+        return m_elems[index];
+    }
+    unsigned operator[](unsigned index) const {
+        SASSERT(index < m_size);
+        return m_elems[index];
+    }
+
+    void swap_elems(unsigned i, unsigned j) {
+        if (i == j)
+            return;
+        SASSERT(i < m_size && j < m_size);
+        unsigned x = m_elems[i], y = m_elems[j];
+        m_elems[i] = y; m_elems[j] = x;
+        m_index[x] = j; m_index[y] = i;
+    }
+
+    bool contains(unsigned x) const { return x < m_index.size() && m_index[x] < m_size && m_elems[m_index[x]] == x; }
+    void reset() { m_size = 0; }
+    bool empty() const { return m_size == 0; }    
+    unsigned size() const { return m_size; }
+    unsigned max_var() const { return m_index.size(); }
+    typedef  unsigned_vector::const_iterator iterator;
+    iterator begin() const { return m_elems.begin(); }
+    iterator end() const { return m_elems.begin() + m_size; }
+    
+};
+
+inline std::ostream& operator<<(std::ostream& out, indexed_uint_set const& s) {
+    for (unsigned i : s) out << i << " ";
+    return out;
+}
+
+inline std::ostream& operator<<(std::ostream& out, tracked_uint_set const& s) {
+    for (unsigned i : s) out << i << " ";
+    return out;
+}

@@ -17,6 +17,9 @@ Revision History:
 
 --*/
 #include "ast/ast_util.h"
+#include "ast/ast_pp.h"
+#include "ast/for_each_expr.h"
+#include "ast/arith_decl_plugin.h"
 
 app * mk_list_assoc_app(ast_manager & m, func_decl * f, unsigned num_args, expr * const * args) {
     SASSERT(f->is_associative());
@@ -98,7 +101,7 @@ bool is_atom(ast_manager & m, expr * n) {
         return true;
     SASSERT(is_app(n));
     if (to_app(n)->get_family_id() != m.get_basic_family_id()) {
-        return true;        
+        return true;
     }
     // the other operators of the basic family are not considered atomic: distinct, ite, and, or, iff, xor, not, implies.
     return (m.is_eq(n) && !m.is_bool(to_app(n)->get_arg(0))) || m.is_true(n) || m.is_false(n);
@@ -106,7 +109,7 @@ bool is_atom(ast_manager & m, expr * n) {
 
 
 bool is_literal(ast_manager & m, expr * n) {
-    return 
+    return
         is_atom(m, n) ||
         (m.is_not(n) && is_atom(m, to_app(n)->get_arg(0)));
 }
@@ -128,11 +131,9 @@ bool is_clause(ast_manager & m, expr * n) {
     if (is_literal(m, n))
         return true;
     if (m.is_or(n)) {
-        unsigned num_args = to_app(n)->get_num_args();
-        for (unsigned i = 0; i < num_args; i++) {
-            if (!is_literal(m, to_app(n)->get_arg(i)))
-                return false;
-        }
+        for (expr* arg : *to_app(n))
+            if (!is_literal(m, arg))
+                return false;        
         return true;
     }
     return false;
@@ -187,7 +188,7 @@ expr * mk_not(ast_manager & m, expr * arg) {
     expr * atom;
     if (m.is_not(arg, atom))
         return atom;
-    else if (m.is_true(arg)) 
+    else if (m.is_true(arg))
         return m.mk_false();
     else if (m.is_false(arg))
         return m.mk_true();
@@ -195,10 +196,15 @@ expr * mk_not(ast_manager & m, expr * arg) {
         return m.mk_not(arg);
 }
 
-expr_ref push_not(const expr_ref& e) {
+expr_ref mk_not(const expr_ref& e) {
+    return expr_ref(mk_not(e.m(), e), e.m());
+}
+
+
+expr_ref push_not(const expr_ref& e, unsigned limit) {
     ast_manager& m = e.get_manager();
-    if (!is_app(e)) {
-        return expr_ref(m.mk_not(e), m);
+    if (!is_app(e) || limit == 0) {
+        return mk_not(e);
     }
     app* a = to_app(e);
     if (m.is_and(a)) {
@@ -206,8 +212,8 @@ expr_ref push_not(const expr_ref& e) {
             return expr_ref(m.mk_false(), m);
         }
         expr_ref_vector args(m);
-        for (unsigned i = 0; i < a->get_num_args(); ++i) {
-            args.push_back(push_not(expr_ref(a->get_arg(i), m)));
+        for (expr* arg : *a) {
+            args.push_back(push_not(expr_ref(arg, m), limit-1));
         }
         return mk_or(args);
     }
@@ -216,12 +222,12 @@ expr_ref push_not(const expr_ref& e) {
             return expr_ref(m.mk_true(), m);
         }
         expr_ref_vector args(m);
-        for (unsigned i = 0; i < a->get_num_args(); ++i) {
-            args.push_back(push_not(expr_ref(a->get_arg(i), m)));
+        for (expr* arg : *a) {
+            args.push_back(push_not(expr_ref(arg, m), limit-1));
         }
         return mk_and(args);
     }
-    return expr_ref(mk_not(m, e), m);    
+    return mk_not(e);
 }
 
 expr * expand_distinct(ast_manager & m, unsigned num_args, expr * const * args) {
@@ -230,7 +236,7 @@ expr * expand_distinct(ast_manager & m, unsigned num_args, expr * const * args) 
         for (unsigned j = i + 1; j < num_args; j++)
             new_diseqs.push_back(m.mk_not(m.mk_eq(args[i], args[j])));
     }
-    return mk_and(m, new_diseqs.size(), new_diseqs.c_ptr());
+    return mk_and(m, new_diseqs.size(), new_diseqs.data());
 }
 
 expr* mk_distinct(ast_manager& m, unsigned num_args, expr * const * args) {
@@ -247,52 +253,59 @@ expr* mk_distinct(ast_manager& m, unsigned num_args, expr * const * args) {
 
 expr_ref mk_distinct(expr_ref_vector const& args) {
     ast_manager& m = args.get_manager();
-    return expr_ref(mk_distinct(m, args.size(), args.c_ptr()), m);
+    return expr_ref(mk_distinct(m, args.size(), args.data()), m);
 }
 
 
 void flatten_and(expr_ref_vector& result) {
     ast_manager& m = result.get_manager();
     expr* e1, *e2, *e3;
+    expr_ref_vector pin(m);
+    expr_fast_mark1 seen;
     for (unsigned i = 0; i < result.size(); ++i) {
-        if (m.is_and(result[i].get())) {
-            app* a = to_app(result[i].get());
-            unsigned num_args = a->get_num_args();
-            for (unsigned j = 0; j < num_args; ++j) {
-                result.push_back(a->get_arg(j));
-            }
+        expr* e = result.get(i);
+        if (seen.is_marked(e)) {
+            result[i] = result.back();
+            result.pop_back();
+            --i;
+            continue;
+        }
+        seen.mark(e);
+        pin.push_back(e);
+        if (m.is_and(e)) {
+            app* a = to_app(e);
+            for (expr* arg : *a)
+                result.push_back(arg);
             result[i] = result.back();
             result.pop_back();
             --i;
         }
-        else if (m.is_not(result[i].get(), e1) && m.is_not(e1, e2)) {
+        else if (m.is_not(e, e1) && m.is_not(e1, e2)) {
             result[i] = e2;
             --i;
         }
-        else if (m.is_not(result[i].get(), e1) && m.is_or(e1)) {
+        else if (m.is_not(e, e1) && m.is_or(e1)) {
             app* a = to_app(e1);
-            unsigned num_args = a->get_num_args();
-            for (unsigned j = 0; j < num_args; ++j) {
-                result.push_back(m.mk_not(a->get_arg(j)));
-            }
+            for (expr* arg : *a)
+                result.push_back(mk_not(m, arg));
             result[i] = result.back();
             result.pop_back();
-            --i;                
-        }
-        else if (m.is_not(result[i].get(), e1) && m.is_implies(e1,e2,e3)) {
-            result.push_back(e2);
-            result[i] = m.mk_not(e3);
             --i;
         }
-        else if (m.is_true(result[i].get()) ||
-                 (m.is_not(result[i].get(), e1) &&
+        else if (m.is_not(e, e1) && m.is_implies(e1, e2, e3)) {
+            result.push_back(e2);
+            result[i] = mk_not(m, e3);
+            --i;
+        }
+        else if (m.is_true(e) ||
+                 (m.is_not(e, e1) &&
                   m.is_false(e1))) {
             result[i] = result.back();
             result.pop_back();
-            --i;                
+            --i;
         }
-        else if (m.is_false(result[i].get()) ||
-                 (m.is_not(result[i].get(), e1) &&
+        else if (m.is_false(e) ||
+                 (m.is_not(e, e1) &&
                   m.is_true(e1))) {
             result.reset();
             result.push_back(m.mk_false());
@@ -303,63 +316,106 @@ void flatten_and(expr_ref_vector& result) {
 
 void flatten_and(expr* fml, expr_ref_vector& result) {
     SASSERT(result.get_manager().is_bool(fml));
-    result.push_back(fml);        
+    result.push_back(fml);
     flatten_and(result);
+}
+
+void flatten_and(expr_ref& fml) {
+    expr_ref_vector fmls(fml.get_manager());
+    fmls.push_back(fml);
+    flatten_and(fmls);
+    fml = mk_and(fmls);
 }
 
 void flatten_or(expr_ref_vector& result) {
     ast_manager& m = result.get_manager();
     expr* e1, *e2, *e3;
+    expr_ref_vector pin(m);
+    expr_fast_mark1 seen;
     for (unsigned i = 0; i < result.size(); ++i) {
-        if (m.is_or(result[i].get())) {
-            app* a = to_app(result[i].get());
-            unsigned num_args = a->get_num_args();
-            for (unsigned j = 0; j < num_args; ++j) {
-                result.push_back(a->get_arg(j));
-            }
+        expr* e = result.get(i);
+        if (seen.is_marked(e)) {
+            result[i] = result.back();
+            result.pop_back();
+            --i;
+            continue;
+        }
+        seen.mark(e);
+        pin.push_back(e);
+        if (m.is_or(e)) {
+            app* a = to_app(e);
+            for (expr* arg : *a)
+                result.push_back(arg);
             result[i] = result.back();
             result.pop_back();
             --i;
         }
-        else if (m.is_not(result[i].get(), e1) && m.is_not(e1, e2)) {
+        else if (m.is_not(e, e1) && m.is_not(e1, e2)) {
             result[i] = e2;
             --i;
         }
-        else if (m.is_not(result[i].get(), e1) && m.is_and(e1)) {
+        else if (m.is_not(e, e1) && m.is_and(e1)) {
             app* a = to_app(e1);
-            unsigned num_args = a->get_num_args();
-            for (unsigned j = 0; j < num_args; ++j) {
-                result.push_back(m.mk_not(a->get_arg(j)));
-            }
+            for (expr* arg : *a)
+                result.push_back(mk_not(m, arg));
             result[i] = result.back();
             result.pop_back();
-            --i;                
-        }
-        else if (m.is_implies(result[i].get(),e2,e3)) {
-            result.push_back(e3);
-            result[i] = m.mk_not(e2);
             --i;
         }
-        else if (m.is_false(result[i].get()) ||
-                 (m.is_not(result[i].get(), e1) &&
+        else if (m.is_implies(e,e2,e3)) {
+            result.push_back(e3);
+            result[i] = mk_not(m, e2);
+            --i;
+        }
+        else if (m.is_false(e) ||
+                 (m.is_not(e, e1) &&
                   m.is_true(e1))) {
             result[i] = result.back();
             result.pop_back();
-            --i;                
+            --i;
         }
-        else if (m.is_true(result[i].get()) ||
-                 (m.is_not(result[i].get(), e1) &&
+        else if (m.is_true(e) ||
+                 (m.is_not(e, e1) &&
                   m.is_false(e1))) {
             result.reset();
             result.push_back(m.mk_true());
             return;
         }
-    }        
+    }
 }
 
 
 void flatten_or(expr* fml, expr_ref_vector& result) {
     SASSERT(result.get_manager().is_bool(fml));
-    result.push_back(fml);        
+    result.push_back(fml);
     flatten_or(result);
+}
+
+static app_ref plus(ast_manager& m, expr* a, expr* b) {
+    arith_util arith(m);
+    return app_ref(arith.mk_add(a, b), m);
+}
+
+
+app_ref operator+(expr_ref& a, expr_ref& b) { 
+    return plus(a.m(), a.get(), b.get()); 
+}
+
+bool has_uninterpreted(ast_manager& m, expr* _e) {
+    expr_ref e(_e, m);
+    arith_util au(m);
+    func_decl_ref f_out(m);
+    for (expr* arg : subterms::all(e)) {
+        if (!is_app(arg)) 
+            continue;
+        app* a = to_app(arg);
+        func_decl* f = a->get_decl();
+        if (a->get_num_args() == 0)
+            continue;
+        if (m.is_considered_uninterpreted(f))
+            return true;
+        if (au.is_considered_uninterpreted(f, a->get_num_args(), a->get_args(), f_out))
+            return true;
+    }
+    return false;
 }

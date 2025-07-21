@@ -16,11 +16,10 @@ Author:
 Notes:
 
 --*/
-#ifndef FPA2BV_MODEL_CONVERTER_H_
-#define FPA2BV_MODEL_CONVERTER_H_
+#pragma once
 
 #include "ast/fpa/fpa2bv_converter.h"
-#include "tactic/model_converter.h"
+#include "ast/converters/model_converter.h"
 #include "ast/fpa/bv2fpa_converter.h"
 
 class fpa2bv_model_converter : public model_converter {
@@ -37,15 +36,10 @@ public:
         dealloc(m_bv2fp);
     }
 
-    void operator()(model_ref & md, unsigned goal_idx) override {
-        SASSERT(goal_idx == 0);
-        model * new_model = alloc(model, m);
-        convert(md.get(), new_model);
-        md = new_model;
-    }
-
     void operator()(model_ref & md) override {
-        operator()(md, 0);
+        model_ref new_model = alloc(model, m);
+        convert(md.get(), new_model.get());
+        md = new_model;
     }
 
     void display(std::ostream & out) override;
@@ -63,4 +57,3 @@ protected:
 
 model_converter * mk_fpa2bv_model_converter(ast_manager & m, fpa2bv_converter & conv);
 
-#endif

@@ -7,12 +7,6 @@ Module Name:
 
 Abstract:
 
-    Reduce the number of bits used to encode constants, by using signed bounds.
-    Example: suppose x is a bit-vector of size 8, and we have
-    signed bounds for x such that:
-        -2 <= x <= 2
-    Then, x can be replaced by  ((sign-extend 5) k)
-    where k is a fresh bit-vector constant of size 3.
 
 Author:
 
@@ -20,9 +14,43 @@ Author:
 
 Notes:
 
+Tactic Documentation:
+
+## Tactic reduce-bv-size
+
+### Short Description
+
+Rry to reduce bit-vector sizes using inequalities.
+
+### Long Description
+
+Reduce the number of bits used to encode constants, by using signed bounds.
+Example: suppose $x$ is a bit-vector of size 8, and we have
+signed bounds for $x$ such that:
+
+```
+        -2 <= x <= 2
+```
+
+Then, $x$ can be replaced by  `((sign-extend 5) k)`
+where `k` is a fresh bit-vector constant of size 3.
+
+### Example
+
+```z3
+(declare-const x (_ BitVec 32))
+(assert (bvsle (bvneg (_ bv2 32)) x))
+(assert (bvsle x (_ bv2 32)))
+(assert (= (bvmul x x) (_ bv9 32)))
+(apply (and-then simplify reduce-bv-size))
+```
+
+### Notes
+
+* does not support proofs, nor unsat cores
+
 --*/
-#ifndef BV_SIZE_REDUCTION_TACTIC_H_
-#define BV_SIZE_REDUCTION_TACTIC_H_
+#pragma once
 
 #include "util/params.h"
 class ast_manager;
@@ -32,5 +60,3 @@ tactic * mk_bv_size_reduction_tactic(ast_manager & m, params_ref const & p = par
 /*
   ADD_TACTIC("reduce-bv-size", "try to reduce bit-vector sizes using inequalities.", "mk_bv_size_reduction_tactic(m, p)")
 */
-
-#endif

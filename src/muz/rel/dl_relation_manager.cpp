@@ -105,14 +105,22 @@ namespace datalog {
 
     void relation_manager::store_relation(func_decl * pred, relation_base * rel) {
         SASSERT(rel);
-        relation_map::obj_map_entry * e = m_relations.insert_if_not_there2(pred, 0);
-        if (e->get_data().m_value) {
-            e->get_data().m_value->deallocate();
+        auto& value = m_relations.insert_if_not_there(pred, 0);
+        if (value) {
+            value->deallocate();
         }
         else {
             get_context().get_manager().inc_ref(pred); //dec_ref in reset
         }
-        e->get_data().m_value = rel;
+        value = rel;
+    }
+
+    decl_set relation_manager::collect_predicates() const {
+        decl_set res;
+        for (auto const& kv : m_relations) {
+            res.insert(kv.m_key);
+        }
+        return res;
     }
 
     void relation_manager::collect_non_empty_predicates(decl_set & res) const {
@@ -193,7 +201,7 @@ namespace datalog {
     }
 
     void relation_manager::register_relation_plugin_impl(relation_plugin * plugin) {
-        TRACE("dl", tout << "register: " << plugin->get_name() << "\n";);
+        TRACE(dl, tout << "register: " << plugin->get_name() << "\n";);
         m_relation_plugins.push_back(plugin);
         plugin->initialize(get_next_relation_fid(*plugin));
         if (plugin->get_name() == get_context().default_relation()) {
@@ -210,11 +218,9 @@ namespace datalog {
         if(m_favourite_relation_plugin && m_favourite_relation_plugin->can_handle_signature(s)) {
             return m_favourite_relation_plugin;
         }
-        relation_plugin_vector::iterator rpit = m_relation_plugins.begin();
-        relation_plugin_vector::iterator rpend = m_relation_plugins.end();
-        for(; rpit!=rpend; ++rpit) {
-            if((*rpit)->can_handle_signature(s)) {
-                return *rpit;
+        for (auto * r : m_relation_plugins) {
+            if (r->can_handle_signature(s)) {
+                return r;
             }
         }
         return nullptr;
@@ -232,11 +238,9 @@ namespace datalog {
         if (m_favourite_table_plugin && m_favourite_table_plugin->can_handle_signature(t)) {
             return m_favourite_table_plugin;
         }
-        table_plugin_vector::iterator tpit = m_table_plugins.begin();
-        table_plugin_vector::iterator tpend = m_table_plugins.end();
-        for(; tpit!=tpend; ++tpit) {
-            if((*tpit)->can_handle_signature(t)) {
-                return *tpit;
+        for (auto * a : m_table_plugins) {
+            if (a->can_handle_signature(t)) {
+                return a;
             }
         }
         return nullptr;
@@ -251,11 +255,9 @@ namespace datalog {
     }
 
     relation_plugin * relation_manager::get_relation_plugin(symbol const& s) {
-        relation_plugin_vector::iterator rpit = m_relation_plugins.begin();
-        relation_plugin_vector::iterator rpend = m_relation_plugins.end();
-        for(; rpit!=rpend; ++rpit) {
-            if((*rpit)->get_name()==s) {
-                return *rpit;
+        for (auto* r : m_relation_plugins) {
+            if(r->get_name() == s) {
+                return r;
             }
         }
         return nullptr;
@@ -334,7 +336,7 @@ namespace datalog {
 
         //If there is no plugin to handle the signature, we just create an empty product relation and
         //stuff will be added to it by later operations.
-        TRACE("dl", s.output(get_context().get_manager(), tout << "empty product relation"); tout << "\n";);
+        TRACE(dl, s.output(get_context().get_manager(), tout << "empty product relation"); tout << "\n";);
         return product_relation_plugin::get_plugin(*this).mk_empty(s);
     }
 
@@ -480,46 +482,37 @@ namespace datalog {
     std::string relation_manager::to_nice_string(const relation_signature & s) const {
         std::string res("[");
         bool first = true;
-        relation_signature::const_iterator it = s.begin();
-        relation_signature::const_iterator end = s.end();
-        for(; it!=end; ++it) {
-            if(first) {
+        for (auto const& sig : s) {
+            if (first) {
                 first = false;
             }
             else {
-                res+=',';
+                res += ',';
             }
-            res+=to_nice_string(*it);
+            res += to_nice_string(sig);
         }
-        res+=']';
+        res += ']';
 
         return res;
     }
 
     void relation_manager::display(std::ostream & out) const {
-        relation_map::iterator it=m_relations.begin();
-        relation_map::iterator end=m_relations.end();
-        for(;it!=end;++it) {
-            out << "Table " << it->m_key->get_name() << "\n";
-            it->m_value->display(out);
+        for (auto const& kv : m_relations) {
+            out << "Table " << kv.m_key->get_name() << "\n";
+            kv.m_value->display(out);
         }
     }
 
     void relation_manager::display_relation_sizes(std::ostream & out) const {
-        relation_map::iterator it=m_relations.begin();
-        relation_map::iterator end=m_relations.end();
-        for(;it!=end;++it) {
-            out << "Relation " << it->m_key->get_name() << " has size " 
-                << it->m_value->get_size_estimate_rows() << "\n";
+        for (auto const& kv : m_relations) {
+            out << "Relation " << kv.m_key->get_name() << " has size " 
+                << kv.m_value->get_size_estimate_rows() << "\n";
         }
     }
 
     void relation_manager::display_output_tables(rule_set const& rules, std::ostream & out) const {
         const decl_set & output_preds = rules.get_output_predicates();
-        decl_set::iterator it=output_preds.begin();
-        decl_set::iterator end=output_preds.end();
-        for(; it!=end; ++it) {
-            func_decl * pred = *it;
+        for (func_decl * pred : output_preds) {
             relation_base * rel = try_get_relation(pred);
             if (!rel) {
                 out << "Tuples in " << pred->get_name() << ": \n";
@@ -539,7 +532,7 @@ namespace datalog {
     class relation_manager::empty_signature_relation_join_fn : public relation_join_fn {
     public:
         relation_base * operator()(const relation_base & r1, const relation_base & r2) override {
-            TRACE("dl", tout << r1.get_plugin().get_name() << " " << r2.get_plugin().get_name() << "\n";);
+            TRACE(dl, tout << r1.get_plugin().get_name() << " " << r2.get_plugin().get_name() << "\n";);
             if(r1.get_signature().empty()) {
                 if(r1.empty()) {
                     return r2.get_manager().mk_empty_relation(r2.get_signature(), r2.get_kind());
@@ -620,7 +613,7 @@ namespace datalog {
             (*m_filter)(*t1);
             if( !m_project) {
                 relation_manager & rmgr = t1->get_plugin().get_manager();
-                m_project = rmgr.mk_project_fn(*t1, m_removed_cols.size(), m_removed_cols.c_ptr());
+                m_project = rmgr.mk_project_fn(*t1, m_removed_cols.size(), m_removed_cols.data());
                 if (!m_project) {
                     throw default_exception("projection does not exist");
                 }
@@ -692,7 +685,7 @@ namespace datalog {
             scoped_rel<relation_base> aux = (*m_join)(t1, t2);
             if(!m_project) {
                 relation_manager & rmgr = aux->get_plugin().get_manager();
-                m_project = rmgr.mk_project_fn(*aux, m_removed_cols.size(), m_removed_cols.c_ptr());
+                m_project = rmgr.mk_project_fn(*aux, m_removed_cols.size(), m_removed_cols.data());
                 if(!m_project) {
                     throw default_exception("projection does not exist");
                 }
@@ -746,7 +739,7 @@ namespace datalog {
         if(!res && delta && &tgt.get_plugin()!=&delta->get_plugin() && &src.get_plugin()!=&delta->get_plugin()) {
             res = delta->get_plugin().mk_union_fn(tgt, src, delta);
         }
-        // TRACE("dl", tout << src.get_plugin().get_name() << " " << tgt.get_plugin().get_name() << " " << (res?"created":"not created") << "\n";); 
+        // TRACE(dl, tout << src.get_plugin().get_name() << " " << tgt.get_plugin().get_name() << " " << (res?"created":"not created") << "\n";); 
         return res;
     }
 
@@ -788,7 +781,7 @@ namespace datalog {
             : m_filter(filter), m_project(project) {}
 
         relation_base * operator()(const relation_base & t1) override {
-            TRACE("dl", tout << t1.get_plugin().get_name() << "\n";);
+            TRACE(dl, tout << t1.get_plugin().get_name() << "\n";);
             scoped_rel<relation_base> aux = t1.clone();
             (*m_filter)(*aux);
             relation_base * res = (*m_project)(*aux);
@@ -825,7 +818,7 @@ namespace datalog {
 
         void operator()(relation_base & tgt, const relation_base & intersected_obj) override {
             scoped_rel<relation_base> filtered_rel = (*m_join_fun)(tgt, intersected_obj);
-            TRACE("dl", 
+            TRACE(dl, 
                   tgt.display(tout << "tgt:\n"); 
                   intersected_obj.display(tout << "intersected:\n");
                   filtered_rel->display(tout << "filtered:\n");
@@ -835,9 +828,9 @@ namespace datalog {
                 tgt.swap(*filtered_rel);
             }
             tgt.reset();
-            TRACE("dl", tgt.display(tout << "target reset:\n"); );
+            TRACE(dl, tgt.display(tout << "target reset:\n"); );
             (*m_union_fun)(tgt, *filtered_rel);
-            TRACE("dl", tgt.display(tout << "intersected target:\n"); );
+            TRACE(dl, tgt.display(tout << "intersected target:\n"); );
         }
 
     };
@@ -845,11 +838,11 @@ namespace datalog {
     relation_intersection_filter_fn * relation_manager::try_mk_default_filter_by_intersection_fn(
             const relation_base & tgt, const relation_base & src, unsigned joined_col_cnt, 
             const unsigned * tgt_cols, const unsigned * src_cols) {
-        TRACE("dl_verbose", tout << tgt.get_plugin().get_name() << "\n";);
+        TRACE(dl_verbose, tout << tgt.get_plugin().get_name() << "\n";);
         unsigned_vector join_removed_cols;
         add_sequence(tgt.get_signature().size(), src.get_signature().size(), join_removed_cols);
         scoped_rel<relation_join_fn> join_fun = mk_join_project_fn(tgt, src, joined_col_cnt, tgt_cols, src_cols,
-            join_removed_cols.size(), join_removed_cols.c_ptr(), false);
+            join_removed_cols.size(), join_removed_cols.data(), false);
         if(!join_fun) {
             return nullptr;
         }
@@ -873,7 +866,7 @@ namespace datalog {
 
     relation_intersection_filter_fn * relation_manager::mk_filter_by_intersection_fn(const relation_base & t, 
             const relation_base & src, unsigned joined_col_cnt, const unsigned * t_cols, const unsigned * src_cols) {
-        TRACE("dl_verbose", tout << t.get_plugin().get_name() << "\n";);
+        TRACE(dl_verbose, tout << t.get_plugin().get_name() << "\n";);
         relation_intersection_filter_fn * res = t.get_plugin().mk_filter_by_intersection_fn(t, src, joined_col_cnt, 
             t_cols, src_cols);
         if(!res && &t.get_plugin()!=&src.get_plugin()) {
@@ -887,7 +880,7 @@ namespace datalog {
 
     relation_intersection_filter_fn * relation_manager::mk_filter_by_intersection_fn(const relation_base & tgt, 
             const relation_base & src) {
-        TRACE("dl_verbose", tout << tgt.get_plugin().get_name() << "\n";);
+        TRACE(dl_verbose, tout << tgt.get_plugin().get_name() << "\n";);
         SASSERT(tgt.get_signature()==src.get_signature());
         unsigned sz = tgt.get_signature().size();
         unsigned_vector cols;
@@ -899,7 +892,7 @@ namespace datalog {
     relation_intersection_filter_fn * relation_manager::mk_filter_by_negation_fn(const relation_base & t, 
             const relation_base & negated_obj, unsigned joined_col_cnt, 
             const unsigned * t_cols, const unsigned * negated_cols) { 
-        TRACE("dl", tout << t.get_plugin().get_name() << "\n";);
+        TRACE(dl, tout << t.get_plugin().get_name() << "\n";);
         relation_intersection_filter_fn * res = t.get_plugin().mk_filter_by_negation_fn(t, negated_obj, joined_col_cnt, 
             t_cols, negated_cols);
         if(!res && &t.get_plugin()!=&negated_obj.get_plugin()) {
@@ -1006,7 +999,7 @@ namespace datalog {
     class relation_manager::auxiliary_table_transformer_fn {
         table_fact m_row;
     public:
-        virtual ~auxiliary_table_transformer_fn() {}
+        virtual ~auxiliary_table_transformer_fn() = default;
         virtual const table_signature & get_result_signature() const = 0;
         virtual void modify_fact(table_fact & f) const = 0;
 
@@ -1016,11 +1009,8 @@ namespace datalog {
             SASSERT(plugin.can_handle_signature(res_sign));
             table_base * res = plugin.mk_empty(res_sign);
 
-            table_base::iterator it = t.begin();
-            table_base::iterator end = t.end();
-
-            for(; it!=end; ++it) {
-                it->get_fact(m_row);
+            for (table_base::row_interface& a : t) {
+                a.get_fact(m_row);
                 modify_fact(m_row);
                 res->add_fact(m_row);
             }
@@ -1053,7 +1043,6 @@ namespace datalog {
     class relation_manager::null_signature_table_project_fn : public table_transformer_fn {
         const table_signature m_empty_sig;
     public:
-        null_signature_table_project_fn() : m_empty_sig() {}
         table_base * operator()(const table_base & t) override {
             relation_manager & m = t.get_plugin().get_manager();
             table_base * res = m.mk_empty_table(m_empty_sig);
@@ -1110,7 +1099,7 @@ namespace datalog {
                 if(get_result_signature().functional_columns()!=0) {
                     //to preserve functional columns we need to do the project_with_reduction
                     unreachable_reducer * reducer = alloc(unreachable_reducer);
-                    m_project = rmgr.mk_project_with_reduce_fn(*aux, m_removed_cols.size(), m_removed_cols.c_ptr(), reducer);
+                    m_project = rmgr.mk_project_with_reduce_fn(*aux, m_removed_cols.size(), m_removed_cols.data(), reducer);
                 }
                 else {
                     m_project = rmgr.mk_project_fn(*aux, m_removed_cols);
@@ -1159,7 +1148,7 @@ namespace datalog {
         }
 
         void modify_fact(table_fact & f) const override {
-            permutate_by_cycle(f, m_cycle);
+            permute_by_cycle(f, m_cycle);
         }
 
         table_base * operator()(const table_base & t) override {
@@ -1191,13 +1180,10 @@ namespace datalog {
         table_fact m_row;
     public:
         void operator()(table_base & tgt, const table_base & src, table_base * delta) override {
-            table_base::iterator it = src.begin();
-            table_base::iterator iend = src.end();
+            for (table_base::row_interface& a : src) {
+                a.get_fact(m_row);
 
-            for(; it!=iend; ++it) {
-                it->get_fact(m_row);
-
-                if(delta) {
+                if (delta) {
                     if(!tgt.contains_fact(m_row)) {
                         tgt.add_new_fact(m_row);
                         delta->add_fact(m_row);
@@ -1243,33 +1229,31 @@ namespace datalog {
 
 
     /**
-       An auixiliary class for functors that perform filtering. It performs the table traversal
+       An auxiliary class for functors that perform filtering. It performs the table traversal
        and only asks for each individual row whether it should be removed.
 
        When using this class in multiple inheritance, this class should not be inherited publicly
-       and should be mentioned as last. This should ensure that deteletion of the object will
+       and should be mentioned as last. This should ensure that deletion of the object will
        go well when initiated from a pointer to the first ancestor.
     */
     class relation_manager::auxiliary_table_filter_fn {
         table_fact m_row;
         svector<table_element> m_to_remove;
     public:
-        virtual ~auxiliary_table_filter_fn() {}
+        virtual ~auxiliary_table_filter_fn() = default;
         virtual bool should_remove(const table_fact & f) const = 0;
 
         void operator()(table_base & r) {
             m_to_remove.reset();
             unsigned sz = 0;
-            table_base::iterator it = r.begin();
-            table_base::iterator iend = r.end();
-            for(; it!=iend; ++it) {
-                it->get_fact(m_row);
-                if(should_remove(m_row)) {
-                    m_to_remove.append(m_row.size(), m_row.c_ptr());
+            for (table_base::row_interface& a : r) {
+                a.get_fact(m_row);
+                if (should_remove(m_row)) {
+                    m_to_remove.append(m_row.size(), m_row.data());
                     ++sz;
                 }
             }
-            r.remove_facts(sz, m_to_remove.c_ptr());
+            r.remove_facts(sz, m_to_remove.data());
         }
     };
 
@@ -1390,7 +1374,7 @@ namespace datalog {
         th_rewriter & m_simp;
         app_ref m_condition;
         expr_free_vars m_free_vars;
-        expr_ref_vector m_args;
+        mutable expr_ref_vector m_args;
     public:
         default_table_filter_interpreted_fn(context & ctx, unsigned col_cnt,  app* condition) 
                 : m_ast_manager(ctx.get_manager()),
@@ -1403,13 +1387,13 @@ namespace datalog {
         }
 
         bool should_remove(const table_fact & f) const override {
-            expr_ref_vector& args = const_cast<expr_ref_vector&>(m_args);
+            expr_ref_vector& args = m_args;
 
             args.reset();
             //arguments need to be in reverse order for the substitution
             unsigned col_cnt = f.size();
-            for(int i=col_cnt-1;i>=0;i--) {
-                if(!m_free_vars.contains(i)) {
+            for(int i = col_cnt; i-- > 0;) {
+                if (!m_free_vars.contains(i)) {
                     args.push_back(nullptr);
                     continue; //this variable does not occur in the condition;
                 }
@@ -1418,8 +1402,7 @@ namespace datalog {
                 args.push_back(m_decl_util.mk_numeral(el, m_free_vars[i]));
             }
 
-            expr_ref ground(m_ast_manager);
-            m_vs(m_condition.get(), args.size(), args.c_ptr(), ground);
+            expr_ref ground = m_vs(m_condition.get(), args);
             m_simp(ground);
 
             return m_ast_manager.is_false(ground);
@@ -1456,11 +1439,11 @@ namespace datalog {
                 m_removed_cols(removed_col_cnt, removed_cols) {}
 
         table_base* operator()(const table_base & tb) override {
-            table_base *t2 = tb.clone();
+            scoped_rel<table_base> t2 = tb.clone();
             (*m_filter)(*t2);
             if (!m_project) {
                 relation_manager & rmgr = t2->get_plugin().get_manager();
-                m_project = rmgr.mk_project_fn(*t2, m_removed_cols.size(), m_removed_cols.c_ptr());
+                m_project = rmgr.mk_project_fn(*t2, m_removed_cols.size(), m_removed_cols.data());
                 if (!m_project) {
                     throw default_exception("projection does not exist");
                 }
@@ -1569,11 +1552,10 @@ namespace datalog {
             : m_filter(filter), m_project(project) {}
 
         table_base * operator()(const table_base & t1) override {
-            TRACE("dl", tout << t1.get_plugin().get_name() << "\n";);
+            TRACE(dl, tout << t1.get_plugin().get_name() << "\n";);
             scoped_rel<table_base> aux = t1.clone();
             (*m_filter)(*aux);
-            table_base * res = (*m_project)(*aux);
-            return res;
+            return (*m_project)(*aux);
         }
     };
 
@@ -1606,20 +1588,15 @@ namespace datalog {
             m_union_fn = plugin.mk_union_fn(t, *m_aux_table, static_cast<table_base *>(nullptr));
         }
 
-        ~default_table_map_fn() override {}
-
         void operator()(table_base & t) override {
             SASSERT(t.get_signature()==m_aux_table->get_signature());
             if(!m_aux_table->empty()) {
                 m_aux_table->reset();
             }
 
-
-            table_base::iterator it = t.begin();
-            table_base::iterator iend = t.end();
-            for(; it!=iend; ++it) {
-                it->get_fact(m_curr_fact);
-                if((*m_mapper)(m_curr_fact.c_ptr()+m_first_functional)) {
+            for (table_base::row_interface& a : t) {
+                a.get_fact(m_curr_fact);
+                if((*m_mapper)(m_curr_fact.data()+m_first_functional)) {
                     m_aux_table->add_fact(m_curr_fact);
                 }
             }
@@ -1664,8 +1641,6 @@ namespace datalog {
             m_former_row.resize(get_result_signature().size());
         }
 
-        ~default_table_project_with_reduce_fn() override {}
-
         virtual void modify_fact(table_fact & f) const {
             unsigned ofs=1;
             unsigned r_i=1;
@@ -1699,14 +1674,11 @@ namespace datalog {
             SASSERT(plugin.can_handle_signature(res_sign));
             table_base * res = plugin.mk_empty(res_sign);
 
-            table_base::iterator it = t.begin();
-            table_base::iterator end = t.end();
-
-
-            for(; it!=end; ++it) {
+            table_base::iterator it = t.begin(), end = t.end();
+            for (; it != end; ++it) {
                 mk_project(it);
-                if(!res->suggest_fact(m_former_row)) {
-                    (*m_reducer)(m_former_row.c_ptr()+m_res_first_functional, m_row.c_ptr()+m_res_first_functional);
+                if (!res->suggest_fact(m_former_row)) {
+                    (*m_reducer)(m_former_row.data()+m_res_first_functional, m_row.data()+m_res_first_functional);
                     res->ensure_fact(m_former_row);
                 }
             }

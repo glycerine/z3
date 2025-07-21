@@ -77,16 +77,6 @@ namespace smt {
                 m_value(m),
                 m_eq(true)
             {}
-            clause(clause const& cls):
-                m_lits(cls.m_lits),
-                m_weights(cls.m_weights.m()),
-                m_k(cls.m_k),
-                m_value(cls.m_value),
-                m_eq(cls.m_eq) {
-                for (unsigned i = 0; i < cls.m_weights.size(); ++i) {
-                    m_weights.push_back(cls.m_weights[i]);
-                }
-            }
         };
 
         struct stats {
@@ -108,8 +98,8 @@ namespace smt {
         rational         m_penalty;      // current penalty of soft constraints
         rational         m_best_penalty;
         vector<unsigned_vector>  m_hard_occ, m_soft_occ;  // variable occurrence
-        svector<bool>    m_assignment;   // current assignment.
-        svector<bool>    m_best_assignment;
+        bool_vector    m_assignment;   // current assignment.
+        bool_vector    m_best_assignment;
         expr_ref_vector  m_trail;
         obj_map<expr, unsigned> m_decl2var; // map declarations to Boolean variables.
         ptr_vector<expr> m_var2decl;        // reverse map
@@ -131,9 +121,6 @@ namespace smt {
         {
             reset();
             one = mpz(1);
-        }
-
-        ~imp() {
         }
 
         void reset() {
@@ -179,7 +166,7 @@ namespace smt {
             m_orig_model = mdl;
             for (unsigned i = 0; i < m_var2decl.size(); ++i) {
                 expr_ref tmp(m);
-                m_assignment[i] = mdl->eval(m_var2decl[i], tmp) && m.is_true(tmp);
+                m_assignment[i] = mdl->is_true(m_var2decl[i]);
             }
         }
 
@@ -188,13 +175,13 @@ namespace smt {
             IF_VERBOSE(1, verbose_stream() << "(pb.sls initial penalty: " << m_best_penalty << ")\n";
                        verbose_stream() << "(pb.sls violated: " << m_hard_false.num_elems()
                        << " penalty: " << m_penalty << ")\n";);
-            svector<bool> assignment(m_assignment);
+            bool_vector assignment(m_assignment);
             for (unsigned round = 0; round < 40; ++round) {
                 init_max_flips();
                 while (m_max_flips > 0) {
                     --m_max_flips;
                     literal lit = flip();
-                    if (m.canceled()) {
+                    if (!m.inc()) {
                         return l_undef;
                     }
                     IF_VERBOSE(3, verbose_stream() 
@@ -343,10 +330,7 @@ namespace smt {
             for (unsigned i = 0; i < m_clauses.size(); ++i) {
                 if (!eval(m_clauses[i])) {
                     m_hard_false.insert(i);
-                    expr_ref tmp(m);
-                    if (!m_orig_model->eval(m_orig_clauses[i].get(), tmp)) {
-                        return;
-                    }
+                    expr_ref tmp = (*m_orig_model)(m_orig_clauses[i].get());
                     IF_VERBOSE(0,                               
                                verbose_stream() << "original evaluation: " << tmp << "\n";
                                verbose_stream() << mk_pp(m_orig_clauses[i].get(), m) << "\n";
@@ -360,7 +344,7 @@ namespace smt {
                 }
             }
             m_best_penalty = m_penalty;
-            TRACE("opt", display(tout););
+            TRACE(opt, display(tout););
         }
         
         literal flip() {
@@ -406,10 +390,8 @@ namespace smt {
                 }
                 int new_break_count = flip(~lit);
                 if (-break_count != new_break_count) {
-                    verbose_stream() << lit << "\n";
-                    IF_VERBOSE(0, display(verbose_stream(), cls););
-                    display(verbose_stream());
-                    exit(0);
+                    IF_VERBOSE(0, display(verbose_stream() << lit << "\n", cls);
+                               display(verbose_stream()));
                 }
                 // VERIFY(-break_count == flip(~lit));
             }            
@@ -514,21 +496,20 @@ namespace smt {
                 }
             }                
 
-            TRACE("opt", tout << "flip: " << l << " num false: " << m_hard_false.num_elems() 
+            TRACE(opt, tout << "flip: " << l << " num false: " << m_hard_false.num_elems() 
                   << " penalty: " << m_penalty << " break count: " << break_count << "\n";);
             return break_count;
         }
 
         literal mk_aux_literal(expr* f) {           
             unsigned var;
-            expr_ref tmp(m);
             if (!m_decl2var.find(f, var)) {
                 var = m_hard_occ.size();
                 SASSERT(m_var2decl.size() == var);
                 SASSERT(m_soft_occ.size() == var);
                 m_hard_occ.push_back(unsigned_vector());
                 m_soft_occ.push_back(unsigned_vector());
-                m_assignment.push_back(m_orig_model->eval(f, tmp) && m.is_true(tmp));
+                m_assignment.push_back(m_orig_model->is_true(f));
                 m_decl2var.insert(f, var);
                 m_var2decl.push_back(f);
             }
@@ -679,7 +660,7 @@ namespace smt {
                     coeffs.push_back(pb.get_coeff(f2, i));
                     k += pb.get_coeff(f2, i);
                 }
-                tmp = pb.mk_ge(coeffs.size(), coeffs.c_ptr(), args.c_ptr(), k);
+                tmp = pb.mk_ge(coeffs.size(), coeffs.data(), args.data(), k);
                 return compile_clause(tmp, cls);
             }
             else if (pb.is_ge(f) || pb.is_eq(f)) {

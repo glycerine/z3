@@ -27,7 +27,7 @@ Notes:
 #include "ast/bv_decl_plugin.h"
 #include "ast/rewriter/rewriter_def.h"
 #include "ast/for_each_expr.h"
-#include "util/cooperate.h"
+#include "ast/ast_util.h"
 #include "ast/rewriter/bv_rewriter.h"
 
 class bv1_blaster_tactic : public tactic {
@@ -36,7 +36,8 @@ class bv1_blaster_tactic : public tactic {
         ast_manager &                      m_manager;
         bv_util                            m_util;
         obj_map<func_decl, expr*>          m_const2bits;
-        expr_ref_vector                    m_saved;
+        ptr_vector<func_decl>              m_newbits;
+        ast_ref_vector                     m_saved;
         expr_ref                           m_bit1;
         expr_ref                           m_bit0;
 
@@ -72,7 +73,6 @@ class bv1_blaster_tactic : public tactic {
         bool rewrite_patterns() const { UNREACHABLE(); return false; }
         
         bool max_steps_exceeded(unsigned num_steps) const { 
-            cooperate("bv1 blaster");
             if (memory::get_allocation_size() > m_max_memory)
                 throw tactic_exception(TACTIC_MAX_MEMORY_MSG);
             return num_steps > m_max_steps;
@@ -107,9 +107,12 @@ class bv1_blaster_tactic : public tactic {
             ptr_buffer<expr> bits;
             for (unsigned i = 0; i < bv_size; i++) {
                 bits.push_back(m().mk_fresh_const(nullptr, b));
+                m_newbits.push_back(to_app(bits.back())->get_decl());
+                m_saved.push_back(m_newbits.back());
             }
-            r = butil().mk_concat(bits.size(), bits.c_ptr());
+            r = butil().mk_concat(bits.size(), bits.data());
             m_saved.push_back(r);
+            m_saved.push_back(f);
             m_const2bits.insert(f, r);
             result = r;
         }
@@ -126,7 +129,7 @@ class bv1_blaster_tactic : public tactic {
                 --i;
                 bits.push_back(butil().mk_extract(i, i, t));
             }
-            result = butil().mk_concat(bits.size(), bits.c_ptr());
+            result = butil().mk_concat(bits.size(), bits.data());
         }
         
         void reduce_eq(expr * arg1, expr * arg2, expr_ref & result) {
@@ -141,7 +144,7 @@ class bv1_blaster_tactic : public tactic {
                 --i;
                 new_eqs.push_back(m().mk_eq(bits1[i], bits2[i]));
             }
-            result = m().mk_and(new_eqs.size(), new_eqs.c_ptr());
+            result = mk_and(m(), new_eqs.size(), new_eqs.data());
         }
         
         void reduce_ite(expr * c, expr * t, expr * e, expr_ref & result) {
@@ -152,9 +155,9 @@ class bv1_blaster_tactic : public tactic {
             SASSERT(t_bits.size() == e_bits.size());
             bit_buffer new_ites;
             unsigned num = t_bits.size();
-            for (unsigned i = 0; i < num; i++)
-                new_ites.push_back(m().mk_ite(c, t_bits[i], e_bits[i]));
-            result = butil().mk_concat(new_ites.size(), new_ites.c_ptr());
+            for (unsigned i = 0; i < num; i++)             
+                new_ites.push_back(t_bits[i] == e_bits[i] ? t_bits[i] : m().mk_ite(c, t_bits[i], e_bits[i]));
+            result = butil().mk_concat(new_ites.size(), new_ites.data());
         }
         
         void reduce_num(func_decl * f, expr_ref & result) {
@@ -173,7 +176,7 @@ class bv1_blaster_tactic : public tactic {
                 v = div(v, two);
             }
             std::reverse(bits.begin(), bits.end());
-            result = butil().mk_concat(bits.size(), bits.c_ptr());
+            result = butil().mk_concat(bits.size(), bits.data());
         }
         
         void reduce_extract(func_decl * f, expr * arg, expr_ref & result) {
@@ -189,7 +192,7 @@ class bv1_blaster_tactic : public tactic {
             for (unsigned i = start; i <= end; i++) {
                 bits.push_back(arg_bits[i]);
             }
-            result = butil().mk_concat(bits.size(), bits.c_ptr());
+            result = butil().mk_concat(bits.size(), bits.data());
         }
         
         void reduce_concat(unsigned num, expr * const * args, expr_ref & result) {
@@ -199,9 +202,9 @@ class bv1_blaster_tactic : public tactic {
                 expr * arg = args[i];
                 arg_bits.reset();
                 get_bits(arg, arg_bits);
-                bits.append(arg_bits.size(), arg_bits.c_ptr());
+                bits.append(arg_bits.size(), arg_bits.data());
             }
-            result = butil().mk_concat(bits.size(), bits.c_ptr());
+            result = butil().mk_concat(bits.size(), bits.data());
         }
 
         void reduce_bin_xor(expr * arg1, expr * arg2, expr_ref & result) {
@@ -215,7 +218,7 @@ class bv1_blaster_tactic : public tactic {
             for (unsigned i = 0; i < num; i++) {
                 new_bits.push_back(m().mk_ite(m().mk_eq(bits1[i], bits2[i]), m_bit0, m_bit1));
             }
-            result = butil().mk_concat(new_bits.size(), new_bits.c_ptr());
+            result = butil().mk_concat(new_bits.size(), new_bits.data());
         }
 
         void reduce_xor(unsigned num_args, expr * const * args, expr_ref & result) {
@@ -335,7 +338,7 @@ class bv1_blaster_tactic : public tactic {
             m_rw(m, p) {
         }
 
-        struct not_target {};
+        struct not_target : public std::exception {};
         
         struct visitor {
             family_id m_bv_fid;
@@ -369,7 +372,7 @@ class bv1_blaster_tactic : public tactic {
                     for_each_expr_core<visitor, expr_fast_mark1, false, true>(proc, visited, f);
                 }
             }
-            catch (not_target) {
+            catch (const not_target &) {
                 return false;
             }
             return true;
@@ -379,11 +382,7 @@ class bv1_blaster_tactic : public tactic {
         
         
         void operator()(goal_ref const & g, 
-                        goal_ref_buffer & result, 
-                        model_converter_ref & mc, 
-                        proof_converter_ref & pc,
-                        expr_dependency_ref & core) {
-            mc = nullptr; pc = nullptr; core = nullptr;
+                        goal_ref_buffer & result) {
             
             if (!is_target(*g))
                 throw tactic_exception("bv1 blaster cannot be applied to goal");
@@ -409,7 +408,7 @@ class bv1_blaster_tactic : public tactic {
             }
             
             if (g->models_enabled())
-                mc = mk_bv1_blaster_model_converter(m(), m_rw.cfg().m_const2bits);
+                g->add(mk_bv1_blaster_model_converter(m(), m_rw.cfg().m_const2bits, m_rw.cfg().m_newbits));
             g->inc_depth();
             result.push_back(g.get());
             m_rw.cfg().cleanup();
@@ -434,9 +433,11 @@ public:
         dealloc(m_imp);
     }
 
+    char const* name() const override { return "bv1_blaster"; }
+
     void updt_params(params_ref const & p) override {
-        m_params = p;
-        m_imp->m_rw.cfg().updt_params(p);
+        m_params.append(p);
+        m_imp->m_rw.cfg().updt_params(m_params);
     }
 
     void collect_param_descrs(param_descrs & r) override {
@@ -454,12 +455,9 @@ public:
        It also does not support quantifiers.
        Return a model_converter that converts any model for the updated set into a model for the old set.
     */
-    void operator()(goal_ref const & g,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
-        (*m_imp)(g, result, mc, pc, core);
+    void operator()(goal_ref const & g, 
+                    goal_ref_buffer & result) override {
+        (*m_imp)(g, result);
     }
     
     void cleanup() override {

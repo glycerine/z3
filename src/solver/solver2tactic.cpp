@@ -19,13 +19,13 @@ Notes:
 
 #include "solver/solver.h"
 #include "tactic/tactic.h"
-#include "tactic/filter_model_converter.h"
+#include "ast/converters/generic_model_converter.h"
 #include "solver/solver2tactic.h"
 #include "ast/ast_util.h"
 
 typedef obj_map<expr, expr *> expr2expr_map;
 
-void extract_clauses_and_dependencies(goal_ref const& g, expr_ref_vector& clauses, ptr_vector<expr>& assumptions, expr2expr_map& bool2dep, ref<filter_model_converter>& fmc) {
+void extract_clauses_and_dependencies(goal_ref const& g, expr_ref_vector& clauses, ptr_vector<expr>& assumptions, expr2expr_map& bool2dep, ref<generic_model_converter>& fmc) {
     expr2expr_map dep2bool;
     ptr_vector<expr> deps;
     ast_manager& m = g->m();
@@ -44,10 +44,7 @@ void extract_clauses_and_dependencies(goal_ref const& g, expr_ref_vector& clause
             deps.reset();
             m.linearize(d, deps);
             SASSERT(!deps.empty()); // d != 0, then deps must not be empty
-            ptr_vector<expr>::iterator it  = deps.begin();
-            ptr_vector<expr>::iterator end = deps.end();
-            for (; it != end; ++it) {
-                expr * d = *it;
+            for (expr* d : deps) {
                 if (is_uninterp_const(d) && m.is_bool(d)) {
                     // no need to create a fresh boolean variable for d
                     if (!bool2dep.contains(d)) {
@@ -65,16 +62,16 @@ void extract_clauses_and_dependencies(goal_ref const& g, expr_ref_vector& clause
                         bool2dep.insert(b, d);
                         assumptions.push_back(b);
                         if (!fmc) {
-                            fmc = alloc(filter_model_converter, m);
+                            fmc = alloc(generic_model_converter, m, "solver2tactic");
                         }
-                        fmc->insert(to_app(b)->get_decl());
+                        fmc->hide(to_app(b)->get_decl());
                     }
                     clause.push_back(m.mk_not(b));
                 }
             }
             SASSERT(clause.size() > 1);
             expr_ref cls(m);
-            cls = mk_or(m, clause.size(), clause.c_ptr());
+            cls = mk_or(m, clause.size(), clause.data());
             clauses.push_back(cls);
         }
     }
@@ -101,58 +98,76 @@ public:
         m_solver->collect_param_descrs(r);
     }
 
-    void operator()(/* in */  goal_ref const & in,
-                    /* out */ goal_ref_buffer & result,
-                    /* out */ model_converter_ref & mc,
-                    /* out */ proof_converter_ref & pc,
-                    /* out */ expr_dependency_ref & core) override {
-        pc = nullptr; mc = nullptr; core = nullptr;
+    void operator()(/* in */  goal_ref const & in, 
+                    /* out */ goal_ref_buffer & result) override {
         expr_ref_vector clauses(m);
         expr2expr_map               bool2dep;
         ptr_vector<expr>            assumptions;
-        ref<filter_model_converter> fmc;
+        ref<generic_model_converter> fmc;
         extract_clauses_and_dependencies(in, clauses, assumptions, bool2dep, fmc);
         ref<solver> local_solver = m_solver->translate(m, m_params);
         local_solver->assert_expr(clauses);
-        lbool r = local_solver->check_sat(assumptions.size(), assumptions.c_ptr()); 
+        TRACE(solver2tactic, tout << "clauses asserted\n";);
+        lbool r;
+        try {
+            r = local_solver->check_sat(assumptions.size(), assumptions.data()); 
+        }
+        catch (...) {
+            local_solver->collect_statistics(m_st);
+            throw;
+        }
+        TRACE(solver2tactic, tout << "check sat result " << r << "\n";);
+        proof* pr = local_solver->get_proof();
+        if (pr) in->set(proof2proof_converter(m, pr));
+        local_solver->collect_statistics(m_st);
         switch (r) {
         case l_true: 
             if (in->models_enabled()) {
                 model_ref mdl;
                 local_solver->get_model(mdl);
+                model_converter_ref mc;
                 mc = model2model_converter(mdl.get());
                 mc = concat(fmc.get(), mc.get());
+                mc = concat(local_solver->mc0(), mc.get());
+                in->add(mc.get());
             }
             in->reset();
             result.push_back(in.get());
             break;
         case l_false: {
             in->reset();
-            proof* pr = nullptr;
-            expr_dependency* lcore = nullptr;
-            if (in->proofs_enabled()) {
-                pr = local_solver->get_proof();
-                pc = proof2proof_converter(m, pr);
-            }
+            expr_dependency_ref lcore(m);
             if (in->unsat_core_enabled()) {
-                ptr_vector<expr> core;
+                expr_ref_vector core(m);
                 local_solver->get_unsat_core(core);
-                for (unsigned i = 0; i < core.size(); ++i) {
-                    lcore = m.mk_join(lcore, m.mk_leaf(bool2dep.find(core[i])));
+                for (expr* c : core) {
+                    lcore = m.mk_join(lcore, m.mk_leaf(bool2dep.find(c)));
                 }
             }
             in->assert_expr(m.mk_false(), pr, lcore);
             result.push_back(in.get());
-            core = lcore;
+            in->set(dependency_converter::unit(lcore));
             break;
         }
         case l_undef:
-            if (m.canceled()) {
+            if (!m.inc()) {
                 throw tactic_exception(Z3_CANCELED_MSG);
             }
-            throw tactic_exception(local_solver->reason_unknown().c_str());
+            if (!in->unsat_core_enabled()) {
+                model_converter_ref mc;
+                mc = local_solver->get_model_converter();                
+                mc = concat(fmc.get(), mc.get());            
+                in->reset();
+                in->add(mc.get());
+                unsigned sz = local_solver->get_num_assertions();
+                for (unsigned i = 0; i < sz; ++i) {
+                    in->assert_expr(local_solver->get_assertion(i));
+                }
+            }
+            in->set_reason_unknown(local_solver->reason_unknown());
+            result.push_back(in.get());
+            break;
         }
-        local_solver->collect_statistics(m_st);
     }
 
     void collect_statistics(statistics & st) const override {
@@ -172,6 +187,13 @@ public:
     tactic * translate(ast_manager & m) override {
         return alloc(solver2tactic, m_solver->translate(m, m_params));
     }    
+
+    char const* name() const override { return "solver2tactic"; }
+
+
+    void user_propagate_initialize_value(expr* var, expr* value) override {
+        m_solver->user_propagate_initialize_value(var, value);
+    }
 };
 
 tactic* mk_solver2tactic(solver* s) { return alloc(solver2tactic, s); }

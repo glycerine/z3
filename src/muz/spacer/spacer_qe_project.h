@@ -17,13 +17,12 @@ Author:
 Notes:
 
 --*/
-#ifndef SPACER_QE_PROJECT_H_
-#define SPACER_QE_PROJECT_H_
+#pragma once
 
 #include "model/model.h"
 #include "ast/expr_map.h"
 
-namespace qe {
+namespace spacer_qe {
     /**
        Loos-Weispfenning model-based projection for a basic conjunction.
        Lits is a vector of literals.
@@ -46,4 +45,3 @@ namespace qe {
     void array_project (model& model, app_ref_vector& arr_vars, expr_ref& fml, app_ref_vector& aux_vars, bool reduce_all_selects = false);
 };
 
-#endif

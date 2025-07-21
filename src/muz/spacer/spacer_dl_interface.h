@@ -16,8 +16,7 @@ Revision History:
 
 --*/
 
-#ifndef _SPACER_DL_INTERFACE_H_
-#define _SPACER_DL_INTERFACE_H_
+#pragma once
 
 #include "util/lbool.h"
 #include "muz/base/dl_rule.h"
@@ -79,8 +78,14 @@ public:
 
     proof_ref get_proof() override;
 
+    void add_callback(void *state,
+                      const datalog::t_new_lemma_eh new_lemma_eh,
+                      const datalog::t_predecessor_eh predecessor_eh,
+                      const datalog::t_unfold_eh unfold_eh) override;
+
+    void add_constraint (expr *c, unsigned lvl) override;
+
 };
 }
 
 
-#endif

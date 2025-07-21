@@ -26,6 +26,7 @@ Revision History:
 #include "util/mpff.h"
 #include "util/mpfx.h"
 #include "util/f2n.h"
+#include <iostream>
 
 class subpaving_tactic : public tactic {
 
@@ -36,8 +37,6 @@ class subpaving_tactic : public tactic {
             e2v.mk_inv(m_inv);
         }
 
-        virtual ~display_var_proc() {}
-        
         ast_manager & m() const { return m_inv.get_manager(); }
         
         void operator()(std::ostream & out, subpaving::var x) const override {
@@ -155,7 +154,7 @@ class subpaving_tactic : public tactic {
             m_qm.div(k, n, k);
             if (is_neg(n))
                 lower = !lower;
-            TRACE("subpaving_tactic", tout << x << " " << k << " " << lower << " " << open << "\n";);
+            TRACE(subpaving_tactic, tout << x << " " << k << " " << lower << " " << open << "\n";);
             return m_ctx->mk_ineq(x, k, lower, open);
         }
 
@@ -174,7 +173,7 @@ class subpaving_tactic : public tactic {
             for (unsigned i = 0; i < sz; i++) {
                 ineq_buffer.push_back(mk_ineq(args[i]));
             }
-            m_ctx->add_clause(sz, ineq_buffer.c_ptr());
+            m_ctx->add_clause(sz, ineq_buffer.data());
         }
         
         void internalize(goal const & g) {
@@ -183,7 +182,7 @@ class subpaving_tactic : public tactic {
                     process_clause(g.form(i));
                 }
             }
-            catch (subpaving::exception) {
+            catch (const subpaving::exception &) {
                 throw tactic_exception("failed to internalize goal into subpaving module");
             }
         }
@@ -195,7 +194,7 @@ class subpaving_tactic : public tactic {
             try {
                 (*m_ctx)();
             }
-            catch (subpaving::exception) {
+            catch (const subpaving::exception &) {
                 throw tactic_exception("failed building subpaving tree...");
             }
             if (m_display) {
@@ -220,13 +219,15 @@ public:
         dealloc(m_imp);
     }
 
+    char const* name() const override { return "subpaving"; }
+
     tactic * translate(ast_manager & m) override {
         return alloc(subpaving_tactic, m, m_params);
     }
 
     void updt_params(params_ref const & p) override {
-        m_params = p;
-        m_imp->updt_params(p);
+        m_params.append(p);
+        m_imp->updt_params(m_params);
     }
 
     void collect_param_descrs(param_descrs & r) override {
@@ -241,23 +242,17 @@ public:
         m_stats.reset();
     }
 
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
+    void operator()(goal_ref const & in, 
+                    goal_ref_buffer & result) override {
         try {
             m_imp->process(*in);
             m_imp->collect_statistics(m_stats);
             result.reset();
             result.push_back(in.get());
-            mc   = nullptr;
-            pc   = nullptr;
-            core = nullptr;
         }
         catch (z3_exception & ex) {
             // convert all Z3 exceptions into tactic exceptions
-            throw tactic_exception(ex.msg());
+            throw tactic_exception(ex.what());
         }
     }
     

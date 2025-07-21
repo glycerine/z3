@@ -17,18 +17,11 @@ Revision History:
 
 --*/
 
-#ifndef _SPACER_FARKAS_LEARNER_H_
-#define _SPACER_FARKAS_LEARNER_H_
+#pragma once
 
 #include "ast/ast.h"
 
 namespace spacer {
-
-
-
-
-
-
 
 class farkas_learner {
     typedef obj_hashtable<expr> expr_set;
@@ -63,4 +56,3 @@ public:
 
 }
 
-#endif

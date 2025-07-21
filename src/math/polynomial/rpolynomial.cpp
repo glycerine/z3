@@ -318,7 +318,7 @@ namespace rpolynomial {
             numeral * new_arg = mk_numeral();
             m_manager.set(*new_arg, 1);
             new_args.push_back(to_poly_or_num(new_arg));
-            return mk_poly(new_args.size(), new_args.c_ptr(), x);
+            return mk_poly(new_args.size(), new_args.data(), x);
         }
 
         poly_or_num * unpack(polynomial const * p) {
@@ -361,7 +361,7 @@ namespace rpolynomial {
                 for (unsigned i = 0; i < sz; i++) {
                     new_args.push_back(mul_core(c, _p->arg(i)));
                 }
-                return mk_poly_core(new_args.size(), new_args.c_ptr(), _p->max_var());
+                return mk_poly_core(new_args.size(), new_args.data(), _p->max_var());
             }
         }
 
@@ -401,7 +401,7 @@ namespace rpolynomial {
                 new_args.push_back(add_core(c, _p->arg(0)));
                 for (unsigned i = 1; i < sz; i++)
                     new_args.push_back(_p->arg(1));
-                return mk_poly_core(new_args.size(), new_args.c_ptr(), _p->max_var());
+                return mk_poly_core(new_args.size(), new_args.data(), _p->max_var());
             }
         }
 
@@ -658,9 +658,7 @@ namespace rpolynomial {
         void display(std::ostream & out, polynomial const * p, display_var_proc const & proc, bool use_star) {
             var x      = p->max_var();
             bool first = true;
-            unsigned i = p->size();
-            while (i > 0) {
-                --i;
+            for (unsigned i = p->size(); i-- > 0; ) {
                 poly_or_num * pn = p->arg(i);
                 if (pn == nullptr)
                     continue;
@@ -697,23 +695,19 @@ namespace rpolynomial {
                         display(out, to_poly(pn), proc, use_star);
                     }
                     else {
-                        bool add_paren = false;
-                        if (i > 0)
-                            add_paren = !is_monomial(to_poly(pn));
+                        bool add_paren = !is_monomial(to_poly(pn));
                         if (add_paren)
                             out << "(";
                         display(out, to_poly(pn), proc, use_star);
                         if (add_paren)
                             out << ")";
-                        if (i > 0) {
-                            if (use_star)
-                                out << "*";
-                            else
-                                out << " ";
-                            proc(out, x);
-                            if (i > 1)
-                                out << "^" << i;
-                        }
+                        if (use_star)
+                            out << "*";
+                        else
+                            out << " ";
+                        proc(out, x);
+                        if (i > 1)
+                            out << "^" << i;
                     }
                 }
             }

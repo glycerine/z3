@@ -23,7 +23,7 @@ Notes:
 #include "ast/rewriter/bool_rewriter.h"
 #include "muz/base/dl_util.h"
 #include "ast/for_each_expr.h"
-#include "smt/params/smt_params.h"
+#include "params/smt_params.h"
 #include "model/model.h"
 #include "util/ref_vector.h"
 #include "ast/rewriter/rewriter.h"
@@ -35,7 +35,7 @@ Notes:
 #include "ast/rewriter/expr_replacer.h"
 #include "model/model_smt2_pp.h"
 #include "ast/scoped_proof.h"
-#include "qe/qe_lite.h"
+#include "qe/lite/qe_lite_tactic.h"
 #include "muz/spacer/spacer_qe_project.h"
 #include "model/model_pp.h"
 #include "ast/rewriter/expr_safe_replace.h"
@@ -55,7 +55,7 @@ void qe_project(ast_manager& m, app_ref_vector& vars, expr_ref& fml, model_ref& 
     qe(vars, fml);
     rw(fml);
 
-    TRACE("spacer",
+    TRACE(spacer,
           tout << "After qe_lite:\n";
           tout << mk_pp(fml, m) << "\n";
           tout << "Vars:\n";
@@ -71,10 +71,11 @@ void qe_project(ast_manager& m, app_ref_vector& vars, expr_ref& fml, model_ref& 
         expr_substitution sub(m);
         proof_ref pr(m.mk_asserted(m.mk_true()), m);
         expr_ref bval(m);
+        model::scoped_model_completion _scm(*M, true);
         for (unsigned i = 0; i < vars.size(); i++) {
             if (m.is_bool(vars.get(i))) {
                 // obtain the interpretation of the ith var using model completion
-                VERIFY(M->eval(vars.get(i), bval, true));
+                bval = (*M)(vars.get(i));
                 sub.insert(vars.get(i), bval, pr);
             } else {
                 arith_vars.push_back(vars.get(i));
@@ -85,13 +86,13 @@ void qe_project(ast_manager& m, app_ref_vector& vars, expr_ref& fml, model_ref& 
             rep->set_substitution(&sub);
             (*rep)(fml);
             rw(fml);
-            TRACE("spacer",
+            TRACE(spacer,
                   tout << "Projected Boolean vars:\n" << mk_pp(fml, m) << "\n";
                  );
         }
         // model based projection
         if (!arith_vars.empty()) {
-            TRACE("spacer",
+            TRACE(spacer,
                   tout << "Arith vars:\n";
             for (unsigned i = 0; i < arith_vars.size(); ++i) {
             tout << mk_pp(arith_vars.get(i), m) << "\n";
@@ -99,14 +100,14 @@ void qe_project(ast_manager& m, app_ref_vector& vars, expr_ref& fml, model_ref& 
                  );
             {
                 scoped_no_proof _sp(m);
-                qe::arith_project(*M, arith_vars, fml, map);
+                spacer_qe::arith_project(*M, arith_vars, fml, map);
             }
             SASSERT(arith_vars.empty());
-            TRACE("spacer",
+            TRACE(spacer,
                   tout << "Projected arith vars:\n" << mk_pp(fml, m) << "\n";
                  );
         }
-        SASSERT(M->eval(fml, bval, true) && m.is_true(bval));    // M |= fml
+        SASSERT(M->is_true(fml));
         vars.reset();
         vars.append(arith_vars);
     }

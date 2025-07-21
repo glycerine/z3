@@ -84,7 +84,7 @@ namespace datalog {
             bound_relation const& r2 = get(_r2);
             bound_relation_plugin& p = r1.get_plugin();
             bound_relation* result = dynamic_cast<bound_relation*>(p.mk_full(nullptr, get_result_signature()));
-            result->mk_join(r1, r2, m_cols1.size(), m_cols1.c_ptr(), m_cols2.c_ptr());
+            result->mk_join(r1, r2, m_cols1.size(), m_cols1.data(), m_cols2.data());
             return result;
         }
     };
@@ -108,7 +108,7 @@ namespace datalog {
             bound_relation const& r = get(_r);
             bound_relation_plugin& p = r.get_plugin();
             bound_relation* result = get(p.mk_full(nullptr, get_result_signature()));
-            result->mk_project(r, m_removed_cols.size(), m_removed_cols.c_ptr());
+            result->mk_project(r, m_removed_cols.size(), m_removed_cols.data());
             return result;
         }
     };
@@ -128,7 +128,7 @@ namespace datalog {
             bound_relation const& r = get(_r);
             bound_relation_plugin& p = r.get_plugin();
             bound_relation* result = get(p.mk_full(nullptr, get_result_signature()));
-            result->mk_rename(r, m_cycle.size(), m_cycle.c_ptr());
+            result->mk_rename(r, m_cycle.size(), m_cycle.data());
             return result;
         }
     };
@@ -149,7 +149,7 @@ namespace datalog {
             m_is_widen(is_widen) {            
         }
         void operator()(relation_base & _r, const relation_base & _src, relation_base * _delta) override {
-            TRACE("bound_relation", _r.display(tout << "dst:\n"); _src.display(tout  << "src:\n"););
+            TRACE(bound_relation, _r.display(tout << "dst:\n"); _src.display(tout  << "src:\n"););
             get(_r).mk_union(get(_src), get(_delta), m_is_widen);
         }
     };
@@ -161,9 +161,9 @@ namespace datalog {
             m_is_widen(is_widen) {            
         }
         void operator()(relation_base & _r, const relation_base & _src, relation_base * _delta) override {
-            TRACE("bound_relation", _r.display(tout << "dst:\n"); _src.display(tout  << "src:\n"););   
+            TRACE(bound_relation, _r.display(tout << "dst:\n"); _src.display(tout  << "src:\n"););   
             get(_r).mk_union_i(get_interval_relation(_src), get(_delta), m_is_widen);
-            TRACE("bound_relation", _r.display(tout << "dst':\n"););
+            TRACE(bound_relation, _r.display(tout << "dst':\n"););
         }
     };
     
@@ -343,7 +343,7 @@ namespace datalog {
         //  
 
         void operator()(relation_base& t) override {
-            TRACE("dl", tout << mk_pp(m_cond, m_cond.get_manager()) << "\n"; t.display(tout););
+            TRACE(dl, tout << mk_pp(m_cond, m_cond.get_manager()) << "\n"; t.display(tout););
             bound_relation& r = get(t);
             switch(m_kind) {
             case K_FALSE:
@@ -367,7 +367,7 @@ namespace datalog {
                 UNREACHABLE();
                 break;
             }    
-            TRACE("dl", t.display(tout << "result\n"););   
+            TRACE(dl, t.display(tout << "result\n"););   
         }
 
         bool supports_attachment(relation_base& t) override {
@@ -401,7 +401,7 @@ namespace datalog {
         for (; it != end; ++it) {
             lev.push_back(renaming[*it]);
         }
-        TRACE("dl", 
+        TRACE(dl, 
               tout << "project: ";
               for (unsigned i = 0; i < renaming.size(); ++i) 
                   if (renaming[i] == UINT_MAX) tout << i << " ";
@@ -671,7 +671,7 @@ namespace datalog {
                 conjs.push_back(arith.mk_le(m.mk_var(i, sig[i]), m.mk_var(*it, sig[*it])));
             }
         }
-        bsimp.mk_and(conjs.size(), conjs.c_ptr(), fml);
+        bsimp.mk_and(conjs.size(), conjs.data(), fml);
     }
 
 

@@ -25,6 +25,8 @@ Revision History:
 #include "util/warning.h"
 #include "ast/ast_smt2_pp.h"
 
+namespace {
+
 struct well_sorted_proc {
     ast_manager & m_manager;
     bool          m_error;
@@ -35,9 +37,10 @@ struct well_sorted_proc {
 
     void operator()(quantifier * n) {
         expr const * e  = n->get_expr();
-        if (!m_manager.is_bool(e)) {
+        if (!is_lambda(n) && !m_manager.is_bool(e)) {
             warning_msg("quantifier's body must be a boolean.");
             m_error = true;
+            UNREACHABLE();
         }
     }
 
@@ -46,17 +49,17 @@ struct well_sorted_proc {
         func_decl * decl   = n->get_decl();
         if (num_args != decl->get_arity() && !decl->is_associative() && 
             !decl->is_right_associative() && !decl->is_left_associative()) {
-            TRACE("ws", tout << "unexpected number of arguments.\n" << mk_ismt2_pp(n, m_manager););
+            TRACE(ws, tout << "unexpected number of arguments.\n" << mk_ismt2_pp(n, m_manager););
             warning_msg("unexpected number of arguments.");
             m_error = true;
             return;
         }
 
         for (unsigned i = 0; i < num_args; i++) {
-            sort * actual_sort   = m_manager.get_sort(n->get_arg(i));
+            sort * actual_sort   = n->get_arg(i)->get_sort();
             sort * expected_sort = decl->is_associative() ? decl->get_domain(0) : decl->get_domain(i);
             if (expected_sort != actual_sort) {
-                TRACE("tc", tout << "sort mismatch on argument #" << i << ".\n" << mk_ismt2_pp(n, m_manager);
+                TRACE(tc, tout << "sort mismatch on argument #" << i << ".\n" << mk_ismt2_pp(n, m_manager);
                       tout << "Sort mismatch for argument " << i+1 << " of " << mk_ismt2_pp(n, m_manager, false) << "\n";
                       tout << "Expected sort: " << mk_pp(expected_sort, m_manager) << "\n";
                       tout << "Actual sort:   " << mk_pp(actual_sort, m_manager) << "\n";
@@ -64,16 +67,18 @@ struct well_sorted_proc {
                       );
                 std::ostringstream strm;
                 strm << "Sort mismatch for argument " << i+1 << " of " << mk_ll_pp(n, m_manager, false) << "\n";
-                strm << "Expected sort: " << mk_pp(expected_sort, m_manager) << "\n";
-                strm << "Actual sort:   " << mk_pp(actual_sort, m_manager) << "\n";
-                strm << "Function sort: " << mk_pp(decl, m_manager) << ".";
-                warning_msg("%s", strm.str().c_str());
+                strm << "Expected sort: " << mk_pp(expected_sort, m_manager) << '\n';
+                strm << "Actual sort:   " << mk_pp(actual_sort, m_manager) << '\n';
+                strm << "Function sort: " << mk_pp(decl, m_manager) << '.';
+                warning_msg("%s", std::move(strm).str().c_str());
                 m_error = true;
                 return;
             }
         }
     }
 };
+
+}
 
 bool is_well_sorted(ast_manager const & m, expr * n) {
     well_sorted_proc p(const_cast<ast_manager&>(m));

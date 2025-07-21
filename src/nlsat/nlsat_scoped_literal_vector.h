@@ -17,8 +17,7 @@ Author:
 Revision History:
 
 --*/
-#ifndef NLSAT_SCOPED_LITERAL_VECTOR_H_
-#define NLSAT_SCOPED_LITERAL_VECTOR_H_
+#pragma once
 
 #include "nlsat/nlsat_solver.h"
 
@@ -34,9 +33,8 @@ namespace nlsat {
         bool empty() const { return m_lits.empty(); }
         literal operator[](unsigned i) const { return m_lits[i]; }
         void reset() {
-            unsigned sz = m_lits.size();
-            for (unsigned i = 0; i < sz; i++) {
-                m_solver.dec_ref(m_lits[i]);
+            for (literal l : m_lits) {
+                m_solver.dec_ref(l);
             }
             m_lits.reset();
         }
@@ -49,7 +47,9 @@ namespace nlsat {
             m_solver.dec_ref(m_lits[i]);
             m_lits[i] = l;
         }
-        literal const * c_ptr() const { return m_lits.c_ptr(); }
+        literal const * data() const { return m_lits.data(); }
+        literal const * begin() const { return m_lits.begin(); }
+        literal const * end() const { return m_lits.end(); }
         void shrink(unsigned new_sz) {
             SASSERT(new_sz <= m_lits.size());
             unsigned sz = m_lits.size();
@@ -65,9 +65,9 @@ namespace nlsat {
                 push_back(ls[i]);
         }
         void append(scoped_literal_vector const& ls) {
-            append(ls.size(), ls.c_ptr());
+            append(ls.size(), ls.data());
         }
-        void swap(scoped_literal_vector& other) {
+        void swap(scoped_literal_vector& other) noexcept {
             SASSERT(&m_solver == &other.m_solver);
             m_lits.swap(other.m_lits);
         }
@@ -93,4 +93,3 @@ namespace nlsat {
     };
 };
 
-#endif

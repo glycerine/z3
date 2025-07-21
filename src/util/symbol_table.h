@@ -16,8 +16,7 @@ Author:
 Revision History:
 
 --*/
-#ifndef SYMBOL_TABLE_H_
-#define SYMBOL_TABLE_H_
+#pragma once
 #include "util/vector.h"
 #include "util/hashtable.h"
 #include "util/hash.h"
@@ -32,8 +31,7 @@ class symbol_table {
         symbol   m_key;
         T        m_data;
      
-        key_data() {
-        }
+        key_data() = default;
 
         explicit key_data(symbol k):
             m_key(k) {
@@ -60,10 +58,12 @@ class symbol_table {
     struct hash_entry {
         typedef key_data data;
         key_data m_data;
-     
+
+#if 0
         hash_entry() {
             SASSERT(m_data.m_key == symbol::null);
         }
+#endif
 
         unsigned get_hash() const { 
             return m_data.m_key.hash();
@@ -143,7 +143,6 @@ public:
             if (e != nullptr) {
                 m_trail_stack.push_back(e->m_data);
                 e->m_data.m_data = data;
-                return;
             }
             else {
                 m_trail_stack.push_back(dummy);
@@ -200,5 +199,4 @@ public:
     }
 };
 
-#endif /* SYMBOL_TABLE_H_ */
 

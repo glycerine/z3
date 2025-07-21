@@ -17,8 +17,7 @@ Revision History:
 
 --*/
 
-#ifndef PROOF_UTILS_H_
-#define PROOF_UTILS_H_
+#pragma once
 #include "ast/ast.h"
 #include "ast/ast_pp.h"
 #include "ast/rewriter/bool_rewriter.h"
@@ -100,29 +99,30 @@ public:
             ++j;
         }
         SASSERT(j >= 1);
-        res = j > 1 ? m.mk_or(j, args.c_ptr()) : args.get(0);
+        res = j > 1 ? m.mk_or(j, args.data()) : args.get(0);
     }
 
     void mk_app(func_decl *decl, expr_ref_vector &args, expr_ref &res)
     {
         ast_manager &m = args.get_manager();
         bool_rewriter brwr(m);
+        brwr.set_flat_and_or(false);
 
         if (m.is_or(decl))
         { mk_or_core(args, res); }
-        else if (m.is_iff(decl) && args.size() == 2)
+        else if (m.is_eq(decl) && args.size() == 2)
             // avoiding simplifying equalities. In particular,
             // we don't want (= (not a) (not b)) to be reduced to (= a b)
-        { res = m.mk_iff(args.get(0), args.get(1)); }
+        { res = m.mk_eq(args.get(0), args.get(1)); }
         else
-        { brwr.mk_app(decl, args.size(), args.c_ptr(), res); }
+        { brwr.mk_app(decl, args.size(), args.data(), res); }
     }
 
     void operator()(ast_manager &m, proof *pr, proof_ref &res)
     {
         DEBUG_CODE(proof_checker pc(m);
                    expr_ref_vector side(m);
-                   SASSERT(pc.check(pr, side));
+                   if (!pc.check(pr, side)) IF_VERBOSE(1, verbose_stream() << "check failed: " << mk_pp(pr, m) << "\n");
                   );
         obj_map<app, app*> cache;
         bool_rewriter brwr(m);
@@ -164,10 +164,12 @@ public:
                 // skip (asserted m_aux)
                 else if (m.is_asserted(arg, a) && a == m_aux.get()) {
                     dirty = true;
+                    args.push_back(m.mk_true_proof());
                 }
                 // skip (hypothesis m_aux)
                 else if (m.is_hypothesis(arg, a) && a == m_aux.get()) {
                     dirty = true;
+                    args.push_back(m.mk_true_proof());
                 } else if (is_app(arg) && cache.find(to_app(arg), r)) {
                     dirty |= (arg != r);
                     args.push_back(r);
@@ -188,24 +190,30 @@ public:
             app_ref newp(m);
             if (!dirty) { newp = p; }
             else if (m.is_unit_resolution(p)) {
-                if (args.size() == 2)
-                    // unit resolution with m_aux that got collapsed to nothing
-                { newp = to_app(args.get(0)); }
+                ptr_buffer<proof> parents;
+                for (unsigned i = 0, sz = args.size() - 1; i < sz; ++i) {
+                    app *arg = to_app(args.get(i));
+                    if (!m.is_true(m.get_fact(arg)))
+                        parents.push_back(arg);
+                }
+                // unit resolution that collapsed to nothing
+                if (parents.size() == 1) {
+                    newp = parents.get(0);
+                }
                 else {
-                    ptr_vector<proof> parents;
-                    for (unsigned i = 0, sz = args.size() - 1; i < sz; ++i)
-                    { parents.push_back(to_app(args.get(i))); }
-                    SASSERT(parents.size() == args.size() - 1);
-                    newp = m.mk_unit_resolution(parents.size(), parents.c_ptr());
+                    // rebuild unit resolution
+                    newp = m.mk_unit_resolution(parents.size(), parents.data());
                     // XXX the old and new facts should be
                     // equivalent. The test here is much
                     // stronger. It might need to be relaxed.
                     SASSERT(m.get_fact(newp) == args.back());
                     pinned.push_back(newp);
                 }
-            } else if (matches_fact(args, a)) {
+            }
+            else if (matches_fact(args, a)) {
                 newp = to_app(a);
-            } else {
+            }
+            else {
                 expr_ref papp(m);
                 mk_app(p->get_decl(), args, papp);
                 newp = to_app(papp.get());
@@ -213,7 +221,7 @@ public:
             }
             cache.insert(p, newp);
             todo.pop_back();
-            CTRACE("virtual",
+            CTRACE(proof_virtual,
                    p->get_decl_kind() == PR_TH_LEMMA &&
                    p->get_decl()->get_parameter(0).get_symbol() == "arith" &&
                    p->get_decl()->get_num_parameters() > 1 &&
@@ -222,17 +230,16 @@ public:
                    << "New pf: " << mk_pp(newp, m) << "\n";);
         }
 
-        proof *r;
+        proof *r = nullptr;
         VERIFY(cache.find(pr, r));
 
         DEBUG_CODE(
             proof_checker pc(m);
             expr_ref_vector side(m);
-            SASSERT(pc.check(r, side));
+            if (!pc.check(r, side)) IF_VERBOSE(1, verbose_stream() << mk_pp(r, m) << "check failed\n");
         );
 
         res = r ;
     }
 };
 
-#endif

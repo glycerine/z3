@@ -17,6 +17,7 @@ Revision History:
 
 --*/
 #include "util/vector.h"
+#include <iostream>
 
 static void tst1() {
     svector<int> v1;
@@ -41,7 +42,7 @@ static void tst1() {
         v1.pop_back();
     }
     ENSURE(v1.empty());
-    ENSURE(v1.size() == 0);
+    ENSURE(v1.empty());
     unsigned i = 1000000000;
     while (true) {
         std::cout << "resize " << i << "\n";
@@ -49,7 +50,7 @@ static void tst1() {
             v1.resize(i);
         }
         catch (z3_exception& e) {
-            std::cout << e.msg() << "\n";
+            std::cout << e.what() << "\n";
             break;
         }
         i *= 2;

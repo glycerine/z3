@@ -1,6 +1,7 @@
 #include "math/simplex/model_based_opt.h"
 #include "util/util.h"
 #include "util/uint_set.h"
+#include <iostream>
 
 typedef opt::model_based_opt::var var;
 
@@ -218,6 +219,13 @@ static void test4() {
     std::cout << "u: " << mbo.get_value(u) << "\n";
 }
 
+static void display_project(vector<opt::model_based_opt::def_ref> const& defs) {
+    for (auto const& d : defs) {
+        if (d)
+            std::cout << *d << "\n";
+    }
+}
+
 static void test5() {
     opt::model_based_opt mbo;
     unsigned x = mbo.add_var(rational(2));
@@ -231,13 +239,13 @@ static void test5() {
     add_ineq(mbo, z, 1, u, -1, 1, opt::t_le);
 
     unsigned vars[2] = { y, z };
-    mbo.project(1, vars);    
+    display_project(mbo.project(1, vars, true));    
     mbo.display(std::cout);
 
-    mbo.project(1, vars);    
+    display_project(mbo.project(1, vars, true));    
     mbo.display(std::cout);
 
-    mbo.project(1, vars+1);
+    display_project(mbo.project(1, vars+1, true));
     mbo.display(std::cout);
 
     vector<opt::model_based_opt::row> rows;
@@ -263,7 +271,7 @@ static void test6() {
     add_ineq(mbo, y, 1, w, -1, 1, opt::t_le);
 
     mbo.display(std::cout);
-    mbo.project(1, &y);
+    display_project(mbo.project(1, &y, true));
     mbo.display(std::cout);
 }
 
@@ -285,7 +293,7 @@ static void test7() {
     add_ineq(mbo, y, 1, w, -1, 1, opt::t_lt);
 
     mbo.display(std::cout);
-    mbo.project(1, &y);
+    display_project(mbo.project(1, &y, true));
     mbo.display(std::cout);
 }
 
@@ -306,7 +314,7 @@ static void test8() {
     add_ineq(mbo, y, 1, v, -1, 1, opt::t_le);
 
     mbo.display(std::cout);
-    mbo.project(1, &y);
+    display_project(mbo.project(1, &y, true));
     mbo.display(std::cout);
 }
 
@@ -327,7 +335,7 @@ static void test9() {
     add_ineq(mbo, y, 1, v, -1, 1, opt::t_le);
 
     mbo.display(std::cout);
-    mbo.project(1, &y);
+    display_project(mbo.project(1, &y, true));
     mbo.display(std::cout);
 }
 
@@ -348,17 +356,69 @@ static void test10() {
     add_ineq(mbo, y, 3, v, -6, 1, opt::t_le);
 
     mbo.display(std::cout);
-    mbo.project(1, &y);
+    display_project(mbo.project(1, &y, true));
     mbo.display(std::cout);
-    mbo.project(1, &x0);
+    display_project(mbo.project(1, &x0, true));
     mbo.display(std::cout);
+}
+
+static void test11() {
+    {
+        opt::model_based_opt mbo;
+        unsigned s = mbo.add_var(rational(2), true);
+        unsigned a = mbo.add_var(rational(1), true);
+        unsigned t = mbo.add_var(rational(3), true);
+        
+        add_ineq(mbo, s, 1, a, -2, 0, opt::t_le); // s - 2a <= 0
+        add_ineq(mbo, a, 2, t, -1, 0, opt::t_le); // 2a - t <= 0
+        
+        mbo.display(std::cout);
+        display_project(mbo.project(1, &a, true));
+        mbo.display(std::cout);
+    }
+
+    {
+        opt::model_based_opt mbo;
+        unsigned s = mbo.add_var(rational(3), true);
+        unsigned a = mbo.add_var(rational(2), true);
+        unsigned t = mbo.add_var(rational(4), true);
+        
+        add_ineq(mbo, s, 1, a, -2, 0, opt::t_le); // s - 2a <= 0
+        add_ineq(mbo, a, 2, t, -1, 0, opt::t_le); // 2a - t <= 0
+        
+        mbo.display(std::cout);
+        display_project(mbo.project(1, &a, true));
+        mbo.display(std::cout);
+    }
+
+}
+
+static void test12() {
+    opt::model_based_opt::def_ref d1(nullptr), d2(nullptr), d3(nullptr), d4(nullptr);
+    typedef opt::model_based_opt::var var;
+    d1 = alloc(opt::model_based_opt::var_def, var(1, rational(4)));
+    d1 = *d1 + *alloc(opt::model_based_opt::var_def, var(2, rational(3)));
+    d1 = *d1 + *alloc(opt::model_based_opt::var_def, var(3, rational(5)));
+    d1 = *d1 + rational(8);
+    d1 = *d1 / rational(7);
+    std::cout << *d1 << "\n";
+    d2 = alloc(opt::model_based_opt::var_def, var(3, rational(2)));
+    d2 = *d2 + *alloc(opt::model_based_opt::var_def, var(4, rational(2)));
+    d2 = *d2 + rational(5);
+    d2 = *d2 / rational(3);
+    d2 = *d2 / rational(3);
+
+    std::cout << *d2 << "\n";
+    d1 = d1->substitute(2, *d2);
+    std::cout << *d1 << "\n";
 }
 
 // test with mix of upper and lower bounds
 
 void tst_model_based_opt() {
-    test10();
+    test12();
     return;
+    test10();
     check_random_ineqs();
     test1();
     test2();
@@ -369,4 +429,5 @@ void tst_model_based_opt() {
     test7();
     test8();
     test9();
+    test11();
 }

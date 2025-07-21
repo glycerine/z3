@@ -16,20 +16,27 @@ Author:
 Notes:
 
 --*/
-#ifndef SOLVER_H_
-#define SOLVER_H_
+#pragma once
 
+#include "tactic/user_propagator_base.h"
 #include "solver/check_sat_result.h"
 #include "solver/progress_callback.h"
 #include "util/params.h"
 
 class solver;
+class model_converter;
+
+
 
 class solver_factory {
 public:
-    virtual ~solver_factory() {}
+    virtual ~solver_factory() = default;
     virtual solver * operator()(ast_manager & m, params_ref const & p, bool proofs_enabled, bool models_enabled, bool unsat_core_enabled, symbol const & logic) = 0;
 };
+
+solver_factory * mk_smt_strategic_solver_factory(symbol const & logic = symbol::null);
+
+solver* mk_smt2_solver(ast_manager& m, params_ref const& p, symbol const& logic = symbol::null);
 
 /**
    \brief Abstract interface for making solvers available in the Z3
@@ -42,10 +49,11 @@ public:
      - statistics
      - results based on check_sat_result API
 */
-class solver : public check_sat_result {
-    params_ref m_params;
+class solver : public check_sat_result, public user_propagator::core {
+    params_ref  m_params;
+    symbol      m_cancel_backup_file;
 public:
-    ~solver() override {}
+    solver(ast_manager& m): check_sat_result(m) {}
 
     /**
     \brief Creates a clone of the solver.
@@ -55,18 +63,39 @@ public:
     /**
        \brief Update the solver internal settings. 
     */
-    virtual void updt_params(params_ref const & p) { m_params.copy(p); }
+    virtual void updt_params(params_ref const & p);
+
+    /**
+       \brief reset parameters.
+    */
+    virtual void reset_params(params_ref const& p);
 
     /**
        \brief Retrieve set of parameters set on solver.
      */
-    virtual params_ref const& get_params() { return m_params; }
+    virtual params_ref const& get_params() const { return m_params; }
 
     /**
        \brief Store in \c r a description of the configuration
        parameters available in this solver.
     */
-    virtual void collect_param_descrs(param_descrs & r) {}
+    virtual void collect_param_descrs(param_descrs & r);
+
+    /**
+    * \brief display parameters
+    */
+    std::ostream& display_parameters(std::ostream& out);
+
+    /**
+       \brief Push a parameter state. It is restored upon pop.
+       Only a single scope of push is supported.
+    */
+    virtual void push_params() {}
+
+    /**
+       \brief Pop a parameter state. \sa push_params.
+    */
+    virtual void pop_params() {}
     
     /**
        \brief Enable/Disable model generation for this solver object.
@@ -79,14 +108,26 @@ public:
     /**
        \brief Add a new formula to the assertion stack.
     */
-    virtual void assert_expr(expr * t) = 0;
+    void assert_expr(expr* f);
+
+    virtual void assert_expr_core(expr * t) = 0;
 
     void assert_expr(expr_ref_vector const& ts) { 
-        for (unsigned i = 0; i < ts.size(); ++i) assert_expr(ts[i]); 
+        for (expr* e : ts) assert_expr(e);
     }
 
+    virtual void set_phase(expr* e) = 0;
+    virtual void move_to_front(expr* e) = 0; 
+
+    class phase { public: virtual ~phase() = default; };
+    
+    virtual phase* get_phase() = 0;
+
+    virtual void set_phase(phase* p) = 0;
+
+
     void assert_expr(ptr_vector<expr> const& ts) { 
-        for (unsigned i = 0; i < ts.size(); ++i) assert_expr(ts[i]); 
+        for (expr* e : ts) assert_expr(e);
     }
 
     /**
@@ -94,7 +135,10 @@ public:
        The propositional variable \c a is used to track the use of \c t in a proof
        of unsatisfiability.
     */
-    virtual void assert_expr(expr * t, expr * a) = 0;
+
+    void assert_expr(expr * t, expr* a);
+
+    virtual void assert_expr_core2(expr * t, expr * a) = 0;
 
     /**
        \brief Create a backtracking point.
@@ -116,12 +160,26 @@ public:
        
        If it is unsatisfiable, and unsat-core generation is enabled. Then, the unsat-core is a subset of these assumptions.
     */
-    virtual lbool check_sat(unsigned num_assumptions, expr * const * assumptions) = 0;
 
-    lbool check_sat(expr_ref_vector const& asms) { return check_sat(asms.size(), asms.c_ptr()); }
+    lbool check_sat(unsigned num_assumptions, expr * const * assumptions);
+
+    lbool check_sat(expr_ref_vector const& asms) { return check_sat(asms.size(), asms.data()); }
     
-    lbool check_sat(app_ref_vector const& asms) { return check_sat(asms.size(), (expr* const*)asms.c_ptr()); }
+    lbool check_sat(app_ref_vector const& asms) { return check_sat(asms.size(), (expr* const*)asms.data()); }
 
+    lbool check_sat() { return check_sat(0, nullptr); }
+
+    /**
+       \brief Check satisfiability modulo a cube and a clause.
+
+       The cube corresponds to auxiliary assumptions. The clause as an auxiliary disjunction that is also
+       assumed for the check.
+    */
+    virtual lbool check_sat_cc(expr_ref_vector const& cube, vector<expr_ref_vector> const& clauses) {
+        if (clauses.empty()) return check_sat(cube.size(), cube.data());
+        NOT_IMPLEMENTED_YET();
+        return l_undef;
+    }
 
     /**
        \brief Set a progress callback procedure that is invoked by this solver during check_sat.
@@ -144,6 +202,8 @@ public:
     \brief Retrieves assertions as a vector.
     */
     void get_assertions(expr_ref_vector& fmls) const;
+
+    expr_ref_vector get_assertions() const;
 
     /**
     \brief The number of tracked assumptions (see assert_expr(t, a)).
@@ -179,9 +239,62 @@ public:
     virtual lbool preferred_sat(expr_ref_vector const& asms, vector<expr_ref_vector>& cores);
 
     /**
+       \brief extract a lookahead candidates for branching.
+    */
+
+    virtual expr_ref_vector cube(expr_ref_vector& vars, unsigned backtrack_level) = 0;
+
+    /**
+       \brief retrieve congruence closure root.
+    */
+    virtual expr* congruence_root(expr* e) = 0;
+
+    /**
+       \brief retrieve congruence closure sibling
+    */
+    virtual expr* congruence_next(expr* e) = 0;
+
+    /**
+       \brief expose explanation for congruence.
+    */
+    virtual expr_ref congruence_explain(expr* a, expr* b) = 0;
+
+    struct solution {
+        expr* var;
+        expr_ref term;
+        expr_ref guard;
+    };
+
+    virtual void solve_for(vector<solution>& s) {}
+
+    /**
        \brief Display the content of this solver.
     */
     virtual std::ostream& display(std::ostream & out, unsigned n = 0, expr* const* assumptions = nullptr) const;
+
+    /**
+       \brief Display the content of this solver in DIMACS format
+    */
+    std::ostream& display_dimacs(std::ostream & out, bool include_names = true) const;
+
+    /**
+       \brief expose model converter when solver produces partially reduced set of assertions.
+     */
+
+    virtual model_converter_ref get_model_converter() const { return m_mc0; }
+
+    /**
+       \brief extract units from solver.
+    */
+    expr_ref_vector get_units();
+
+    virtual void get_units_core(expr_ref_vector& units) {} 
+
+    expr_ref_vector get_non_units();
+
+    virtual expr_ref_vector get_trail(unsigned max_level) = 0; // { return expr_ref_vector(get_manager()); }
+    
+    virtual void get_levels(ptr_vector<expr> const& vars, unsigned_vector& depth) = 0;
 
     class scoped_push {
         solver& s;
@@ -191,13 +304,23 @@ public:
         ~scoped_push() { if (!m_nopop) s.pop(1); }
         void disable_pop() { m_nopop = true; }
     };
- 
+
+    virtual lbool check_sat_core(unsigned num_assumptions, expr * const * assumptions) = 0;
+
 protected:
 
     virtual lbool get_consequences_core(expr_ref_vector const& asms, expr_ref_vector const& vars, expr_ref_vector& consequences);
 
+    void dump_state(unsigned sz, expr* const* assumptions);
+
     bool is_literal(ast_manager& m, expr* e);
+
 
 };
 
-#endif
+typedef ref<solver> solver_ref;
+
+inline std::ostream& operator<<(std::ostream& out, solver const& s) {
+    return s.display(out);
+}
+

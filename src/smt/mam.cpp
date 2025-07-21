@@ -16,15 +16,18 @@ Author:
 Revision History:
 
 --*/
-#include "smt/mam.h"
-#include "smt/smt_context.h"
+#include <algorithm>
+
 #include "util/pool.h"
-#include "ast/ast_pp.h"
-#include "ast/ast_ll_pp.h"
 #include "util/trail.h"
 #include "util/stopwatch.h"
+#include "ast/ast_pp.h"
+#include "ast/ast_ll_pp.h"
 #include "ast/ast_smt2_pp.h"
-#include<algorithm>
+#include "smt/mam.h"
+#include "smt/smt_context.h"
+
+using namespace smt;
 
 // #define _PROFILE_MAM
 
@@ -52,24 +55,9 @@ Revision History:
 
 #define IS_CGR_SUPPORT true
 
-namespace smt {
-    // ------------------------------------
-    //
-    // Trail
-    //
-    // ------------------------------------
+namespace {
 
     class mam_impl;
-
-    typedef trail_stack<mam_impl> mam_trail_stack;
-
-    typedef trail<mam_impl> mam_trail;
-
-    template<typename T>
-    class mam_value_trail : public value_trail<mam_impl, T> {
-    public:
-        mam_value_trail(T & value):value_trail<mam_impl, T>(value) {}
-    };
 
 
     // ------------------------------------
@@ -78,7 +66,7 @@ namespace smt {
     //
     // ------------------------------------
     class label_hasher {
-        svector<char>               m_lbl2hash;        // cache: lbl_id -> hash
+        svector<signed char>             m_lbl2hash;        // cache: lbl_id -> hash
 
         void mk_lbl_hash(unsigned lbl_id) {
             unsigned a = 17;
@@ -90,7 +78,7 @@ namespace smt {
 
     public:
         unsigned char operator()(func_decl * lbl) {
-            unsigned lbl_id = lbl->get_decl_id();
+            unsigned lbl_id = lbl->get_small_id();
             if (lbl_id >= m_lbl2hash.size())
                 m_lbl2hash.resize(lbl_id + 1, -1);
             if (m_lbl2hash[lbl_id] == -1) {
@@ -133,7 +121,7 @@ namespace smt {
 
     struct instruction {
         opcode         m_opcode;
-        instruction *  m_next;
+        instruction* m_next = nullptr;
 #ifdef _PROFILE_MAM
         unsigned       m_counter; // how often it was executed
 #endif
@@ -383,12 +371,6 @@ namespace smt {
     //
     // ------------------------------------
 
-    inline enode * get_enode(context & ctx, app * n) {
-        SASSERT(ctx.e_internalized(n));
-        enode * e = ctx.get_enode(n);
-        SASSERT(e);
-        return e;
-    }
     inline enode * mk_enode(context & ctx, quantifier * qa, app * n) {
         ctx.internalize(n, false, ctx.get_generation(qa));
         enode * e = ctx.get_enode(n);
@@ -400,7 +382,7 @@ namespace smt {
         label_hasher &             m_lbl_hasher;
         func_decl *                m_root_lbl;
         unsigned                   m_num_args; //!< we need this information to avoid the nary *,+ crash bug
-        unsigned char              m_filter_candidates;
+        bool                       m_filter_candidates;
         unsigned                   m_num_regs;
         unsigned                   m_num_choices;
         instruction *              m_root;
@@ -443,11 +425,18 @@ namespace smt {
         }
 
 #ifdef Z3DEBUG
+        inline enode * get_enode(context & ctx, app * n) const {
+            SASSERT(ctx.e_internalized(n));
+            enode * e = ctx.get_enode(n);
+            SASSERT(e);
+            return e;
+        }
+
         void display_label_hashes_core(std::ostream & out, app * p) const {
             if (p->is_ground()) {
                 enode * e = get_enode(*m_context, p);
                 SASSERT(e->has_lbl_hash());
-                out << "#" << e->get_owner_id() << ":" << e->get_lbl_hash() << " ";
+                out << "#" << e->get_expr_id() << ":" << e->get_lbl_hash() << " ";
             }
             else {
                 out << p->get_decl()->get_name() << ":" << m_lbl_hasher(p->get_decl()) << " ";
@@ -530,7 +519,7 @@ namespace smt {
         }
 
         bool filter_candidates() const {
-            return m_filter_candidates != 0;
+            return m_filter_candidates;
         }
 
         const instruction * get_root() const {
@@ -569,10 +558,8 @@ namespace smt {
             if (m_context) {
                 ast_manager & m = m_context->get_manager();
                 out << "patterns:\n";
-                ptr_vector<app>::const_iterator it  = m_patterns.begin();
-                ptr_vector<app>::const_iterator end = m_patterns.end();
-                for (; it != end; ++it)
-                    out << mk_pp(*it, m) << "\n";
+                for (app* a : m_patterns) 
+                    out << mk_pp(a, m) << "\n";
             }
 #endif
             out << "function: " << m_root_lbl->get_name();
@@ -586,10 +573,12 @@ namespace smt {
         }
     };
 
-    inline std::ostream & operator<<(std::ostream & out, code_tree const & tree) {
+#ifdef _TRACE
+    std::ostream & operator<<(std::ostream & out, code_tree const & tree) {
         tree.display(out);
         return out;
     }
+#endif
 
     // ------------------------------------
     //
@@ -599,7 +588,7 @@ namespace smt {
 
     class code_tree_manager {
         label_hasher &    m_lbl_hasher;
-        mam_trail_stack & m_trail_stack;
+        trail_stack &     m_trail_stack;
         region &          m_region;
 
         template<typename OP>
@@ -632,7 +621,7 @@ namespace smt {
         }
 
     public:
-        code_tree_manager(label_hasher & h, mam_trail_stack & s):
+        code_tree_manager(label_hasher & h, trail_stack & s):
             m_lbl_hasher(h),
             m_trail_stack(s),
             m_region(s.get_region()) {
@@ -757,20 +746,20 @@ namespace smt {
         }
 
         void set_next(instruction * instr, instruction * new_next) {
-            m_trail_stack.push(mam_value_trail<instruction*>(instr->m_next));
+            m_trail_stack.push(value_trail<instruction*>(instr->m_next));
             instr->m_next = new_next;
         }
 
         void save_num_regs(code_tree * tree) {
-            m_trail_stack.push(mam_value_trail<unsigned>(tree->m_num_regs));
+            m_trail_stack.push(value_trail<unsigned>(tree->m_num_regs));
         }
 
         void save_num_choices(code_tree * tree) {
-            m_trail_stack.push(mam_value_trail<unsigned>(tree->m_num_choices));
+            m_trail_stack.push(value_trail<unsigned>(tree->m_num_choices));
         }
 
         void insert_new_lbl_hash(filter * instr, unsigned h) {
-            m_trail_stack.push(mam_value_trail<approx_set>(instr->m_lbl_set));
+            m_trail_stack.push(value_trail<approx_set>(instr->m_lbl_set));
             instr->m_lbl_set.insert(h);
         }
     };
@@ -783,7 +772,7 @@ namespace smt {
 
     class compiler {
         context &               m_context;
-        ast_manager &           m_ast_manager;
+        ast_manager &           m;
         code_tree_manager &     m_ct_manager;
         label_hasher &          m_lbl_hasher;
         bool                    m_use_filters;
@@ -796,7 +785,7 @@ namespace smt {
         code_tree *             m_tree;
         unsigned                m_num_choices;
         bool                    m_is_tmp_tree;
-        svector<bool>           m_mp_already_processed;
+        bool_vector           m_mp_already_processed;
         obj_map<expr, unsigned> m_matched_exprs;
 
         struct pcheck_checked {
@@ -813,28 +802,25 @@ namespace smt {
         unsigned_vector         m_to_reset;
         ptr_vector<instruction> m_compatible;
         ptr_vector<instruction> m_incompatible;
-
         ptr_vector<instruction> m_seq;
 
         void set_register(unsigned reg, expr * p) {
-            m_registers.setx(reg, p, 0);
+            m_registers.setx(reg, p, nullptr);
         }
 
         check_mark get_check_mark(unsigned reg) const {
             return m_mark.get(reg, NOT_CHECKED);
         }
 
-        void set_check_mark(unsigned reg, check_mark m) {
-            m_mark.setx(reg, m, NOT_CHECKED);
+        void set_check_mark(unsigned reg, check_mark cm) {
+            m_mark.setx(reg, cm, NOT_CHECKED);
         }
 
         void init(code_tree * t, quantifier * qa, app * mp, unsigned first_idx) {
-            SASSERT(m_ast_manager.is_pattern(mp));
+            SASSERT(m.is_pattern(mp));
 #ifdef Z3DEBUG
-            svector<check_mark>::iterator it  = m_mark.begin();
-            svector<check_mark>::iterator end = m_mark.end();
-            for (; it != end; ++it) {
-                SASSERT(*it == NOT_CHECKED);
+            for (auto cm : m_mark) {
+                SASSERT(cm == NOT_CHECKED);
             }
 #endif
             m_tree        = t;
@@ -865,9 +851,7 @@ namespace smt {
            That is, during execution time, the variables will be already bound
          */
         bool all_args_are_bound_vars(app * n) {
-            unsigned num_args = n->get_num_args();
-            for (unsigned i = 0; i < num_args; i++) {
-                expr * arg = n->get_arg(i);
+            for (expr* arg : *n) {
                 if (!is_var(arg))
                     return false;
                 if (m_vars[to_var(arg)->get_idx()] == -1)
@@ -884,9 +868,7 @@ namespace smt {
             if (n->is_ground()) {
                 return;
             }
-            unsigned num_args = n->get_num_args();
-            for (unsigned i = 0; i < num_args; i++) {
-                expr * arg = n->get_arg(i);
+            for (expr* arg : *n) {
                 if (is_var(arg)) {
                     sz++;
                     unsigned var_id = to_var(arg)->get_idx();
@@ -924,16 +906,14 @@ namespace smt {
         void linearise_core() {
             m_aux.reset();
             app *         first_app = nullptr;
-            unsigned      first_app_reg;
-            unsigned      first_app_sz;
-            unsigned      first_app_num_unbound_vars;
+            unsigned      first_app_reg = 0;
+            unsigned      first_app_sz = 0;
+            unsigned      first_app_num_unbound_vars = 0;
             // generate first the non-BIND operations
-            unsigned_vector::iterator it  = m_todo.begin();
-            unsigned_vector::iterator end = m_todo.end();
-            for (; it != end; ++it) {
-                unsigned reg = *it;
+            for (unsigned reg : m_todo) {
                 expr *  p    = m_registers[reg];
                 SASSERT(!is_quantifier(p));
+                TRACE(mam, tout << "lin: " << reg << " " << get_check_mark(reg) << " " << is_var(p) << "\n";);
                 if (is_var(p)) {
                     unsigned var_id = to_var(p)->get_idx();
                     if (m_vars[var_id] != -1)
@@ -942,6 +922,7 @@ namespace smt {
                         m_vars[var_id] = reg;
                     continue;
                 }
+
 
                 SASSERT(is_app(p));
 
@@ -1018,7 +999,7 @@ namespace smt {
                         SASSERT(m_vars[to_var(arg)->get_idx()] != -1);
                         iregs.push_back(m_vars[to_var(arg)->get_idx()]);
                     }
-                    m_seq.push_back(m_ct_manager.mk_is_cgr(lbl, first_app_reg, num_args, iregs.c_ptr()));
+                    m_seq.push_back(m_ct_manager.mk_is_cgr(lbl, first_app_reg, num_args, iregs.data()));
                 }
                 else {
                     // Generate a BIND operation for this application.
@@ -1099,7 +1080,7 @@ namespace smt {
             }
             unsigned oreg        = m_tree->m_num_regs;
             m_tree->m_num_regs  += 1;
-            m_seq.push_back(m_ct_manager.mk_get_cgr(n->get_decl(), oreg, num_args, iregs.c_ptr()));
+            m_seq.push_back(m_ct_manager.mk_get_cgr(n->get_decl(), oreg, num_args, iregs.data()));
             return oreg;
         }
 
@@ -1213,7 +1194,7 @@ namespace smt {
                         }
                     }
                     SASSERT(joints.size() == num_args);
-                    m_seq.push_back(m_ct_manager.mk_cont(lbl, num_args, oreg, s, joints.c_ptr()));
+                    m_seq.push_back(m_ct_manager.mk_cont(lbl, num_args, oreg, s, joints.data()));
                     m_num_choices++;
                     while (!m_todo.empty())
                         linearise_core();
@@ -1237,22 +1218,16 @@ namespace smt {
                 linearise_multi_pattern(first_idx);
             }
 
-#ifdef Z3DEBUG
-            for (unsigned i = 0; i < m_qa->get_num_decls(); i++) {
-                CTRACE("mam_new_bug", m_vars[i] < 0, tout << mk_ismt2_pp(m_qa, m_ast_manager) << "\ni: " << i << " m_vars[i]: " << m_vars[i] << "\n";
-                       tout << "m_mp:\n" << mk_ismt2_pp(m_mp, m_ast_manager) << "\n";
-                       tout << "tree:\n" << *m_tree << "\n";
-                       );
-                SASSERT(m_vars[i] >= 0);
-            }
-#endif
+            // check that all variables are captured by pattern.
+            for (unsigned i = 0; i < m_qa->get_num_decls(); i++) 
+                if (m_vars[i] == -1) 
+                    return;
+
             SASSERT(head->m_next == 0);
+
             m_seq.push_back(m_ct_manager.mk_yield(m_qa, m_mp, m_qa->get_num_decls(), reinterpret_cast<unsigned*>(m_vars.begin())));
 
-            ptr_vector<instruction>::iterator it  = m_seq.begin();
-            ptr_vector<instruction>::iterator end = m_seq.end();
-            for (; it != end; ++it) {
-                instruction * curr = *it;
+            for (instruction* curr : m_seq) {
                 head->m_next = curr;
                 head = curr;
             }
@@ -1298,6 +1273,7 @@ namespace smt {
                         return nullptr; // it is unlikely we will find a compatible node
                 }
                 if (curr_compatibility > max_compatibility) {
+                    TRACE(mam, tout << "better child " << best_child << " -> " << curr_child << "\n";);
                     best_child         = curr_child;
                     max_compatibility  = curr_compatibility;
                 }
@@ -1376,6 +1352,8 @@ namespace smt {
         */
         bool is_semi_compatible(check * instr) const {
             unsigned reg  = instr->m_reg;
+            if (instr->m_enode && !instr->m_enode->has_lbl_hash())
+                instr->m_enode->set_lbl_hash(m_context);
             return
                 m_registers[reg] != 0 &&
                 // if the register was already checked by another filter, then it doesn't make sense
@@ -1419,7 +1397,7 @@ namespace smt {
         bool is_semi_compatible(filter * instr) const {
             unsigned reg = instr->m_reg;
             return
-                m_registers[reg] != 0 &&
+                m_registers[reg] != nullptr &&
                 get_check_mark(reg) == NOT_CHECKED &&
                 is_app(m_registers[reg]) &&
                 !is_ground(m_registers[reg]);
@@ -1495,10 +1473,8 @@ namespace smt {
             }
             if (num_instr > SIMPLE_SEQ_THRESHOLD || (curr != nullptr && curr->m_opcode == CHOOSE))
                 simple = false;
-            unsigned_vector::iterator it  = m_to_reset.begin();
-            unsigned_vector::iterator end = m_to_reset.end();
-            for (; it != end; ++it)
-                m_registers[*it] = 0;
+            for (unsigned r : m_to_reset) 
+                m_registers[r] = 0;
             return weight;
         }
 
@@ -1506,46 +1482,49 @@ namespace smt {
             for (;;) {
                 m_compatible.reset();
                 m_incompatible.reset();
-                TRACE("mam_compiler_detail", tout << "processing head: " << *head << "\n";);
+                TRACE(mam_compiler_detail, tout << "processing head: " << *head << "\n";);
                 instruction * curr = head->m_next;
                 instruction * last = head;
                 while (curr != nullptr && curr->m_opcode != CHOOSE && curr->m_opcode != NOOP) {
-                    TRACE("mam_compiler_detail", tout << "processing instr: " << *curr << "\n";);
+                    TRACE(mam_compiler_detail, tout << "processing instr: " << *curr << "\n";);
                     switch (curr->m_opcode) {
-                    case BIND1: case BIND2: case BIND3: case BIND4: case BIND5: case BIND6: case BINDN:
-                        if (is_compatible(static_cast<bind*>(curr))) {
-                            TRACE("mam_compiler_detail", tout << "compatible\n";);
-                            unsigned ireg     = static_cast<bind*>(curr)->m_ireg;
+                    case BIND1: case BIND2: case BIND3: case BIND4: case BIND5: case BIND6: case BINDN: {
+                        bind* bnd = static_cast<bind*>(curr);
+                        if (is_compatible(bnd)) {
+                            TRACE(mam_compiler_detail, tout << "compatible\n";);
+                            unsigned ireg     = bnd->m_ireg;
                             SASSERT(m_todo.contains(ireg));
                             m_todo.erase(ireg);
                             set_check_mark(ireg, NOT_CHECKED);
                             m_compatible.push_back(curr);
                             app * app         = to_app(m_registers[ireg]);
-                            unsigned oreg     = static_cast<bind*>(curr)->m_oreg;
-                            unsigned num_args = static_cast<bind*>(curr)->m_num_args;
+                            unsigned oreg     = bnd->m_oreg;
+                            unsigned num_args = bnd->m_num_args;
                             for (unsigned i = 0; i < num_args; i++) {
                                 set_register(oreg + i, app->get_arg(i));
                                 m_todo.push_back(oreg + i);
                             }
                         }
                         else {
-                            TRACE("mam_compiler_detail", tout << "incompatible\n";);
+                            TRACE(mam_compiler_detail, tout << "incompatible\n";);
                             m_incompatible.push_back(curr);
                         }
                         break;
-                    case CHECK:
-                        if (is_compatible(static_cast<check*>(curr))) {
-                            TRACE("mam_compiler_detail", tout << "compatible\n";);
-                            unsigned reg = static_cast<check*>(curr)->m_reg;
+                    }
+                    case CHECK: {
+                        check* chk = static_cast<check*>(curr);
+                        if (is_compatible(chk)) {
+                            TRACE(mam_compiler_detail, tout << "compatible\n";);
+                            unsigned reg = chk->m_reg;
                             SASSERT(m_todo.contains(reg));
                             m_todo.erase(reg);
                             set_check_mark(reg, NOT_CHECKED);
                             m_compatible.push_back(curr);
                         }
-                        else if (m_use_filters && is_semi_compatible(static_cast<check*>(curr))) {
-                            TRACE("mam_compiler_detail", tout << "semi compatible\n";);
-                            unsigned reg = static_cast<check*>(curr)->m_reg;
-                            enode *   n1 = static_cast<check*>(curr)->m_enode;
+                        else if (m_use_filters && is_semi_compatible(chk)) {
+                            TRACE(mam_compiler_detail, tout << "semi compatible\n";);
+                            unsigned reg = chk->m_reg;
+                            enode *   n1 = chk->m_enode;
                             // n1->has_lbl_hash may be false, even
                             // when update_filters is invoked before
                             // executing this method.
@@ -1571,19 +1550,22 @@ namespace smt {
                             m_incompatible.push_back(curr);
                         }
                         else {
-                            TRACE("mam_compiler_detail", tout << "incompatible\n";);
+                            TRACE(mam_compiler_detail, tout << "incompatible " << chk->m_reg << "\n";);
                             m_incompatible.push_back(curr);
                         }
                         break;
+                    }
                     case COMPARE:
                         if (is_compatible(static_cast<compare*>(curr))) {
-                            TRACE("mam_compiler_detail", tout << "compatible\n";);
+                            TRACE(mam_compiler_detail, tout << "compatible\n";);
                             unsigned reg1   = static_cast<compare*>(curr)->m_reg1;
                             unsigned reg2   = static_cast<compare*>(curr)->m_reg2;
                             SASSERT(m_todo.contains(reg2));
                             m_todo.erase(reg2);
+                            set_check_mark(reg2, NOT_CHECKED);
                             if (is_var(m_registers[reg1])) {
                                 m_todo.erase(reg1);
+                                set_check_mark(reg1, NOT_CHECKED);
                                 unsigned var_id = to_var(m_registers[reg1])->get_idx();
                                 if (m_vars[var_id] == -1)
                                     m_vars[var_id] = reg1;
@@ -1591,7 +1573,7 @@ namespace smt {
                             m_compatible.push_back(curr);
                         }
                         else {
-                            TRACE("mam_compiler_detail", tout << "incompatible\n";);
+                            TRACE(mam_compiler_detail, tout << "incompatible\n";);
                             m_incompatible.push_back(curr);
                         }
                         break;
@@ -1607,44 +1589,47 @@ namespace smt {
                             m_incompatible.push_back(curr);
                         }
                         break;
-                    case FILTER:
+                    case FILTER: {
+                        filter *flt = static_cast<filter*>(curr);
                         SASSERT(m_use_filters);
-                        if (is_compatible(static_cast<filter*>(curr))) {
-                            TRACE("mam_compiler_detail", tout << "compatible\n";);
-                            unsigned reg = static_cast<filter*>(curr)->m_reg;
-                            CTRACE("mam_compiler_bug", !m_todo.contains(reg), {
-                                for (unsigned i = 0; i < m_todo.size(); i++) { tout << m_todo[i] << " "; }
-                                tout << "\nregisters:\n";
-                                for (unsigned i = 0; i < m_registers.size(); i++) { if (m_registers[i]) { tout << i << ":\n" << mk_pp(m_registers[i], m_ast_manager) << "\n"; } }
-                                tout << "quantifier:\n" << mk_pp(m_qa, m_ast_manager) << "\n";
-                                tout << "pattern:\n" << mk_pp(m_mp, m_ast_manager) << "\n";
-                            });
+                        if (is_compatible(flt)) {
+                            unsigned reg = flt->m_reg;
+                            TRACE(mam_compiler_detail, tout << "compatible " << reg << "\n";);
+                            CTRACE(mam_compiler_bug, !m_todo.contains(reg), {
+                                    for (unsigned t : m_todo) { tout << t << " "; }
+                                    tout << "\nregisters:\n";
+                                    unsigned i = 0;
+                                    for (expr* r : m_registers) { if (r) { tout << i++ << ":\n" << mk_pp(r, m) << "\n"; } }
+                                    tout << "quantifier:\n" << mk_pp(m_qa, m) << "\n";
+                                    tout << "pattern:\n" << mk_pp(m_mp, m) << "\n";
+                                });
                             SASSERT(m_todo.contains(reg));
-                            if (static_cast<filter*>(curr)->m_lbl_set.size() == 1)
+                            if (flt->m_lbl_set.size() == 1)
                                 set_check_mark(reg, CHECK_SINGLETON);
                             else
                                 set_check_mark(reg, CHECK_SET);
                             m_compatible.push_back(curr);
                         }
-                        else if (is_semi_compatible(static_cast<filter*>(curr))) {
-                            TRACE("mam_compiler_detail", tout << "semi compatible\n";);
-                            unsigned reg = static_cast<filter*>(curr)->m_reg;
-                            CTRACE("mam_compiler_bug", !m_todo.contains(reg), {
-                                for (unsigned i = 0; i < m_todo.size(); i++) { tout << m_todo[i] << " "; }
-                                tout << "\nregisters:\n";
-                                for (unsigned i = 0; i < m_registers.size(); i++) { if (m_registers[i]) { tout << i << ":\n" << mk_pp(m_registers[i], m_ast_manager) << "\n"; } }
-                                tout << "quantifier:\n" << mk_pp(m_qa, m_ast_manager) << "\n";
-                                tout << "pattern:\n" << mk_pp(m_mp, m_ast_manager) << "\n";
-                            });
+                        else if (is_semi_compatible(flt)) {
+                            unsigned reg = flt->m_reg;
+                            TRACE(mam_compiler_detail, tout << "semi compatible " << reg << "\n";);
+                            CTRACE(mam_compiler_bug, !m_todo.contains(reg), {
+                                    for (unsigned t : m_todo) { tout << t << " "; }
+                                    tout << "\nregisters:\n";
+                                    unsigned i = 0;
+                                    for (expr* r : m_registers) { if (r) { tout << i++ << ":\n" << mk_pp(r, m) << "\n"; } }
+                                    tout << "quantifier:\n" << mk_pp(m_qa, m) << "\n";
+                                    tout << "pattern:\n" << mk_pp(m_mp, m) << "\n";
+                                });
                             SASSERT(m_todo.contains(reg));
                             unsigned  h  = get_pat_lbl_hash(reg);
-                            TRACE("mam_lbl_bug",
-                                  tout << "curr_set: " << static_cast<filter*>(curr)->m_lbl_set << "\n";
+                            TRACE(mam_lbl_bug,
+                                  tout << "curr_set: " << flt->m_lbl_set << "\n";
                                   tout << "new hash: " << h << "\n";);
                             set_check_mark(reg, CHECK_SET);
-                            approx_set const & s = static_cast<filter*>(curr)->m_lbl_set;
+                            approx_set const & s = flt->m_lbl_set;
                             if (s.size() > 1) {
-                                m_ct_manager.insert_new_lbl_hash(static_cast<filter*>(curr), h);
+                                m_ct_manager.insert_new_lbl_hash(flt, h);
                                 m_compatible.push_back(curr);
                             }
                             else {
@@ -1657,12 +1642,13 @@ namespace smt {
                             }
                         }
                         else {
-                            TRACE("mam_compiler_detail", tout << "incompatible\n";);
+                            TRACE(mam_compiler_detail, tout << "incompatible\n";);
                             m_incompatible.push_back(curr);
                         }
                         break;
+                    }
                     default:
-                        TRACE("mam_compiler_detail", tout << "incompatible\n";);
+                        TRACE(mam_compiler_detail, tout << "incompatible\n";);
                         m_incompatible.push_back(curr);
                         break;
                     }
@@ -1670,16 +1656,19 @@ namespace smt {
                     curr = curr->m_next;
                 }
 
-                TRACE("mam_compiler", tout << *head << " " << head << "\n";
+                TRACE(mam_compiler, tout << *head << " " << head << "\n";
                       tout << "m_compatible.size(): " << m_compatible.size() << "\n";
                       tout << "m_incompatible.size(): " << m_incompatible.size() << "\n";);
 
                 if (m_incompatible.empty()) {
                     // sequence starting at head is fully compatible
+                    if (!curr)
+                        return;
                     SASSERT(curr != 0);
                     SASSERT(curr->m_opcode == CHOOSE);
                     choose * first_child = static_cast<choose *>(curr);
                     choose * best_child = find_best_child(first_child);
+                    TRACE(mam, tout << "best child " << best_child << "\n";);
                     if (best_child == nullptr) {
                         // There is no compatible child
                         // Suppose the sequence is:
@@ -1716,23 +1705,19 @@ namespace smt {
                     m_num_choices++;
                     // set: head -> c1 -> c2 -> c3 -> new_child_head1
                     curr = head;
-                    ptr_vector<instruction>::iterator it1  = m_compatible.begin();
-                    ptr_vector<instruction>::iterator end1 = m_compatible.end();
-                    for (; it1 != end1; ++it1) {
-                        set_next(curr, *it1);
-                        curr = *it1;
+                    for (instruction* instr : m_compatible) {
+                        set_next(curr, instr);
+                        curr = instr;
                     }
                     set_next(curr, new_child_head1);
                     // set: new_child_head1:CHOOSE(new_child_head2) -> i1 -> i2 -> first_child_head
                     curr = new_child_head1;
-                    ptr_vector<instruction>::iterator it2  = m_incompatible.begin();
-                    ptr_vector<instruction>::iterator end2 = m_incompatible.end();
-                    for (; it2 != end2; ++it2) {
+                    for (instruction* inc : m_incompatible) {
                         if (curr == new_child_head1)
-                            curr->m_next = *it2; // new_child_head1 is a new node, I don't need to save trail
+                            curr->m_next = inc; // new_child_head1 is a new node, I don't need to save trail
                         else
-                            set_next(curr, *it2);
-                        curr = *it2;
+                            set_next(curr, inc);
+                        curr = inc;
                     }
                     set_next(curr, first_child_head);
                     // build new_child_head2:NOOP -> linearise()
@@ -1747,7 +1732,7 @@ namespace smt {
     public:
         compiler(context & ctx, code_tree_manager & ct_mg, label_hasher & h, bool use_filters = true):
             m_context(ctx),
-            m_ast_manager(ctx.get_manager()),
+            m(ctx.get_manager()),
             m_ct_manager(ct_mg),
             m_lbl_hasher(h),
             m_use_filters(use_filters) {
@@ -1761,14 +1746,14 @@ namespace smt {
            - first_idx: index of mp that will be the "head" (first to be processed) of the multi-pattern.
         */
         code_tree * mk_tree(quantifier * qa, app * mp, unsigned first_idx, bool filter_candidates) {
-            SASSERT(m_ast_manager.is_pattern(mp));
+            SASSERT(m.is_pattern(mp));
             app * p = to_app(mp->get_arg(first_idx));
             unsigned num_args = p->get_num_args();
             code_tree * r     = m_ct_manager.mk_code_tree(p->get_decl(), num_args, filter_candidates);
             init(r, qa, mp, first_idx);
             linearise(r->m_root, first_idx);
             r->m_num_choices  = m_num_choices;
-            TRACE("mam_compiler", tout << "new tree for:\n" << mk_pp(mp, m_ast_manager) << "\n" << *r;);
+            TRACE(mam_compiler, tout << "new tree for:\n" << mk_pp(mp, m) << "\n" << *r;);
             return r;
         }
 
@@ -1786,27 +1771,30 @@ namespace smt {
                 return;
             }
             m_is_tmp_tree = is_tmp_tree;
-            TRACE("mam_compiler", tout << "updating tree with:\n" << mk_pp(mp, m_ast_manager) << "\n";);
-            TRACE("mam_bug", tout << "before insertion\n" << *tree << "\n";);
+            TRACE(mam_compiler, tout << "updating tree with:\n" << mk_pp(mp, m) << "\n";);
+            TRACE(mam_bug, tout << "before insertion\n" << *tree << "\n";);
             if (!is_tmp_tree)
                 m_ct_manager.save_num_regs(tree);
             init(tree, qa, mp, first_idx);
             m_num_choices = tree->m_num_choices;
             insert(tree->m_root, first_idx);
-            TRACE("mam_bug",
+            TRACE(mam_bug,
                   tout << "m_num_choices: " << m_num_choices << "\n";);
             if (m_num_choices > tree->m_num_choices) {
                 if (!is_tmp_tree)
                     m_ct_manager.save_num_choices(tree);
                 tree->m_num_choices = m_num_choices;
             }
-            TRACE("mam_bug",
+            TRACE(mam_bug,
                   tout << "m_num_choices: " << m_num_choices << "\n";
-                  tout << "new tree:\n" << *tree;);
+                  tout << "new tree:\n" << *tree;
+                  tout << "todo ";
+                  for (auto t : m_todo) tout << t << " ";
+                  tout << "\n";);
         }
     };
 
-#ifdef Z3DEBUG
+#if 0
     bool check_lbls(enode * n) {
         approx_set  lbls;
         approx_set plbls;
@@ -1847,14 +1835,14 @@ namespace smt {
 
     class interpreter {
         context &           m_context;
-        ast_manager &       m_ast_manager;
+        ast_manager &       m;
         mam &               m_mam;
         bool                m_use_filters;
         enode_vector        m_registers;
         enode_vector        m_bindings;
         enode_vector        m_args;
         backtrack_stack     m_backtrack_stack;
-        unsigned            m_top;
+        unsigned            m_top { 0 };
         const instruction * m_pc;
 
         // auxiliary temporary variables
@@ -1866,7 +1854,10 @@ namespace smt {
         enode *             m_n2;
         enode *             m_app;
         const bind *        m_b;
-        ptr_vector<enode>   m_used_enodes;
+
+        // equalities used for pattern match. The first element of the tuple gives the argument (or null) of some term that was matched against some higher level
+        // structure of the trigger, the second element gives the term that argument is replaced with in order to match the trigger. Used for logging purposes only.
+        vector<std::tuple<enode *, enode *>> m_used_enodes;
         unsigned            m_curr_used_enodes_size;
         ptr_vector<enode>   m_pattern_instances; // collect the pattern instances... used for computing min_top_generation and max_top_generation
         unsigned_vector     m_min_top_generation, m_max_top_generation;
@@ -1883,11 +1874,11 @@ namespace smt {
             m_pool.recycle(v);
         }
 
-        void update_max_generation(enode * n) {
+        void update_max_generation(enode * n, enode * prev) {
             m_max_generation = std::max(m_max_generation, n->get_generation());
 
-            if (m_ast_manager.has_trace_stream())
-                m_used_enodes.push_back(n);
+            if (m.has_trace_stream() || is_trace_enabled(TraceTag::causality))
+                m_used_enodes.push_back(std::make_tuple(prev, n));
         }
 
         // We have to provide the number of expected arguments because we have flat-assoc applications such as +.
@@ -1896,7 +1887,7 @@ namespace smt {
             enode * first = curr;
             do {
                 if (curr->get_decl() == lbl && curr->is_cgr() && curr->get_num_args() == num_expected_args) {
-                    update_max_generation(curr);
+                    update_max_generation(curr, first);
                     return curr;
                 }
                 curr = curr->get_next();
@@ -1909,7 +1900,7 @@ namespace smt {
             curr = curr->get_next();
             while (curr != first) {
                 if (curr->get_decl() == lbl && curr->is_cgr() && curr->get_num_args() == num_expected_args) {
-                    update_max_generation(curr);
+                    update_max_generation(curr, first);
                     return curr;
                 }
                 curr = curr->get_next();
@@ -1933,7 +1924,7 @@ namespace smt {
                 do {
                     if (n->get_decl() == f &&
                         n->get_arg(0)->get_root() == m_args[0]) {
-                        update_max_generation(n);
+                        update_max_generation(n, first);
                         return true;
                     }
                     n = n->get_next();
@@ -1948,7 +1939,7 @@ namespace smt {
                     if (n->get_decl() == f &&
                         n->get_arg(0)->get_root() == m_args[0] &&
                         n->get_arg(1)->get_root() == m_args[1]) {
-                        update_max_generation(n);
+                        update_max_generation(n, first);
                         return true;
                     }
                     n = n->get_next();
@@ -1961,14 +1952,14 @@ namespace smt {
                     m_args[i] = m_registers[pc->m_iregs[i]]->get_root();
                 SASSERT(n != 0);
                 do {
-                    if (n->get_decl() == f) {
+                    if (n->get_decl() == f && n->get_num_args() == num_args) {
                         unsigned i = 0;
                         for (; i < num_args; i++) {
                             if (n->get_arg(i)->get_root() != m_args[i])
                                 break;
                         }
                         if (i == num_args) {
-                            update_max_generation(n);
+                            update_max_generation(n, first);
                             return true;
                         }
                     }
@@ -1985,62 +1976,67 @@ namespace smt {
 
         enode * init_continue(cont const * c, unsigned expected_num_args);
 
+#ifdef _TRACE
         void display_reg(std::ostream & out, unsigned reg);
 
         void display_instr_input_reg(std::ostream & out, instruction const * instr);
 
         void display_pc_info(std::ostream & out);
+#endif
 
 #define INIT_ARGS_SIZE 16
 
     public:
-        interpreter(context & ctx, mam & m, bool use_filters):
+        interpreter(context & ctx, mam & ma, bool use_filters):
             m_context(ctx),
-            m_ast_manager(ctx.get_manager()),
-            m_mam(m),
+            m(ctx.get_manager()),
+            m_mam(ma),
             m_use_filters(use_filters) {
             m_args.resize(INIT_ARGS_SIZE);
         }
 
-        ~interpreter() {
-        }
-
         void init(code_tree * t) {
-            TRACE("mam_bug", tout << "preparing to match tree:\n" << *t << "\n";);
-            m_registers.reserve(t->get_num_regs(), 0);
-            m_bindings.reserve(t->get_num_regs(), 0);
+            TRACE(mam_bug, tout << "preparing to match tree:\n" << *t << "\n";);
+            m_registers.reserve(t->get_num_regs(), nullptr);
+            m_bindings.reserve(t->get_num_regs(),  nullptr);
             if (m_backtrack_stack.size() < t->get_num_choices())
                 m_backtrack_stack.resize(t->get_num_choices());
         }
 
-        void execute(code_tree * t) {
-            TRACE("trigger_bug", tout << "execute for code tree:\n"; t->display(tout););
+        bool execute(code_tree * t) {
+            TRACE(trigger_bug, tout << "execute for code tree:\n"; t->display(tout););
             init(t);
+#define CLEANUP  for (enode* app : t->get_candidates()) if (app->is_marked()) app->unset_mark();
             if (t->filter_candidates()) {
-                for (enode * app : t->get_candidates()) {
+                for (enode* app : t->get_candidates()) {
+                    TRACE(trigger_bug, tout << "candidate\n" << mk_ismt2_pp(app->get_expr(), m) << "\n";);
                     if (!app->is_marked() && app->is_cgr()) {
-                        execute_core(t, app);
+                        if (m_context.resource_limits_exceeded() || !execute_core(t, app)) {
+                            CLEANUP;
+                            return false;
+                        }
                         app->set_mark();
                     }
                 }
-                for (enode * app : t->get_candidates()) {
-                    if (app->is_marked())
-                        app->unset_mark();
-                }
+                CLEANUP;
+                
             }
             else {
-                for (enode * app : t->get_candidates()) {
-                    TRACE("trigger_bug", tout << "candidate\n" << mk_ismt2_pp(app->get_owner(), m_ast_manager) << "\n";);
+                for (enode* app : t->get_candidates()) {
+                    TRACE(trigger_bug, tout << "candidate\n" << mk_ismt2_pp(app->get_expr(), m) << "\n";);
                     if (app->is_cgr()) {
-                        TRACE("trigger_bug", tout << "is_cgr\n";);
-                        execute_core(t, app);
+                        TRACE(trigger_bug, tout << "is_cgr\n";);
+                        // scoped_suspend_rlimit susp(m.limit(), false);
+                        if (m_context.resource_limits_exceeded() || !execute_core(t, app))
+                            return false;
                     }
                 }
             }
+            return true;
         }
 
         // init(t) must be invoked before execute_core
-        void execute_core(code_tree * t, enode * n);
+        bool execute_core(code_tree * t, enode * n);
 
         // Return the min, max generation of the enodes in m_pattern_instances.
 
@@ -2095,7 +2091,6 @@ namespace smt {
         enode * n = m_registers[j2->m_reg]->get_root();
         if (n->get_num_parents() == 0)
             return nullptr;
-        unsigned num_args = n->get_num_args();
         enode_vector * v  = mk_enode_vector();
         enode_vector::const_iterator it1  = n->begin_parents();
         enode_vector::const_iterator end1 = n->end_parents();
@@ -2103,6 +2098,7 @@ namespace smt {
             enode * p = *it1;
             if (p->get_decl() == j2->m_decl &&
                 m_context.is_relevant(p) &&
+                p->get_num_args() > j2->m_arg_pos && 
                 p->is_cgr() &&
                 p->get_arg(j2->m_arg_pos)->get_root() == n) {
                 // p is in joint2
@@ -2112,9 +2108,9 @@ namespace smt {
                 for (; it2 != end2; ++it2) {
                     enode * p2 = *it2;
                     if (p2->get_decl() == f &&
-                        num_args == n->get_num_args() && 
                         m_context.is_relevant(p2) &&
                         p2->is_cgr() &&
+                        i < p2->get_num_args() && 
                         p2->get_arg(i)->get_root() == p) {
                         v->push_back(p2);
                     }
@@ -2192,7 +2188,7 @@ namespace smt {
         bp.m_old_max_generation   = m_max_generation;
         bp.m_old_used_enodes_size = m_used_enodes.size();
         if (best_v == nullptr) {
-            TRACE("mam_bug", tout << "m_top: " << m_top << ", m_backtrack_stack.size(): " << m_backtrack_stack.size() << "\n";
+            TRACE(mam_bug, tout << "m_top: " << m_top << ", m_backtrack_stack.size(): " << m_backtrack_stack.size() << "\n";
                   tout << *c << "\n";);
             bp.m_to_recycle           = nullptr;
             bp.m_it                   = m_context.begin_enodes_of(lbl);
@@ -2210,13 +2206,19 @@ namespace smt {
             if (curr->get_num_args() == expected_num_args && m_context.is_relevant(curr))
                 break;
         }
-        if (bp.m_it == bp.m_end)
+        if (bp.m_it == bp.m_end) {
+            if (best_v) {
+                bp.m_to_recycle = nullptr; 
+                recycle_enode_vector(best_v);
+            }
             return nullptr;
+        }
         m_top++;
-        update_max_generation(*(bp.m_it));
+        update_max_generation(*(bp.m_it), nullptr);
         return *(bp.m_it);
     }
 
+#ifdef _TRACE
     void interpreter::display_reg(std::ostream & out, unsigned reg) {
         out << "reg[" << reg << "]: ";
         enode * n = m_registers[reg];
@@ -2224,11 +2226,11 @@ namespace smt {
             out << "nil\n";
         }
         else {
-            out << "#" << n->get_owner_id() << ", root: " << n->get_root()->get_owner_id();
+            out << "#" << n->get_expr_id() << ", root: " << n->get_root()->get_expr_id();
             if (m_use_filters)
                 out << ", lbls: " << n->get_root()->get_lbls() << " ";
             out << "\n";
-            out << mk_pp(n->get_owner(), m_ast_manager) << "\n";
+            out << mk_pp(n->get_expr(), m) << "\n";
         }
     }
 
@@ -2268,9 +2270,10 @@ namespace smt {
         out << "\n";
         display_instr_input_reg(out, m_pc);
     }
+#endif
 
-    void interpreter::execute_core(code_tree * t, enode * n) {
-        TRACE("trigger_bug", tout << "interpreter::execute_core\n"; t->display(tout); tout << "\nenode\n" << mk_ismt2_pp(n->get_owner(), m_ast_manager) << "\n";);
+    bool interpreter::execute_core(code_tree * t, enode * n) {
+        TRACE(trigger_bug, tout << "interpreter::execute_core\n"; t->display(tout); tout << "\nenode\n" << mk_ismt2_pp(n->get_expr(), m) << "\n";);
         unsigned since_last_check = 0;
 
 #ifdef _PROFILE_MAM
@@ -2284,7 +2287,7 @@ namespace smt {
         t->inc_counter();
 #endif
         // It doesn't make sense to process an irrelevant enode.
-        TRACE("mam_execute_core", tout << "EXEC " << t->get_root_lbl()->get_name() << "\n";);
+        TRACE(mam_execute_core, tout << "EXEC " << t->get_root_lbl()->get_name() << "\n";);
         SASSERT(m_context.is_relevant(n));
         m_pattern_instances.reset();
         m_min_top_generation.reset();
@@ -2292,9 +2295,9 @@ namespace smt {
         m_pattern_instances.push_back(n);
         m_max_generation = n->get_generation();
 
-        if (m_ast_manager.has_trace_stream()) {
+        if (m.has_trace_stream() || is_trace_enabled(TraceTag::causality)) {
             m_used_enodes.reset();
-            m_used_enodes.push_back(n);
+            m_used_enodes.push_back(std::make_tuple(nullptr, n)); // null indicates that n was matched against the trigger at the top-level
         }
 
         m_pc             = t->get_root();
@@ -2304,7 +2307,10 @@ namespace smt {
 
     main_loop:
 
-        TRACE("mam_int", display_pc_info(tout););
+        if (!m_pc)
+            goto backtrack;
+        TRACE(mam_int, display_pc_info(tout););
+        
 #ifdef _PROFILE_MAM
         const_cast<instruction*>(m_pc)->m_counter++;
 #endif
@@ -2389,6 +2395,13 @@ namespace smt {
             SASSERT(m_n2 != 0);
             if (m_n1->get_root() != m_n2->get_root())
                 goto backtrack;
+            
+            // We will use the common root when instantiating the quantifier => log the necessary equalities
+            if (m.has_trace_stream() || is_trace_enabled(TraceTag::causality)) {
+                m_used_enodes.push_back(std::make_tuple(m_n1, m_n1->get_root()));
+                m_used_enodes.push_back(std::make_tuple(m_n2, m_n2->get_root()));
+            }
+
             m_pc = m_pc->m_next;
             goto main_loop;
 
@@ -2397,8 +2410,17 @@ namespace smt {
             m_n2 = static_cast<const check *>(m_pc)->m_enode;
             SASSERT(m_n1 != 0);
             SASSERT(m_n2 != 0);
-            if (m_n1->get_root() != m_n2->get_root())
+
+            // hack to handle dynamically generated patterns:
+            // if the pattern is ground and an if-expression, ignore equality check.
+            if (m_n1->get_root() != m_n2->get_root() && !m.is_ite(m_n2->get_expr()))
                 goto backtrack;
+
+            // we used the equality m_n1 = m_n2 for the match and need to make sure it ends up in the log
+            if (m.has_trace_stream() || is_trace_enabled(TraceTag::causality)) {
+                m_used_enodes.push_back(std::make_tuple(m_n1, m_n2));
+            }
+
             m_pc = m_pc->m_next;
             goto main_loop;
 
@@ -2443,7 +2465,7 @@ namespace smt {
                  m_app  = get_first_f_app(static_cast<const bind *>(m_pc)->m_label, static_cast<const bind *>(m_pc)->m_num_args, m_n1); \
                  if (!m_app)                                                                                            \
                      goto backtrack;                                                                                    \
-                 TRACE("mam_int", tout << "bind candidate: " << mk_pp(m_app->get_owner(), m_ast_manager) << "\n";);     \
+                 TRACE(mam_int, tout << "bind candidate: " << mk_pp(m_app->get_expr(), m) << "\n";);     \
                  m_backtrack_stack[m_top].m_instr              = m_pc;                                                  \
                  m_backtrack_stack[m_top].m_old_max_generation = m_curr_max_generation;                                 \
                  m_backtrack_stack[m_top].m_old_used_enodes_size = m_curr_used_enodes_size;                             \
@@ -2513,7 +2535,7 @@ namespace smt {
 #define ON_MATCH(NUM)                                                   \
             m_max_generation = std::max(m_max_generation, get_max_generation(NUM, m_bindings.begin())); \
             if (m_context.get_cancel_flag()) {                          \
-                return;                                                 \
+                return false;                                           \
             }                                                           \
             m_mam.on_match(static_cast<const yield *>(m_pc)->m_qa,                                      \
                            static_cast<const yield *>(m_pc)->m_pat,                                     \
@@ -2577,9 +2599,15 @@ namespace smt {
 
         case GET_CGR1:
 #define GET_CGR_COMMON()                                                                                                                                                \
-            m_n1 = m_context.get_enode_eq_to(static_cast<const get_cgr *>(m_pc)->m_label, static_cast<const get_cgr *>(m_pc)->m_num_args, m_args.c_ptr());              \
+            m_n1 = m_context.get_enode_eq_to(static_cast<const get_cgr *>(m_pc)->m_label, static_cast<const get_cgr *>(m_pc)->m_num_args, m_args.data());              \
             if (m_n1 == 0 || !m_context.is_relevant(m_n1))                                                                                                              \
                 goto backtrack;                                                                                                                                         \
+            update_max_generation(m_n1, nullptr);                                                                                                                       \
+            if (m.has_trace_stream() || is_trace_enabled(TraceTag::causality)) {                                                                                                                     \
+                for (unsigned i = 0; i < static_cast<const get_cgr *>(m_pc)->m_num_args; ++i) {                                                                         \
+                    m_used_enodes.push_back(std::make_tuple(m_n1->get_arg(i), m_n1->get_arg(i)->get_root()));                                                           \
+                }                                                                                                                                                       \
+            }                                                                                                                                                           \
             m_registers[static_cast<const get_cgr *>(m_pc)->m_oreg] = m_n1;                                                                                             \
             m_pc = m_pc->m_next;                                                                                                                                        \
             goto main_loop;
@@ -2587,7 +2615,7 @@ namespace smt {
 #define SET_VAR(IDX)                                                    \
             m_args[IDX] = m_registers[static_cast<const get_cgr *>(m_pc)->m_iregs[IDX]]; \
             if (m_use_filters && static_cast<const get_cgr *>(m_pc)->m_lbl_set.empty_intersection(m_args[IDX]->get_root()->get_plbls())) { \
-                TRACE("trigger_bug", tout << "m_args[IDX]->get_root():\n" << mk_ismt2_pp(m_args[IDX]->get_root()->get_owner(), m_ast_manager) << "\n"; \
+                TRACE(trigger_bug, tout << "m_args[IDX]->get_root():\n" << mk_ismt2_pp(m_args[IDX]->get_root()->get_expr(), m) << "\n"; \
                       tout << "cgr  set: "; static_cast<const get_cgr *>(m_pc)->m_lbl_set.display(tout); tout << "\n"; \
                       tout << "node set: "; m_args[IDX]->get_root()->get_plbls().display(tout); tout << "\n";); \
                 goto backtrack;                                         \
@@ -2651,7 +2679,7 @@ namespace smt {
             if (m_app == nullptr)
                 goto backtrack;
             m_pattern_instances.push_back(m_app);
-            TRACE("mam_int", tout << "continue candidate:\n" << mk_ll_pp(m_app->get_owner(), m_ast_manager););
+            TRACE(mam_int, tout << "continue candidate:\n" << mk_ll_pp(m_app->get_expr(), m););
             for (unsigned i = 0; i < m_num_args; i++)
                 m_registers[m_oreg+i] = m_app->get_arg(i);
             m_pc = m_pc->m_next;
@@ -2660,21 +2688,21 @@ namespace smt {
         }
 
     backtrack:
-        TRACE("mam_int", tout << "backtracking.\n";);
+        TRACE(mam_int, tout << "backtracking.\n";);
         if (m_top == 0) {
-            TRACE("mam_int", tout << "no more alternatives.\n";);
+            TRACE(mam_int, tout << "no more alternatives.\n";);
 #ifdef _PROFILE_MAM
             t->get_watch().stop();
 #endif
-            return; // no more alternatives
+            return true; // no more alternatives
         }
         backtrack_point & bp = m_backtrack_stack[m_top - 1];
         m_max_generation     = bp.m_old_max_generation;
 
-        if (m_ast_manager.has_trace_stream())
+        if (m.has_trace_stream() || is_trace_enabled(TraceTag::causality))
             m_used_enodes.shrink(bp.m_old_used_enodes_size);
 
-        TRACE("mam_int", tout << "backtrack top: " << bp.m_instr << " " << *(bp.m_instr) << "\n";);
+        TRACE(mam_int, tout << "backtrack top: " << bp.m_instr << " " << *(bp.m_instr) << "\n";);
 #ifdef _PROFILE_MAM
         if (bp.m_instr->m_opcode != CHOOSE) // CHOOSE has a different status. It is a control flow backtracking.
             const_cast<instruction*>(bp.m_instr)->m_counter++;
@@ -2694,14 +2722,14 @@ namespace smt {
 #ifdef _PROFILE_MAM
                t->get_watch().stop();
 #endif
-                return;
+                return false;
             }
         }
 
         switch (bp.m_instr->m_opcode) {
         case CHOOSE:
             m_pc = static_cast<const choose*>(bp.m_instr)->m_alt;
-            TRACE("mam_int", tout << "alt: " << m_pc << "\n";);
+            TRACE(mam_int, tout << "alt: " << m_pc << "\n";);
             SASSERT(m_pc != 0);
             m_top--;
             goto main_loop;
@@ -2714,7 +2742,7 @@ namespace smt {
                            goto backtrack;                                                                                      \
                        }                                                                                                        \
                        bp.m_curr = m_app;                                                                                       \
-                       TRACE("mam_int", tout << "bind next candidate:\n" << mk_ll_pp(m_app->get_owner(), m_ast_manager););      \
+                       TRACE(mam_int, tout << "bind next candidate:\n" << mk_ll_pp(m_app->get_expr(), m););      \
                        m_oreg    = m_b->m_oreg
 
             BBIND_COMMON();
@@ -2793,8 +2821,8 @@ namespace smt {
                     m_pattern_instances.pop_back();
                     m_pattern_instances.push_back(m_app);
                     // continue succeeded
-                    update_max_generation(m_app);
-                    TRACE("mam_int", tout << "continue next candidate:\n" << mk_ll_pp(m_app->get_owner(), m_ast_manager););
+                    update_max_generation(m_app, nullptr); // null indicates a top-level match
+                    TRACE(mam_int, tout << "continue next candidate:\n" << mk_ll_pp(m_app->get_expr(), m););
                     m_num_args = c->m_num_args;
                     m_oreg     = c->m_oreg;
                     for (unsigned i = 0; i < m_num_args; i++)
@@ -2812,11 +2840,13 @@ namespace smt {
         default:
             UNREACHABLE();
         }
+        return false;
     } // end of execute_core
 
+#if 0
     void display_trees(std::ostream & out, const ptr_vector<code_tree> & trees) {
         unsigned lbl = 0;
-        for (code_tree* tree : trees) {
+        for (code_tree * tree : trees) {
             if (tree) {
                 out << "tree for f" << lbl << "\n";
                 out << *tree;
@@ -2824,6 +2854,7 @@ namespace smt {
             ++lbl;
         }
     }
+#endif
 
     // ------------------------------------
     //
@@ -2831,28 +2862,28 @@ namespace smt {
     //
     // ------------------------------------
     class code_tree_map {
-        ast_manager &               m_ast_manager;
+        ast_manager &               m;
         compiler &                  m_compiler;
         ptr_vector<code_tree>       m_trees;       // mapping: func_label -> tree
-        mam_trail_stack &           m_trail_stack;
+        trail_stack &               m_trail_stack;
 #ifdef Z3DEBUG
         context *                   m_context;
 #endif
 
-        class mk_tree_trail : public mam_trail {
+        class mk_tree_trail : public trail {
             ptr_vector<code_tree> & m_trees;
             unsigned                m_lbl_id;
         public:
             mk_tree_trail(ptr_vector<code_tree> & t, unsigned id):m_trees(t), m_lbl_id(id) {}
-            void undo(mam_impl & m) override {
+            void undo() override {
                 dealloc(m_trees[m_lbl_id]);
-                m_trees[m_lbl_id] = 0;
+                m_trees[m_lbl_id] = nullptr;
             }
         };
 
     public:
-        code_tree_map(ast_manager & m, compiler & c, mam_trail_stack & s):
-            m_ast_manager(m),
+        code_tree_map(ast_manager & m, compiler & c, trail_stack & s):
+            m(m),
             m_compiler(c),
             m_trail_stack(s) {
         }
@@ -2873,14 +2904,14 @@ namespace smt {
            - first_idx: index to be used as head of the multi-pattern mp
         */
         void add_pattern(quantifier * qa, app * mp, unsigned first_idx) {
-            (void)m_ast_manager;
-            SASSERT(m_ast_manager.is_pattern(mp));
+            (void)m;
+            SASSERT(m.is_pattern(mp));
             SASSERT(first_idx < mp->get_num_args());
             app * p           = to_app(mp->get_arg(first_idx));
             func_decl * lbl   = p->get_decl();
-            unsigned lbl_id   = lbl->get_decl_id();
-            m_trees.reserve(lbl_id+1, 0);
-            if (m_trees[lbl_id] == 0) {
+            unsigned lbl_id   = lbl->get_small_id();
+            m_trees.reserve(lbl_id+1, nullptr);
+            if (m_trees[lbl_id] == nullptr) {
                 m_trees[lbl_id] = m_compiler.mk_tree(qa, mp, first_idx, false);
                 SASSERT(m_trees[lbl_id]->expected_num_args() == p->get_num_args());
                 DEBUG_CODE(m_trees[lbl_id]->set_context(m_context););
@@ -2897,8 +2928,8 @@ namespace smt {
                 }
             }
             DEBUG_CODE(m_trees[lbl_id]->get_patterns().push_back(mp);
-                       m_trail_stack.push(push_back_trail<mam_impl, app*, false>(m_trees[lbl_id]->get_patterns())););
-            TRACE("trigger_bug", tout << "after add_pattern, first_idx: " << first_idx << "\n"; m_trees[lbl_id]->display(tout););
+                       m_trail_stack.push(push_back_trail<app*, false>(m_trees[lbl_id]->get_patterns())););
+            TRACE(trigger_bug, tout << "after add_pattern, first_idx: " << first_idx << "\n"; m_trees[lbl_id]->display(tout););
         }
 
         void reset() {
@@ -2907,7 +2938,7 @@ namespace smt {
         }
 
         code_tree * get_code_tree_for(func_decl * lbl) const {
-            unsigned lbl_id = lbl->get_decl_id();
+            unsigned lbl_id = lbl->get_small_id();
             if (lbl_id < m_trees.size())
                 return m_trees[lbl_id];
             else
@@ -2965,7 +2996,7 @@ namespace smt {
             m_ground_arg(ground_arg),
             m_pattern_idx(pat_idx),
             m_child(child) {
-            SASSERT(ground_arg != 0 || ground_arg_idx == 0);
+            SASSERT(ground_arg != nullptr || ground_arg_idx == 0);
         }
     };
 
@@ -3055,9 +3086,9 @@ namespace smt {
     // ------------------------------------
     class mam_impl : public mam {
     protected:
-        ast_manager &               m_ast_manager;
+        ast_manager &               m;
         bool                        m_use_filters;
-        mam_trail_stack             m_trail_stack;
+        trail_stack                 m_trail_stack;
         label_hasher                m_lbl_hasher;
         code_tree_manager           m_ct_manager;
         compiler                    m_compiler;
@@ -3072,10 +3103,10 @@ namespace smt {
 
         // m_is_plbl[f] is true, then when f(c_1, ..., c_n) becomes relevant,
         //  for each c_i. c_i->get_root()->lbls().insert(lbl_hash(f))
-        svector<bool>               m_is_plbl;
+        bool_vector               m_is_plbl;
         // m_is_clbl[f] is true, then when n=f(c_1, ..., c_n) becomes relevant,
         //  n->get_root()->lbls().insert(lbl_hash(f))
-        svector<bool>               m_is_clbl;    // children labels
+        bool_vector               m_is_clbl;    // children labels
 
         // auxiliary field used to update data-structures...
         typedef ptr_vector<func_decl> func_decls;
@@ -3100,11 +3131,12 @@ namespace smt {
         class add_shared_enode_trail;
         friend class add_shared_enode_trail;
 
-        class add_shared_enode_trail : public mam_trail {
+        class add_shared_enode_trail : public trail {
+            mam_impl& m;
             enode * m_enode;
         public:
-            add_shared_enode_trail(enode * n):m_enode(n) {}
-            void undo(mam_impl & m) override { m.m_shared_enodes.erase(m_enode); }
+            add_shared_enode_trail(mam_impl& m, enode * n):m(m), m_enode(n) {}
+            void undo() override { m.m_shared_enodes.erase(m_enode); }
         };
 
 #ifdef Z3DEBUG
@@ -3123,7 +3155,7 @@ namespace smt {
 
         void add_candidate(code_tree * t, enode * app) {
             if (t != nullptr) {
-                TRACE("mam_candidate", tout << "adding candidate:\n" << mk_ll_pp(app->get_owner(), m_ast_manager););
+                TRACE(mam_candidate, tout << "adding candidate:\n" << mk_ll_pp(app->get_expr(), m););
                 if (!t->has_candidates())
                     m_to_match.push_back(t);
                 t->add_candidate(app);
@@ -3136,39 +3168,36 @@ namespace smt {
         }
 
         bool is_plbl(func_decl * lbl) const {
-            unsigned lbl_id = lbl->get_decl_id();
+            unsigned lbl_id = lbl->get_small_id();
             return lbl_id < m_is_plbl.size() && m_is_plbl[lbl_id];
         }
         bool is_clbl(func_decl * lbl) const {
-            unsigned lbl_id = lbl->get_decl_id();
+            unsigned lbl_id = lbl->get_small_id();
             return lbl_id < m_is_clbl.size() && m_is_clbl[lbl_id];
         }
 
         void update_lbls(enode * n, unsigned elem) {
             approx_set & r_lbls = n->get_root()->get_lbls();
             if (!r_lbls.may_contain(elem)) {
-                m_trail_stack.push(mam_value_trail<approx_set>(r_lbls));
+                m_trail_stack.push(value_trail<approx_set>(r_lbls));
                 r_lbls.insert(elem);
             }
         }
 
         void update_clbls(func_decl * lbl) {
-            unsigned lbl_id = lbl->get_decl_id();
+            unsigned lbl_id = lbl->get_small_id();
             m_is_clbl.reserve(lbl_id+1, false);
-            TRACE("trigger_bug", tout << "update_clbls: " << lbl->get_name() << " is already clbl: " << m_is_clbl[lbl_id] << "\n";);
-            TRACE("mam_bug", tout << "update_clbls: " << lbl->get_name() << " is already clbl: " << m_is_clbl[lbl_id] << "\n";);
+            TRACE(trigger_bug, tout << "update_clbls: " << lbl->get_name() << " is already clbl: " << m_is_clbl[lbl_id] << "\n";);
+            TRACE(mam_bug, tout << "update_clbls: " << lbl->get_name() << " is already clbl: " << m_is_clbl[lbl_id] << "\n";);
             if (m_is_clbl[lbl_id])
                 return;
-            m_trail_stack.push(set_bitvector_trail<mam_impl>(m_is_clbl, lbl_id));
+            m_trail_stack.push(set_bitvector_trail(m_is_clbl, lbl_id));
             SASSERT(m_is_clbl[lbl_id]);
             unsigned h = m_lbl_hasher(lbl);
-            enode_vector::const_iterator it  = m_context.begin_enodes_of(lbl);
-            enode_vector::const_iterator end = m_context.end_enodes_of(lbl);
-            for (; it != end; ++it) {
-                enode * app     = *it;
+            for (enode* app : m_context.enodes_of(lbl)) {
                 if (m_context.is_relevant(app)) {
                     update_lbls(app, h);
-                    TRACE("mam_bug", tout << "updating labels of: #" << app->get_owner_id() << "\n";
+                    TRACE(mam_bug, tout << "updating labels of: #" << app->get_owner_id() << "\n";
                           tout << "new_elem: " << h << "\n";
                           tout << "lbls:     " << app->get_lbls() << "\n";
                           tout << "r.lbls:   " << app->get_root()->get_lbls() << "\n";);
@@ -3182,12 +3211,12 @@ namespace smt {
                 enode * c            = app->get_arg(i);
                 approx_set & r_plbls = c->get_root()->get_plbls();
                 if (!r_plbls.may_contain(elem)) {
-                    m_trail_stack.push(mam_value_trail<approx_set>(r_plbls));
+                    m_trail_stack.push(value_trail<approx_set>(r_plbls));
                     r_plbls.insert(elem);
-                    TRACE("trigger_bug", tout << "updating plabels of:\n" << mk_ismt2_pp(c->get_root()->get_owner(), m_ast_manager) << "\n";
+                    TRACE(trigger_bug, tout << "updating plabels of:\n" << mk_ismt2_pp(c->get_root()->get_expr(), m) << "\n";
                           tout << "new_elem: " << static_cast<unsigned>(elem) << "\n";
                           tout << "plbls:    " << c->get_root()->get_plbls() << "\n";);
-                    TRACE("mam_bug", tout << "updating plabels of: #" << c->get_root()->get_owner_id() << "\n";
+                    TRACE(mam_bug, tout << "updating plabels of: #" << c->get_root()->get_owner_id() << "\n";
                           tout << "new_elem: " << static_cast<unsigned>(elem) << "\n";
                           tout << "plbls:    " << c->get_root()->get_plbls() << "\n";);
 
@@ -3196,21 +3225,18 @@ namespace smt {
         }
 
         void update_plbls(func_decl * lbl) {
-            unsigned lbl_id = lbl->get_decl_id();
+            unsigned lbl_id = lbl->get_small_id();
             m_is_plbl.reserve(lbl_id+1, false);
-            TRACE("trigger_bug", tout << "update_plbls: " << lbl->get_name() << " is already plbl: " << m_is_plbl[lbl_id] << ", lbl_id: " << lbl_id << "\n";
+            TRACE(trigger_bug, tout << "update_plbls: " << lbl->get_name() << " is already plbl: " << m_is_plbl[lbl_id] << ", lbl_id: " << lbl_id << "\n";
                   tout << "mam: " << this << "\n";);
-            TRACE("mam_bug", tout << "update_plbls: " << lbl->get_name() << " is already plbl: " << m_is_plbl[lbl_id] << "\n";);
+            TRACE(mam_bug, tout << "update_plbls: " << lbl->get_name() << " is already plbl: " << m_is_plbl[lbl_id] << "\n";);
             if (m_is_plbl[lbl_id])
                 return;
-            m_trail_stack.push(set_bitvector_trail<mam_impl>(m_is_plbl, lbl_id));
+            m_trail_stack.push(set_bitvector_trail(m_is_plbl, lbl_id));
             SASSERT(m_is_plbl[lbl_id]);
             SASSERT(is_plbl(lbl));
             unsigned h = m_lbl_hasher(lbl);
-            enode_vector::const_iterator it  = m_context.begin_enodes_of(lbl);
-            enode_vector::const_iterator end = m_context.end_enodes_of(lbl);
-            for (; it != end; ++it) {
-                enode * app = *it;
+            for (enode * app : m_context.enodes_of(lbl)) {
                 if (m_context.is_relevant(app))
                     update_children_plbls(app, h);
             }
@@ -3227,18 +3253,18 @@ namespace smt {
         }
 
         code_tree * mk_code(quantifier * qa, app * mp, unsigned pat_idx) {
-            SASSERT(m_ast_manager.is_pattern(mp));
+            SASSERT(m.is_pattern(mp));
             return m_compiler.mk_tree(qa, mp, pat_idx, true);
         }
 
         void insert_code(path_tree * t, quantifier * qa, app * mp, unsigned pat_idx) {
-            SASSERT(m_ast_manager.is_pattern(mp));
+            SASSERT(m.is_pattern(mp));
             m_compiler.insert(t->m_code, qa, mp, pat_idx, false);
         }
 
         path_tree * mk_path_tree(path * p, quantifier * qa, app * mp) {
-            SASSERT(m_ast_manager.is_pattern(mp));
-            SASSERT(p != 0);
+            SASSERT(m.is_pattern(mp));
+            SASSERT(p != nullptr);
             unsigned pat_idx = p->m_pattern_idx;
             path_tree * head = nullptr;
             path_tree * curr = nullptr;
@@ -3253,12 +3279,12 @@ namespace smt {
                 p = p->m_child;
             }
             curr->m_code = mk_code(qa, mp, pat_idx);
-            m_trail_stack.push(new_obj_trail<mam_impl, code_tree>(curr->m_code));
+            m_trail_stack.push(new_obj_trail<code_tree>(curr->m_code));
             return head;
         }
 
         void insert(path_tree * t, path * p, quantifier * qa, app * mp) {
-            SASSERT(m_ast_manager.is_pattern(mp));
+            SASSERT(m.is_pattern(mp));
             path_tree * head = t;
             path_tree * prev_sibling = nullptr;
             bool found_label = false;
@@ -3276,7 +3302,7 @@ namespace smt {
                                 insert_code(t, qa, mp, p->m_pattern_idx);
                             }
                             else {
-                                m_trail_stack.push(set_ptr_trail<mam_impl, path_tree>(t->m_first_child));
+                                m_trail_stack.push(set_ptr_trail<path_tree>(t->m_first_child));
                                 t->m_first_child = mk_path_tree(p->m_child, qa, mp);
                             }
                         }
@@ -3286,9 +3312,9 @@ namespace smt {
                                     insert_code(t, qa, mp, p->m_pattern_idx);
                                 }
                                 else {
-                                    m_trail_stack.push(set_ptr_trail<mam_impl, code_tree>(t->m_code));
+                                    m_trail_stack.push(set_ptr_trail<code_tree>(t->m_code));
                                     t->m_code = mk_code(qa, mp, p->m_pattern_idx);
-                                    m_trail_stack.push(new_obj_trail<mam_impl, code_tree>(t->m_code));
+                                    m_trail_stack.push(new_obj_trail< code_tree>(t->m_code));
                                 }
                             }
                             else {
@@ -3301,10 +3327,10 @@ namespace smt {
                 prev_sibling = t;
                 t = t->m_sibling;
             }
-            m_trail_stack.push(set_ptr_trail<mam_impl, path_tree>(prev_sibling->m_sibling));
+            m_trail_stack.push(set_ptr_trail<path_tree>(prev_sibling->m_sibling));
             prev_sibling->m_sibling = mk_path_tree(p, qa, mp);
             if (!found_label) {
-                m_trail_stack.push(value_trail<mam_impl, approx_set>(head->m_filter));
+                m_trail_stack.push(value_trail<approx_set>(head->m_filter));
                 head->m_filter.insert(m_lbl_hasher(p->m_label));
             }
         }
@@ -3314,10 +3340,10 @@ namespace smt {
                 insert(m_pc[h1][h2], p, qa, mp);
             }
             else {
-                m_trail_stack.push(set_ptr_trail<mam_impl, path_tree>(m_pc[h1][h2]));
+                m_trail_stack.push(set_ptr_trail<path_tree>(m_pc[h1][h2]));
                 m_pc[h1][h2] = mk_path_tree(p, qa, mp);
             }
-            TRACE("mam_path_tree_updt",
+            TRACE(mam_path_tree_updt,
                   tout << "updated path tree:\n";
                   m_pc[h1][h2]->display(tout, 2););
         }
@@ -3331,7 +3357,7 @@ namespace smt {
                         insert(m_pp[h1][h2].first, p2, qa, mp);
                 }
                 else {
-                    m_trail_stack.push(set_ptr_trail<mam_impl, path_tree>(m_pp[h1][h2].first));
+                    m_trail_stack.push(set_ptr_trail<path_tree>(m_pp[h1][h2].first));
                     m_pp[h1][h2].first = mk_path_tree(p1, qa, mp);
                     insert(m_pp[h1][h2].first, p2, qa, mp);
                 }
@@ -3349,13 +3375,13 @@ namespace smt {
                 }
                 else {
                     SASSERT(m_pp[h1][h2].second == 0);
-                    m_trail_stack.push(set_ptr_trail<mam_impl, path_tree>(m_pp[h1][h2].first));
-                    m_trail_stack.push(set_ptr_trail<mam_impl, path_tree>(m_pp[h1][h2].second));
+                    m_trail_stack.push(set_ptr_trail<path_tree>(m_pp[h1][h2].first));
+                    m_trail_stack.push(set_ptr_trail<path_tree>(m_pp[h1][h2].second));
                     m_pp[h1][h2].first  = mk_path_tree(p1, qa, mp);
                     m_pp[h1][h2].second = mk_path_tree(p2, qa, mp);
                 }
             }
-            TRACE("mam_path_tree_updt",
+            TRACE(mam_path_tree_updt,
                   tout << "updated path tree:\n";
                   SASSERT(h1 <= h2);
                   m_pp[h1][h2].first->display(tout, 2);
@@ -3367,10 +3393,7 @@ namespace smt {
         void update_vars(unsigned short var_id, path * p, quantifier * qa, app * mp) {
             paths & var_paths = m_var_paths[var_id];
             bool found = false;
-            paths::iterator it  = var_paths.begin();
-            paths::iterator end = var_paths.end();
-            for (; it != end; ++it) {
-                path * curr_path = *it;
+            for (path* curr_path : var_paths) {
                 if (is_equal(p, curr_path))
                     found = true;
                 func_decl * lbl1 = curr_path->m_label;
@@ -3422,7 +3445,7 @@ namespace smt {
                     update_plbls(plbl);
                     if (!n->has_lbl_hash())
                         n->set_lbl_hash(m_context);
-                    TRACE("mam_bug",
+                    TRACE(mam_bug,
                           tout << "updating pc labels " << plbl->get_name() << " " <<
                           static_cast<unsigned>(n->get_lbl_hash()) << "\n";
                           tout << "#" << n->get_owner_id() << " " << n->get_root()->get_lbls() << "\n";
@@ -3432,7 +3455,7 @@ namespace smt {
                 }
 
                 func_decl * clbl = to_app(child)->get_decl();
-                TRACE("mam_bug", tout << "updating pc labels " << plbl->get_name() << " " << clbl->get_name() << "\n";);
+                TRACE(mam_bug, tout << "updating pc labels " << plbl->get_name() << " " << clbl->get_name() << "\n";);
                 update_plbls(plbl);
                 update_clbls(clbl);
                 update_pc(m_lbl_hasher(plbl), m_lbl_hasher(clbl), new_path, qa, mp);
@@ -3444,7 +3467,7 @@ namespace smt {
            \brief Update inverted path index.
         */
         void update_filters(quantifier * qa, app * mp) {
-            TRACE("mam_bug", tout << "updating filters using:\n" << mk_pp(mp, m_ast_manager) << "\n";);
+            TRACE(mam_bug, tout << "updating filters using:\n" << mk_pp(mp, m) << "\n";);
             unsigned num_vars = qa->get_num_decls();
             if (num_vars >= m_var_paths.size())
                 m_var_paths.resize(num_vars+1);
@@ -3501,6 +3524,7 @@ namespace smt {
 #ifdef _PROFILE_PATH_TREE
             t->m_watch.start();
 #endif
+            
             m_todo.reset();
             enode_vector * to_unmark  = mk_tmp_vector();
             enode_vector * to_unmark2 = mk_tmp_vector();
@@ -3515,7 +3539,7 @@ namespace smt {
 #ifdef _PROFILE_PATH_TREE
                 t->m_counter++;
 #endif
-                TRACE("mam_path_tree",
+                TRACE(mam_path_tree,
                       tout << "processing:\n";
                       t->display(tout, 2););
                 enode_vector * v    = t->m_todo;
@@ -3534,9 +3558,7 @@ namespace smt {
                     std::cout << "Avg. " << static_cast<double>(total_sz)/static_cast<double>(counter) << ", Max. " << max_sz << "\n";
 #endif
 
-                enode_vector::iterator it1  = v->begin();
-                enode_vector::iterator end1 = v->end();
-                for (; it1 != end1; ++it1) {
+                for (enode* n : *v) {
                     // Two different kinds of mark are used:
                     // - enode mark field:  it is used to mark the already processed parents.
                     // - enode mark2 field: it is used to mark the roots already added to be processed in the next level.
@@ -3545,7 +3567,7 @@ namespace smt {
                     // and Z3 may fail to find potential new matches.
                     //
                     // The file regression\acu.sx exposed this problem.
-                    enode * curr_child = (*it1)->get_root();
+                    enode * curr_child = n->get_root();
 
                     if (m_use_filters && curr_child->get_plbls().empty_intersection(filter))
                         continue;
@@ -3562,7 +3584,7 @@ namespace smt {
                         std::cout << "Avg2. " << static_cast<double>(total_sz2)/static_cast<double>(counter2) << ", Max2. " << max_sz2 << "\n";
 #endif
 
-                    TRACE("mam_path_tree", tout << "processing: #" << curr_child->get_owner_id() << "\n";);
+                    TRACE(mam_path_tree, tout << "processing: #" << curr_child->get_owner_id() << "\n";);
                     enode_vector::const_iterator it2  = curr_child->begin_parents();
                     enode_vector::const_iterator end2 = curr_child->end_parents();
                     for (; it2 != end2; ++it2) {
@@ -3580,8 +3602,8 @@ namespace smt {
                         bool is_flat_assoc         = lbl->is_flat_associative();
                         enode * curr_parent_root   = curr_parent->get_root();
                         enode * curr_parent_cg     = curr_parent->get_cg();
-                        TRACE("mam_path_tree", tout << "processing parent:\n" << mk_pp(curr_parent->get_owner(), m_ast_manager) << "\n";);
-                        TRACE("mam_path_tree", tout << "parent is marked: " << curr_parent->is_marked() << "\n";);
+                        TRACE(mam_path_tree, tout << "processing parent:\n" << mk_pp(curr_parent->get_expr(), m) << "\n";);
+                        TRACE(mam_path_tree, tout << "parent is marked: " << curr_parent->is_marked() << "\n";);
                         if (filter.may_contain(m_lbl_hasher(lbl)) &&
                             !curr_parent->is_marked() &&
                             (curr_parent_cg == curr_parent || !is_eq(curr_parent_cg, curr_parent_root)) &&
@@ -3609,7 +3631,7 @@ namespace smt {
                                          is_eq(curr_tree->m_ground_arg, curr_parent->get_arg(curr_tree->m_ground_arg_idx))
                                          )) {
                                         if (curr_tree->m_code) {
-                                            TRACE("mam_path_tree", tout << "found candidate\n";);
+                                            TRACE(mam_path_tree, tout << "found candidate " << expr_ref(curr_parent->get_expr(), m) << "\n";);
                                             add_candidate(curr_tree->m_code, curr_parent);
                                         }
                                         if (curr_tree->m_first_child) {
@@ -3638,8 +3660,8 @@ namespace smt {
                 recycle(t->m_todo);
                 t->m_todo = nullptr;
                 // remove both marks.
-                unmark_enodes(to_unmark->size(), to_unmark->c_ptr());
-                unmark_enodes2(to_unmark2->size(), to_unmark2->c_ptr());
+                unmark_enodes(to_unmark->size(), to_unmark->data());
+                unmark_enodes2(to_unmark2->size(), to_unmark2->data());
                 to_unmark->reset();
                 to_unmark2->reset();
             }
@@ -3658,21 +3680,15 @@ namespace smt {
         void process_pp(enode * r1, enode * r2) {
             approx_set & plbls1 = r1->get_plbls();
             approx_set & plbls2 = r2->get_plbls();
-            TRACE("incremental_matcher", tout << "pp: plbls1: " << plbls1 << ", plbls2: " << plbls2 << "\n";);
-            TRACE("mam_info", tout << "pp: " << plbls1.size() * plbls2.size() << "\n";);
+            TRACE(incremental_matcher, tout << "pp: plbls1: " << plbls1 << ", plbls2: " << plbls2 << "\n";);
+            TRACE(mam_info, tout << "pp: " << plbls1.size() * plbls2.size() << "\n";);
             if (!plbls1.empty() && !plbls2.empty()) {
-                approx_set::iterator it1  = plbls1.begin();
-                approx_set::iterator end1 = plbls1.end();
-                for (; it1 != end1; ++it1) {
+                for (unsigned plbl1 : plbls1) {
                     if (m_context.get_cancel_flag()) {
                         break;
                     }
-                    unsigned plbl1 = *it1;
                     SASSERT(plbls1.may_contain(plbl1));
-                    approx_set::iterator it2  = plbls2.begin();
-                    approx_set::iterator end2 = plbls2.end();
-                    for (; it2 != end2; ++it2) {
-                        unsigned plbl2 = *it2;
+                    for (unsigned plbl2 : plbls2) {
                         SASSERT(plbls2.may_contain(plbl2));
                         unsigned n_plbl1 = plbl1;
                         unsigned n_plbl2 = plbl2;
@@ -3705,18 +3721,12 @@ namespace smt {
             approx_set & plbls = r1->get_plbls();
             approx_set & clbls = r2->get_lbls();
             if (!plbls.empty() && !clbls.empty()) {
-                approx_set::iterator it1  = plbls.begin();
-                approx_set::iterator end1 = plbls.end();
-                for (; it1 != end1; ++it1) {
+                for (unsigned plbl1 : plbls) {
                     if (m_context.get_cancel_flag()) {
                         break;
                     }
-                    unsigned plbl1 = *it1;
                     SASSERT(plbls.may_contain(plbl1));
-                    approx_set::iterator it2  = clbls.begin();
-                    approx_set::iterator end2 = clbls.end();
-                    for (; it2 != end2; ++it2) {
-                        unsigned lbl2 = *it2;
+                    for (unsigned lbl2 : clbls) {
                         SASSERT(clbls.may_contain(lbl2));
                         collect_parents(r1, m_pc[plbl1][lbl2]);
                     }
@@ -3725,21 +3735,19 @@ namespace smt {
         }
 
         void match_new_patterns() {
-            TRACE("mam_new_pat", tout << "matching new patterns:\n";);
+            TRACE(mam_new_pat, tout << "matching new patterns:\n";);
             m_tmp_trees_to_delete.reset();
-            svector<qp_pair>::iterator it1  = m_new_patterns.begin();
-            svector<qp_pair>::iterator end1 = m_new_patterns.end();
-            for (; it1 != end1; ++it1) {
+            for (auto const& kv : m_new_patterns) {
                 if (m_context.get_cancel_flag()) {
                     break;
                 }
-                quantifier * qa    = it1->first;
-                app *        mp    = it1->second;
-                SASSERT(m_ast_manager.is_pattern(mp));
+                quantifier * qa    = kv.first;
+                app *        mp    = kv.second;
+                SASSERT(m.is_pattern(mp));
                 app *        p     = to_app(mp->get_arg(0));
                 func_decl *  lbl   = p->get_decl();
                 if (m_context.get_num_enodes_of(lbl) > 0) {
-                    unsigned lbl_id = lbl->get_decl_id();
+                    unsigned lbl_id = lbl->get_small_id();
                     m_tmp_trees.reserve(lbl_id+1, 0);
                     if (m_tmp_trees[lbl_id] == 0) {
                         m_tmp_trees[lbl_id] = m_compiler.mk_tree(qa, mp, 0, false);
@@ -3751,19 +3759,13 @@ namespace smt {
                 }
             }
 
-            ptr_vector<func_decl>::iterator it2  = m_tmp_trees_to_delete.begin();
-            ptr_vector<func_decl>::iterator end2 = m_tmp_trees_to_delete.end();
-            for (; it2 != end2; ++it2) {
-                func_decl * lbl      = *it2;
-                unsigned    lbl_id   = lbl->get_decl_id();
+            for (func_decl * lbl : m_tmp_trees_to_delete) {
+                unsigned    lbl_id   = lbl->get_small_id();
                 code_tree * tmp_tree = m_tmp_trees[lbl_id];
                 SASSERT(tmp_tree != 0);
                 SASSERT(m_context.get_num_enodes_of(lbl) > 0);
                 m_interpreter.init(tmp_tree);
-                enode_vector::const_iterator it3  = m_context.begin_enodes_of(lbl);
-                enode_vector::const_iterator end3 = m_context.end_enodes_of(lbl);
-                for (; it3 != end3; ++it3) {
-                    enode * app = *it3;
+                for (enode * app : m_context.enodes_of(lbl)) {
                     if (m_context.is_relevant(app))
                         m_interpreter.execute_core(tmp_tree, app);
                 }
@@ -3778,7 +3780,7 @@ namespace smt {
             unsigned num_patterns = mp->get_num_args();
             for (unsigned i = 0; i < num_patterns; i++) {
                 app * pat = to_app(mp->get_arg(i));
-                TRACE("mam_pat", tout << mk_ismt2_pp(qa, m_ast_manager) << "\npat:\n" << mk_ismt2_pp(pat, m_ast_manager) << "\n";);
+                TRACE(mam_pat, tout << mk_ismt2_pp(qa, m) << "\npat:\n" << mk_ismt2_pp(pat, m) << "\n";);
                 SASSERT(!pat->is_ground());
                 todo.push_back(pat);
             }
@@ -3787,7 +3789,7 @@ namespace smt {
                 todo.pop_back();
                 if (n->is_ground()) {
                     enode * e = mk_enode(m_context, qa, n);
-                    m_trail_stack.push(add_shared_enode_trail(e));
+                    m_context.push_trail(add_shared_enode_trail(*this, e));
                     m_shared_enodes.insert(e);
                 }
                 else {
@@ -3804,13 +3806,13 @@ namespace smt {
     public:
         mam_impl(context & ctx, bool use_filters):
             mam(ctx),
-            m_ast_manager(ctx.get_manager()),
+            m(ctx.get_manager()),
             m_use_filters(use_filters),
-            m_trail_stack(*this),
+            m_trail_stack(),
             m_ct_manager(m_lbl_hasher, m_trail_stack),
             m_compiler(ctx, m_ct_manager, m_lbl_hasher, use_filters),
             m_interpreter(ctx, *this, use_filters),
-            m_trees(m_ast_manager, m_compiler, m_trail_stack),
+            m_trees(m, m_compiler, m_trail_stack),
             m_region(m_trail_stack.get_region()),
             m_r1(nullptr),
             m_r2(nullptr) {
@@ -3824,9 +3826,9 @@ namespace smt {
         }
 
         void add_pattern(quantifier * qa, app * mp) override {
-            SASSERT(m_ast_manager.is_pattern(mp));
-            TRACE("trigger_bug", tout << "adding pattern\n" << mk_ismt2_pp(qa, m_ast_manager) << "\n" << mk_ismt2_pp(mp, m_ast_manager) << "\n";);
-            TRACE("mam_bug", tout << "adding pattern\n" << mk_pp(qa, m_ast_manager) << "\n" << mk_pp(mp, m_ast_manager) << "\n";);
+            SASSERT(m.is_pattern(mp));
+            TRACE(trigger_bug, tout << "adding pattern\n" << mk_ismt2_pp(qa, m) << "\n" << mk_ismt2_pp(mp, m) << "\n";);
+            TRACE(mam_bug, tout << "adding pattern\n" << mk_pp(qa, m) << "\n" << mk_pp(mp, m) << "\n";);
             // Z3 checks if a pattern is ground or not before solving.
             // Ground patterns are discarded.
             // However, the simplifier may turn a non-ground pattern into a ground one.
@@ -3852,10 +3854,7 @@ namespace smt {
 
         void pop_scope(unsigned num_scopes) override {
             if (!m_to_match.empty()) {
-                ptr_vector<code_tree>::iterator it  = m_to_match.begin();
-                ptr_vector<code_tree>::iterator end = m_to_match.end();
-                for (; it != end; ++it) {
-                    code_tree * t = *it;
+                for (code_tree* t : m_to_match) {
                     t->reset_candidates();
                 }
                 m_to_match.reset();
@@ -3887,13 +3886,11 @@ namespace smt {
         }
 
         void match() override {
-            TRACE("trigger_bug", tout << "match\n"; display(tout););
-            ptr_vector<code_tree>::iterator it  = m_to_match.begin();
-            ptr_vector<code_tree>::iterator end = m_to_match.end();
-            for (; it != end; ++it) {
-                code_tree * t = *it;
+            TRACE(trigger_bug, tout << "match\n"; display(tout););
+            for (code_tree* t : m_to_match) {
                 SASSERT(t->has_candidates());
-                m_interpreter.execute(t);
+                if (!m_interpreter.execute(t))
+                    return;
                 t->reset_candidates();
             }
             m_to_match.reset();
@@ -3912,10 +3909,7 @@ namespace smt {
                 if (t) {
                     m_interpreter.init(t);
                     func_decl * lbl = t->get_root_lbl();
-                    enode_vector::const_iterator it2  = m_context.begin_enodes_of(lbl);
-                    enode_vector::const_iterator end2 = m_context.end_enodes_of(lbl);
-                    for (; it2 != end2; ++it2) {
-                        enode * curr = *it2;
+                    for (enode * curr : m_context.enodes_of(lbl)) {
                         if (use_irrelevant || m_context.is_relevant(curr))
                             m_interpreter.execute_core(t, curr);
                     }
@@ -3925,34 +3919,36 @@ namespace smt {
 
 #ifdef Z3DEBUG
         bool check_missing_instances() override {
-            TRACE("missing_instance", tout << "checking for missing instances...\n";);
+            TRACE(missing_instance, tout << "checking for missing instances...\n";);
             flet<bool> l(m_check_missing_instances, true);
             rematch(false);
             return true;
         }
 #endif
 
-        void on_match(quantifier * qa, app * pat, unsigned num_bindings, enode * const * bindings, unsigned max_generation, ptr_vector<enode> & used_enodes) override {
-            TRACE("trigger_bug", tout << "found match " << mk_pp(qa, m_ast_manager) << "\n";);
+        void on_match(quantifier * qa, app * pat, unsigned num_bindings, enode * const * bindings, unsigned max_generation, vector<std::tuple<enode *, enode *>> & used_enodes) override {
+            TRACE(trigger_bug, tout << "found match " << mk_pp(qa, m) << "\n";);
 #ifdef Z3DEBUG
             if (m_check_missing_instances) {
                 if (!m_context.slow_contains_instance(qa, num_bindings, bindings)) {
-                    TRACE("missing_instance",
-                          tout << "qa:\n" << mk_ll_pp(qa, m_ast_manager) << "\npat:\n" << mk_ll_pp(pat, m_ast_manager);
+                    TRACE(missing_instance,
+                          tout << "qa:\n" << mk_ll_pp(qa, m) << "\npat:\n" << mk_ll_pp(pat, m);
                           for (unsigned i = 0; i < num_bindings; i++)
-                              tout << "#" << bindings[i]->get_owner_id() << "\n" << mk_ll_pp(bindings[i]->get_owner(), m_ast_manager) << "\n";
+                              tout << "#" << bindings[i]->get_expr_id() << "\n" << mk_ll_pp(bindings[i]->get_expr(), m) << "\n";
                           );
                     UNREACHABLE();
                 }
                 return;
             }
-            for (unsigned i = 0; i < num_bindings; i++) {
-                SASSERT(bindings[i]->get_generation() <= max_generation);
-            }
+            DEBUG_CODE(
+                for (unsigned i = 0; i < num_bindings; i++) {
+                    SASSERT(bindings[i]->get_generation() <= max_generation);
+                });
+                
 #endif
-            unsigned min_gen, max_gen;
+            unsigned min_gen = 0, max_gen = 0;
             m_interpreter.get_min_max_top_generation(min_gen, max_gen);
-            m_context.add_instance(qa, pat, num_bindings, bindings, max_generation, min_gen, max_gen, used_enodes);
+            m_context.add_instance(qa, pat, num_bindings, bindings, nullptr, max_generation, min_gen, max_gen, used_enodes);
         }
 
         bool is_shared(enode * n) const override {
@@ -3962,23 +3958,23 @@ namespace smt {
         // This method is invoked when n becomes relevant.
         // If lazy == true, then n is not added to the list of candidate enodes for matching. That is, the method just updates the lbls.
         void relevant_eh(enode * n, bool lazy) override {
-            TRACE("trigger_bug", tout << "relevant_eh:\n" << mk_ismt2_pp(n->get_owner(), m_ast_manager) << "\n";
+            TRACE(trigger_bug, tout << "relevant_eh:\n" << mk_ismt2_pp(n->get_expr(), m) << "\n";
                   tout << "mam: " << this << "\n";);
-            TRACE("mam", tout << "relevant_eh: #" << n->get_owner_id() << "\n";);
+            TRACE(mam, tout << "relevant_eh: #" << enode_pp(n, m_context) << "\n";);
             if (n->has_lbl_hash())
                 update_lbls(n, n->get_lbl_hash());
 
             if (n->get_num_args() > 0) {
                 func_decl * lbl = n->get_decl();
                 unsigned h      = m_lbl_hasher(lbl);
-                TRACE("trigger_bug", tout << "lbl: " << lbl->get_name() << " is_clbl(lbl): " << is_clbl(lbl)
+                TRACE(trigger_bug, tout << "lbl: " << lbl->get_name() << " is_clbl(lbl): " << is_clbl(lbl)
                       << ", is_plbl(lbl): " << is_plbl(lbl) << ", h: " << h << "\n";
-                      tout << "lbl_id: " << lbl->get_decl_id() << "\n";);
+                      tout << "lbl_id: " << lbl->get_small_id() << "\n";);
                 if (is_clbl(lbl))
                     update_lbls(n, h);
                 if (is_plbl(lbl))
                     update_children_plbls(n, h);
-                TRACE("mam_bug", tout << "adding relevant candidate:\n" << mk_ll_pp(n->get_owner(), m_ast_manager) << "\n";);
+                TRACE(mam_bug, tout << "adding relevant candidate:\n" << mk_ll_pp(n->get_expr(), m) << "\n";);
                 if (!lazy)
                     add_candidate(n);
             }
@@ -3992,9 +3988,9 @@ namespace smt {
             flet<enode *> l1(m_r1, r1);
             flet<enode *> l2(m_r2, r2);
 
-            TRACE("mam", tout << "add_eq_eh: #" << r1->get_owner_id() << " #" << r2->get_owner_id() << "\n";);
-            TRACE("mam_inc_bug_detail", m_context.display(tout););
-            TRACE("mam_inc_bug",
+            TRACE(mam, tout << "add_eq_eh: #" << r1->get_owner_id() << " #" << r2->get_owner_id() << "\n";);
+            TRACE(mam_inc_bug_detail, m_context.display(tout););
+            TRACE(mam_inc_bug,
                   tout << "before:\n#" << r1->get_owner_id() << " #" << r2->get_owner_id() << "\n";
                   tout << "r1.lbls:  " << r1->get_lbls() << "\n";
                   tout << "r2.lbls:  " << r2->get_lbls() << "\n";
@@ -4010,11 +4006,11 @@ namespace smt {
             approx_set   r1_lbls  = r1->get_lbls();
             approx_set & r2_lbls  = r2->get_lbls();
 
-            m_trail_stack.push(mam_value_trail<approx_set>(r2_lbls));
-            m_trail_stack.push(mam_value_trail<approx_set>(r2_plbls));
+            m_trail_stack.push(value_trail<approx_set>(r2_lbls));
+            m_trail_stack.push(value_trail<approx_set>(r2_plbls));
             r2_lbls  |= r1_lbls;
             r2_plbls |= r1_plbls;
-            TRACE("mam_inc_bug",
+            TRACE(mam_inc_bug,
                   tout << "after:\n";
                   tout << "r1.lbls:  " << r1->get_lbls() << "\n";
                   tout << "r2.lbls:  " << r2->get_lbls() << "\n";
@@ -4024,14 +4020,11 @@ namespace smt {
             SASSERT(approx_subset(r1->get_lbls(), r2->get_lbls()));
         }
     };
+}
 
+namespace smt {
     mam * mk_mam(context & ctx) {
         return alloc(mam_impl, ctx, true);
     }
-};
-
-#ifdef Z3DEBUG
-void pp(smt::code_tree * c) {
-    c->display(std::cout);
 }
-#endif
+

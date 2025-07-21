@@ -32,7 +32,7 @@ bool simplify_inj_axiom(ast_manager & m, quantifier * q, expr_ref & result) {
     expr* arg1 = nullptr, * arg2 = nullptr, *narg = nullptr;
     expr* app1 = nullptr, * app2 = nullptr;
     expr* var1 = nullptr, * var2 = nullptr;
-    if (q->is_forall() && m.is_or(n, arg1, arg2)) {
+    if (is_forall(q) && m.is_or(n, arg1, arg2)) {
         if (m.is_not(arg2)) 
             std::swap(arg1, arg2);
         if (m.is_not(arg1, narg) && 
@@ -74,7 +74,8 @@ bool simplify_inj_axiom(ast_manager & m, quantifier * q, expr_ref & result) {
                     }
                 }
                 if (found_vars && !has_free_vars(q)) {
-                    TRACE("inj_axiom", 
+                    (void)num_vars;
+                    TRACE(inj_axiom, 
                           tout << "Cadidate for simplification:\n" << mk_ll_pp(q, m) << mk_pp(app1, m) << "\n" << mk_pp(app2, m) << "\n" <<
                           mk_pp(var1, m) << "\n" << mk_pp(var2, m) << "\nnum_vars: " << num_vars << "\n";);
                     // Building new (optimized) axiom
@@ -107,17 +108,17 @@ bool simplify_inj_axiom(ast_manager & m, quantifier * q, expr_ref & result) {
                         }
                     }
                     SASSERT(var != 0);
-                    app * f    = m.mk_app(decl, f_args.size(), f_args.c_ptr());
+                    app * f    = m.mk_app(decl, f_args.size(), f_args.data());
 
                     ptr_vector<sort>  domain;
                     inv_vars.push_back(f);
                     for (unsigned i = 0; i < inv_vars.size(); ++i) {
-                        domain.push_back(m.get_sort(inv_vars[i]));
+                        domain.push_back(inv_vars[i]->get_sort());
                     }
                     sort * d              = decl->get_domain(idx);
-                    func_decl * inv_decl  = m.mk_fresh_func_decl("inj", domain.size(), domain.c_ptr(), d);
+                    func_decl * inv_decl  = m.mk_fresh_func_decl("inj", domain.size(), domain.data(), d);
                     
-                    expr * proj = m.mk_app(inv_decl, inv_vars.size(), inv_vars.c_ptr());
+                    expr * proj = m.mk_app(inv_decl, inv_vars.size(), inv_vars.data());
                     expr * eq   = m.mk_eq(proj, var);
                     expr * p    = m.mk_pattern(f);
                     
@@ -125,9 +126,9 @@ bool simplify_inj_axiom(ast_manager & m, quantifier * q, expr_ref & result) {
                     // Remark: the sort of the var 0 must be in the last position.
                     std::reverse(decls.begin(), decls.end());
                     
-                    result = m.mk_forall(decls.size(), decls.c_ptr(), names.c_ptr(), eq,
+                    result = m.mk_forall(decls.size(), decls.data(), names.data(), eq,
                                          0, symbol(), symbol(), 1, &p);
-                    TRACE("inj_axiom", tout << "new axiom:\n" << mk_pp(result, m) << "\n";);
+                    TRACE(inj_axiom, tout << "new axiom:\n" << mk_pp(result, m) << "\n";);
                     SASSERT(is_well_sorted(m, result));
                     return true;
                 }

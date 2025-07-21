@@ -16,8 +16,7 @@ Author:
 Revision History:
 
 --*/
-#ifndef DL_ENGINE_BASE_H_
-#define DL_ENGINE_BASE_H_
+#pragma once
 
 #include "model/model.h"
 #include "muz/base/dl_util.h"
@@ -25,24 +24,25 @@ Revision History:
 namespace datalog {
     enum DL_ENGINE {
         DATALOG_ENGINE,
-        PDR_ENGINE,
         SPACER_ENGINE,
-        QPDR_ENGINE,
         BMC_ENGINE,
         QBMC_ENGINE,
         TAB_ENGINE,
         CLP_ENGINE,
-        DUALITY_ENGINE,
         DDNF_ENGINE,
         LAST_ENGINE
     };
+
+    typedef void (*t_new_lemma_eh)(void *state, expr *lemma, unsigned level);
+    typedef void (*t_predecessor_eh)(void *state);
+    typedef void (*t_unfold_eh)(void *state);
 
     class engine_base {
         ast_manager& m;
         std::string m_name;
     public:
         engine_base(ast_manager& m, char const* name): m(m), m_name(name) {}
-        virtual ~engine_base() {}
+        virtual ~engine_base() = default;
 
         virtual expr_ref get_answer() = 0;
         virtual expr_ref get_ground_sat_answer () {
@@ -63,9 +63,9 @@ namespace datalog {
             }
             sorts.reverse();
             names.reverse();
-            q = m.mk_app(r, args.size(), args.c_ptr());
+            q = m.mk_app(r, args.size(), args.data());
             if (!args.empty()) {
-                q = m.mk_exists(sorts.size(), sorts.c_ptr(), names.c_ptr(), q);
+                q = m.mk_exists(sorts.size(), sorts.data(), names.data(), q);
             }
             return query(q);
         }
@@ -95,13 +95,23 @@ namespace datalog {
             throw default_exception(std::string("certificates are not supported for ") + m_name);
         }
         virtual model_ref get_model() {
-            return model_ref(alloc(model, m));
+            return model_ref();
         }
+
         virtual void get_rules_along_trace (rule_ref_vector& rules) {
             throw default_exception(std::string("get_rules_along_trace is not supported for ") + m_name);
         }
         virtual proof_ref get_proof() {
-            return proof_ref(m.mk_asserted(m.mk_true()), m);
+            return proof_ref(m.mk_asserted(m.mk_false()), m);
+        }
+        virtual void add_callback(void *state,
+                                  const t_new_lemma_eh new_lemma_eh,
+                                  const t_predecessor_eh predecessor_eh,
+                                  const t_unfold_eh unfold_eh) {
+            throw default_exception(std::string("add_lemma_exchange_callbacks is not supported for ") + m_name);
+        }
+        virtual void add_constraint (expr *c, unsigned lvl){
+            throw default_exception(std::string("add_constraint is not supported for ") + m_name);
         }
         virtual void updt_params() {}
         virtual void cancel() {}
@@ -112,9 +122,9 @@ namespace datalog {
 
     class register_engine_base {
     public:
+        virtual ~register_engine_base() = default;
         virtual engine_base* mk_engine(DL_ENGINE engine_type) = 0;
         virtual void set_context(context* ctx) = 0;
     };
 }
 
-#endif

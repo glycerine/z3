@@ -16,8 +16,7 @@ Author:
 Revision History:
 
 --*/
-#ifndef PLUGIN_MANAGER_H_
-#define PLUGIN_MANAGER_H_
+#pragma once
 
 #include "util/util.h"
 
@@ -27,7 +26,12 @@ class plugin_manager {
     ptr_vector<Plugin>   m_plugins;
 public:
     ~plugin_manager() {
+        reset();
+    }
+
+    void reset() {
         std::for_each(m_plugins.begin(), m_plugins.end(), delete_proc<Plugin>());
+        release();
     }
 
     /**
@@ -53,6 +57,8 @@ public:
         return m_fid2plugins.get(fid, 0);
     }
 
+    ptr_vector<Plugin> const& plugins() const { return m_plugins; }
+
     typename ptr_vector<Plugin>::const_iterator begin() const { 
         return m_plugins.begin(); 
     }
@@ -62,5 +68,4 @@ public:
     }
 };
 
-#endif /* PLUGIN_MANAGER_H_ */
 

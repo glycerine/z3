@@ -109,7 +109,7 @@ namespace datalog {
         for (unsigned i = 0; i < m_elems.size(); ++i) {
             disj.push_back(to_formula(m_elems[i]));
         }
-        fml = mk_or(m, disj.size(), disj.c_ptr());
+        fml = mk_or(m, disj.size(), disj.data());
     }
     expr_ref udoc_relation::to_formula(doc const& d) const {
         ast_manager& m = get_plugin().get_ast_manager();
@@ -119,7 +119,7 @@ namespace datalog {
         for (unsigned i = 0; i < d.neg().size(); ++i) {
             conjs.push_back(m.mk_not(to_formula(d.neg()[i])));
         }
-        result = mk_and(m, conjs.size(), conjs.c_ptr());
+        result = mk_and(m, conjs.size(), conjs.data());
         return result;
     }
     expr_ref udoc_relation::to_formula(tbv const& t) const {
@@ -168,7 +168,7 @@ namespace datalog {
                 }
             }
         }
-        result = mk_and(m, conjs.size(), conjs.c_ptr());
+        result = mk_and(m, conjs.size(), conjs.data());
         return result;
     }
 
@@ -262,8 +262,7 @@ namespace datalog {
             return true;
         }
         uint64_t n, sz;
-        ast_manager& m = get_ast_manager();
-        if (dl.is_numeral(e, n) && dl.try_get_size(m.get_sort(e), sz)) {
+        if (dl.is_numeral(e, n) && dl.try_get_size(e->get_sort(), sz)) {
             num_bits = 0;
             while (sz > 0) ++num_bits, sz = sz/2;
             r = rational(n, rational::ui64());
@@ -331,7 +330,7 @@ namespace datalog {
         relation_base * operator()(const relation_base & _r1, const relation_base & _r2) override {
             udoc_relation const& r1 = get(_r1);
             udoc_relation const& r2 = get(_r2);
-            TRACE("doc", r1.display(tout << "r1:\n"); r2.display(tout  << "r2:\n"););
+            TRACE(doc, r1.display(tout << "r1:\n"); r2.display(tout  << "r2:\n"););
             udoc_plugin& p = r1.get_plugin();            
             relation_signature const& sig = get_result_signature();
             udoc_relation * result = alloc(udoc_relation, p, sig);
@@ -339,7 +338,7 @@ namespace datalog {
             udoc const& d2 = r2.get_udoc();
             udoc& r = result->get_udoc();
             r.join(d1, d2, dm, dm1, m_cols1, m_cols2);
-            TRACE("doc", result->display(tout << "result:\n"););
+            TRACE(doc, result->display(tout << "result:\n"););
             IF_VERBOSE(3, result->display(verbose_stream() << "join result:\n"););
             SASSERT(r.well_formed(result->get_dm()));
             return result;
@@ -370,7 +369,7 @@ namespace datalog {
         }
 
         relation_base * operator()(const relation_base & tb) override {
-            TRACE("doc", tb.display(tout << "src:\n"););
+            TRACE(doc, tb.display(tout << "src:\n"););
             udoc_relation const& t = get(tb);
             udoc_plugin& p = t.get_plugin();
             udoc_relation* r = udoc_plugin::get(p.mk_empty(get_result_signature()));
@@ -383,7 +382,7 @@ namespace datalog {
                 d2 = dm1.project(dm2, m_to_delete, ud1[i]);
                 ud2.push_back(d2.detach());
             }
-            TRACE("doc", tout << "final size: " << r->get_size_estimate_rows() << '\n';);
+            TRACE(doc, tout << "final size: " << r->get_size_estimate_rows() << '\n';);
             SASSERT(ud2.well_formed(dm2));
             return r;
         }
@@ -428,7 +427,7 @@ namespace datalog {
             column_info.push_back(column);
             SASSERT(column == t.get_num_bits());
 
-            TRACE("doc",
+            TRACE(doc,
                   ast_manager& m = p.get_ast_manager();
                   sig1.output(m, tout << "sig1: "); tout << "\n";
                   sig2.output(m, tout << "sig2: "); tout << "\n";
@@ -464,7 +463,7 @@ namespace datalog {
 
         relation_base * operator()(const relation_base & _r) override {
             udoc_relation const& r = get(_r);
-            TRACE("doc", r.display(tout << "r:\n"););
+            TRACE(doc, r.display(tout << "r:\n"););
             udoc_plugin& p = r.get_plugin();            
             relation_signature const& sig = get_result_signature();
             udoc_relation* result = alloc(udoc_relation, p, sig);
@@ -473,9 +472,9 @@ namespace datalog {
             doc_manager& dm = r.get_dm();
             SASSERT(&result->get_dm() == &dm);
             for (unsigned i = 0; i < src.size(); ++i) {
-                dst.push_back(dm.allocate(src[i], m_permutation.c_ptr()));
+                dst.push_back(dm.allocate(src[i], m_permutation.data()));
             }
-            TRACE("doc", result->display(tout << "result:\n"););
+            TRACE(doc, result->display(tout << "result:\n"););
             SASSERT(dst.well_formed(dm));
             return result;
         }
@@ -492,10 +491,8 @@ namespace datalog {
     }
     class udoc_plugin::union_fn : public relation_union_fn {
     public:
-        union_fn() {}
-
         void operator()(relation_base & _r, const relation_base & _src, relation_base * _delta) override {
-            TRACE("doc", _r.display(tout << "dst:\n"); _src.display(tout  << "src:\n"););
+            TRACE(doc, _r.display(tout << "dst:\n"); _src.display(tout  << "src:\n"););
             udoc_relation& r = get(_r);
             udoc_relation const& src = get(_src);
             udoc_relation* d = get(_delta);
@@ -506,7 +503,7 @@ namespace datalog {
             r.get_plugin().mk_union(dm, r.get_udoc(), src.get_udoc(), d1);
             SASSERT(r.get_udoc().well_formed(dm));
             SASSERT(!d1 || d1->well_formed(dm));
-            TRACE("doc", _r.display(tout << "dst':\n"); );
+            TRACE(doc, _r.display(tout << "dst':\n"); );
             IF_VERBOSE(3, r.display(verbose_stream() << "union: "););
             IF_VERBOSE(3, if (d) d->display(verbose_stream() << "delta: "););
         }
@@ -580,7 +577,7 @@ namespace datalog {
             doc_manager& dm = r.get_dm();
             d.merge(dm, m_cols[0], m_size, m_equalities, m_empty_bv);
             SASSERT(d.well_formed(dm));
-            TRACE("doc", tout << "final size: " << r.get_size_estimate_rows() << '\n';);
+            TRACE(doc, tout << "final size: " << r.get_size_estimate_rows() << '\n';);
         }
     };
     relation_mutator_fn * udoc_plugin::mk_filter_identical_fn(
@@ -658,8 +655,8 @@ namespace datalog {
                 rests.push_back(g);
             }
         }
-        guard = mk_and(m, guards.size(), guards.c_ptr());
-        rest  = mk_and(m, rests.size(),  rests.c_ptr());        
+        guard = mk_and(m, guards.size(), guards.data());
+        rest  = mk_and(m, rests.size(),  rests.data());        
     }
     void udoc_relation::extract_equalities(expr* g, expr_ref& rest, subset_ints& equalities,
                                            unsigned_vector& roots) const {
@@ -677,7 +674,7 @@ namespace datalog {
                 conds.pop_back();
             }
         }
-        rest = mk_and(m, conds.size(), conds.c_ptr());
+        rest = mk_and(m, conds.size(), conds.data());
     }
 
     void udoc_relation::extract_equalities(
@@ -839,11 +836,11 @@ namespace datalog {
             apply_guard(e1, sub, equalities, empty);
             result.subtract(dm, sub);
             result.simplify(dm);
-            TRACE("doc",
+            TRACE(doc,
                   result.display(dm, tout << "result0:") << "\n";
                   sub.display(dm, tout << "sub:") << "\n";);
             sub.reset(dm);
-            TRACE("doc", result.display(dm, tout << "result:") << "\n";);
+            TRACE(doc, result.display(dm, tout << "result:") << "\n";);
         }
         else if (m.is_or(g)) {
             udoc sub;
@@ -853,9 +850,9 @@ namespace datalog {
                 arg = mk_not(m, to_app(g)->get_arg(i));
                 apply_guard(arg, sub, equalities, discard_cols);
             }
-            TRACE("doc", result.display(dm, tout << "result0:") << "\n";);
+            TRACE(doc, result.display(dm, tout << "result0:") << "\n";);
             result.subtract(dm, sub);
-            TRACE("doc", 
+            TRACE(doc, 
                   sub.display(dm, tout << "sub:") << "\n";
                   result.display(dm, tout << "result:") << "\n";);
             sub.reset(dm);
@@ -869,7 +866,7 @@ namespace datalog {
             dm.set(*d, idx, BIT_1);
             result.intersect(dm, *d);
         }
-        else if ((m.is_eq(g, e1, e2) || m.is_iff(g, e1, e2)) && m.is_bool(e1)) {
+        else if (m.is_iff(g, e1, e2)) {
             udoc diff1, diff2;
             diff1.push_back(dm.allocateX());
             diff2.push_back(dm.allocateX());
@@ -926,7 +923,7 @@ namespace datalog {
             m_udoc.push_back(dm.allocateX());
             t.apply_guard(guard, m_udoc, m_equalities, m_empty_bv);
 
-            TRACE("doc", 
+            TRACE(doc, 
                   tout << "original condition: " << mk_pp(condition, m) << "\n";
                   tout << "remaining condition: " << m_reduced_condition << "\n"; 
                   m_udoc.display(dm, tout) << "\n";);
@@ -946,7 +943,7 @@ namespace datalog {
             SASSERT(u.well_formed(dm));            
             u.simplify(dm);
             SASSERT(u.well_formed(dm));
-            TRACE("doc", tout << "final size: " << t.get_size_estimate_rows() << '\n';);
+            TRACE(doc, tout << "final size: " << t.get_size_estimate_rows() << '\n';);
             IF_VERBOSE(3, t.display(verbose_stream()););
         }
     };
@@ -1033,7 +1030,7 @@ namespace datalog {
                     }
                 }
             }
-            TRACE("doc", result->display(tout););
+            TRACE(doc, result->display(tout););
             return result;            
         }
     };
@@ -1041,8 +1038,6 @@ namespace datalog {
 
     class udoc_plugin::join_project_and_fn : public relation_join_fn {
     public:
-      join_project_and_fn() {}
-
       relation_base* operator()(relation_base const& t1, relation_base const& t2) override {
           udoc_relation *result = get(t1.clone());
           result->get_udoc().intersect(result->get_dm(), get(t2).get_udoc());
@@ -1106,13 +1101,13 @@ namespace datalog {
               m_neg_cols(joined_col_cnt, neg_cols),
               m_mk_remove_cols(t, neg, m_remove_cols),
               m_join_project(t, neg, joined_col_cnt, t_cols, neg_cols, 
-                             m_remove_cols.size(), m_remove_cols.c_ptr()),
+                             m_remove_cols.size(), m_remove_cols.data()),
               m_is_subtract(false)//,
               /*m_is_aliased(true) */{
             SASSERT(joined_col_cnt > 0 || neg.get_signature().size() == 0);
             m_is_subtract = (joined_col_cnt == t.get_signature().size());
             m_is_subtract &= (joined_col_cnt == neg.get_signature().size());
-            svector<bool> found(joined_col_cnt, false);
+            bool_vector found(joined_col_cnt, false);
             for (unsigned i = 0; m_is_subtract && i < joined_col_cnt; ++i) {
                 m_is_subtract = !found[t_cols[i]] && (t_cols[i] == neg_cols[i]);
                 found[t_cols[i]] = true;
@@ -1173,7 +1168,7 @@ namespace datalog {
             if (!jp->fast_empty()) {
                 t.get_udoc().subtract(dmt, jp->get_udoc());
             }
-            TRACE("doc", t.display(tout); tout << "\n"; jp->display(tout); tout << "\n";);
+            TRACE(doc, t.display(tout); tout << "\n"; jp->display(tout); tout << "\n";);
             jp->deallocate();
         }
     };

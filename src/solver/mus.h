@@ -16,8 +16,7 @@ Author:
 Notes:
 
 --*/
-#ifndef MUS_H_
-#define MUS_H_
+#pragma once
 
 class mus {
     struct imp;
@@ -47,8 +46,6 @@ class mus {
      */
     void add_assumption(expr* lit);
 
-    lbool get_mus(ptr_vector<expr>& mus);
-
     lbool get_mus(expr_ref_vector& mus);
     
     void reset();
@@ -66,4 +63,3 @@ class mus {
 };
 
 
-#endif

@@ -16,8 +16,7 @@ Author:
 Revision History:
 
 --*/
-#ifndef INF_S_INTEGER_H_
-#define INF_S_INTEGER_H_
+#pragma once
 
 #include "util/s_integer.h"
 #include "util/rational.h"
@@ -38,7 +37,7 @@ class inf_s_integer {
 
     struct eq_proc { bool operator()(inf_s_integer const& r1, inf_s_integer const& r2) const { return r1 == r2; } };
 
-    void swap(inf_s_integer & n) { 
+    void swap(inf_s_integer & n) noexcept {
         std::swap(m_first, n.m_first);
         std::swap(m_second, n.m_second);
     }
@@ -46,8 +45,6 @@ class inf_s_integer {
     std::string to_string() const;
 
     inf_s_integer():m_first(0), m_second(0) {}
-
-    inf_s_integer(const inf_s_integer & r):m_first(r.m_first), m_second(r.m_second) {}
 
     explicit inf_s_integer(int n):m_first(n), m_second(0) {}
     explicit inf_s_integer(int n, int d): m_first(n), m_second(0) { SASSERT(d == 1); }
@@ -345,7 +342,3 @@ inline inf_s_integer abs(const inf_s_integer & r) {
     }
     return result;
 }
-
-
-#endif /* INF_S_INTEGER_H_ */
-

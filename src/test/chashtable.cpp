@@ -20,6 +20,7 @@ Revision History:
 #include "util/hashtable.h"
 #include "util/hash.h"
 #include "util/util.h"
+#include <iostream>
 
 typedef chashtable<int, int_hash, default_eq<int> > int_table;
 typedef cmap<int, int, int_hash, default_eq<int> > int_map;
@@ -102,7 +103,7 @@ static void tst3() {
     ENSURE(t.contains(12));
     t.erase(12);
     t.erase(10);
-    ENSURE(t.size() == 0);
+    ENSURE(t.empty());
     ENSURE(t.empty());
     ENSURE(t.used_slots() == 0);
     t.insert(10);
@@ -120,13 +121,13 @@ static void tst4(unsigned num, unsigned N) {
     for (unsigned i = 0; i < num; i++) {
         int v = rand() % N;
         if (rand() % 3 == 2) {
-            TRACE("chashtable", tout << "erase " << v << "\n";);
+            TRACE(chashtable, tout << "erase " << v << "\n";);
             s.erase(v);
             t.erase(v);
             ENSURE(!t.contains(v));
         }
         else {
-            TRACE("chashtable", tout << "insert " << v << "\n";);
+            TRACE(chashtable, tout << "insert " << v << "\n";);
             s.insert(v);
             t.insert(v);
             ENSURE(t.contains(v));

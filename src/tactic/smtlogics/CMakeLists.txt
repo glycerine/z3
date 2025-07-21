@@ -11,9 +11,9 @@ z3_add_component(smtlogic_tactics
     qfnra_tactic.cpp
     qfufbv_ackr_model_converter.cpp
     qfufbv_tactic.cpp
-    qfufnra_tactic.cpp
     qfuf_tactic.cpp
     quant_tactics.cpp
+    smt_tactic.cpp
   COMPONENT_DEPENDENCIES
     ackermannization
     aig_tactic
@@ -22,13 +22,13 @@ z3_add_component(smtlogic_tactics
     fp
     muz
     nlsat_tactic
-    nlsat_smt_tactic
     qe
     sat_solver
     smt_tactic
   PYG_FILES
     qfufbv_tactic_params.pyg
   TACTIC_HEADERS
+    smt_tactic.h
     nra_tactic.h
     qfaufbv_tactic.h
     qfauflia_tactic.h
@@ -40,6 +40,5 @@ z3_add_component(smtlogic_tactics
     qfnra_tactic.h
     qfuf_tactic.h
     qfufbv_tactic.h
-    qfufnra_tactic.h
     quant_tactics.h
 )

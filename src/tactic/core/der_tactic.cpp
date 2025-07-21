@@ -34,27 +34,18 @@ class der_tactic : public tactic {
         }
         
         void operator()(goal & g) {
-            SASSERT(g.is_well_sorted());
-            bool proofs_enabled = g.proofs_enabled();
             tactic_report report("der", g);
-            TRACE("before_der", g.display(tout););
             expr_ref   new_curr(m());
             proof_ref  new_pr(m());
-            unsigned size = g.size();
-            for (unsigned idx = 0; idx < size; idx++) {
+            unsigned idx = 0;
+            for (auto [curr, dep, pr] : g) {
                 if (g.inconsistent())
                     break;
-                expr * curr = g.form(idx);
                 m_r(curr, new_curr, new_pr);
-                if (proofs_enabled) {
-                    proof * pr = g.pr(idx);
-                    new_pr     = m().mk_modus_ponens(pr, new_pr);
-                }
-                g.update(idx, new_curr, new_pr, g.dep(idx));
+                new_pr = m().mk_modus_ponens(pr, new_pr);                
+                g.update(idx++, new_curr, new_pr, dep);
             }
             g.elim_redundancies();
-            TRACE("after_der", g.display(tout););
-            SASSERT(g.is_well_sorted());
         }
     };
 
@@ -72,13 +63,11 @@ public:
     ~der_tactic() override {
         dealloc(m_imp);
     }
+
+    char const* name() const override { return "der"; }
     
-    void operator()(goal_ref const & in,
-                    goal_ref_buffer & result,
-                    model_converter_ref & mc,
-                    proof_converter_ref & pc,
-                    expr_dependency_ref & core) override {
-        mc = nullptr; pc = nullptr; core = nullptr;
+    void operator()(goal_ref const & in, 
+                    goal_ref_buffer & result) override {
         (*m_imp)(*(in.get()));
         in->inc_depth();
         result.push_back(in.get());

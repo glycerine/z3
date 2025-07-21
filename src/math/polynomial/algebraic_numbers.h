@@ -16,8 +16,7 @@ Author:
 Notes:
 
 --*/
-#ifndef ALGEBRAIC_NUMBERS_H_
-#define ALGEBRAIC_NUMBERS_H_
+#pragma once
 
 #include "util/rational.h"
 #include "util/mpq.h"
@@ -130,7 +129,7 @@ namespace algebraic_numbers {
         void set(numeral & a, mpq const & n);
         void set(numeral & a, numeral const & n);
 
-        void swap(numeral & a, numeral & b);
+        void swap(numeral & a, numeral & b) noexcept;
 
         /**
            \brief Store in b an integer value smaller than 'a'.
@@ -173,7 +172,7 @@ namespace algebraic_numbers {
         /**
            \brief Isolate the roots of the given polynomial, and compute its sign between them.
         */
-        void isolate_roots(polynomial_ref const & p, polynomial::var2anum const & x2v, numeral_vector & roots, svector<int> & signs);
+        void isolate_roots(polynomial_ref const & p, polynomial::var2anum const & x2v, numeral_vector & roots, svector<sign> & signs);
 
         /**
            \brief Store in r the i-th root of p.
@@ -250,7 +249,7 @@ namespace algebraic_numbers {
            Return 0  if a == b
            Return 1  if a > b
         */
-        int compare(numeral const & a, numeral const & b);
+        sign compare(numeral const & a, numeral const & b);
         
         /**
            \brief a == b
@@ -304,9 +303,10 @@ namespace algebraic_numbers {
            Return 0                if p(alpha_1, ..., alpha_n) == 0
            Return positive number  if p(alpha_1, ..., alpha_n) >  0
         */
-        int eval_sign_at(polynomial_ref const & p, polynomial::var2anum const & x2v);
+        sign eval_sign_at(polynomial_ref const & p, polynomial::var2anum const & x2v);
 
         void get_polynomial(numeral const & a, svector<mpz> & r);
+        unsigned get_i(numeral const & a);
         
         // Procedures for getting lower and upper bounds for irrational numbers
         void get_lower(numeral const & a, mpbq & l);
@@ -325,32 +325,32 @@ namespace algebraic_numbers {
            \brief Display algebraic number as a rational if is_rational(n)
            Otherwise, display it as an interval.
         */
-        void display_interval(std::ostream & out, numeral const & a) const;
+        std::ostream& display_interval(std::ostream & out, numeral const & a) const;
 
         /**
            \brief Display algebraic number in decimal notation.
            A question mark is added based on the precision requested.
         */
-        void display_decimal(std::ostream & out, numeral const & a, unsigned precision = 10) const;
+        std::ostream& display_decimal(std::ostream & out, numeral const & a, unsigned precision = 10) const;
 
         /**
            \brief Display algebraic number as a root object: (p, i)
            That is, 'a' is the i-th root of p.
         */
-        void display_root(std::ostream & out, numeral const & a) const;
+        std::ostream& display_root(std::ostream & out, numeral const & a) const;
         
         /**
            \brief Display algebraic number as a root object in SMT 2.0 style: (root-obj p i)
            That is, 'a' is the i-th root of p.
         */
-        void display_root_smt2(std::ostream & out, numeral const & a) const;
+        std::ostream& display_root_smt2(std::ostream & out, numeral const & a) const;
 
         /**
            \brief Display algebraic number in Mathematica format.
         */
-        void display_mathematica(std::ostream & out, numeral const & a) const;
+        std::ostream& display_mathematica(std::ostream & out, numeral const & a) const;
 
-        void display(std::ostream & out, numeral const & a) { return display_decimal(out, a); }
+        std::ostream& display(std::ostream & out, numeral const & a) { return display_decimal(out, a); }
 
         void reset_statistics();
         
@@ -360,19 +360,25 @@ namespace algebraic_numbers {
     struct basic_cell;
     struct algebraic_cell;
 
-    enum anum_kind { BASIC = 0, ROOT };
+    
 
-    class anum {
-        friend struct manager::imp;
-        friend class manager;
-        void * m_cell;
-        anum(basic_cell * cell):m_cell(TAG(void*, cell, BASIC)) {}
-        anum(algebraic_cell * cell):m_cell(TAG(void*, cell, ROOT)) {}
+    class anum {   
+        enum anum_kind { BASIC = 0, ROOT };
+        void* m_cell;
+    public:
+        anum() :m_cell(nullptr) {}
+        anum(basic_cell* cell) :m_cell(TAG(void*, cell, BASIC)) { }
+        anum(algebraic_cell * cell):m_cell(TAG(void*, cell, ROOT)) {  }
+
         bool is_basic() const { return GET_TAG(m_cell) == BASIC; }
         basic_cell * to_basic() const { SASSERT(is_basic()); return UNTAG(basic_cell*, m_cell); }
         algebraic_cell * to_algebraic() const { SASSERT(!is_basic()); return UNTAG(algebraic_cell*, m_cell); }
-    public:
-        anum():m_cell(nullptr) {}
+
+        bool is_null() const { return m_cell == nullptr; }
+        void clear() { m_cell = nullptr; }
+        void swap(anum & other) { std::swap(m_cell, other.m_cell); }
+        anum& operator=(basic_cell* cell) { SASSERT(is_null());  m_cell = TAG(void*, cell, BASIC); return *this; }
+        anum& operator=(algebraic_cell* cell) { SASSERT(is_null());  m_cell = TAG(void*, cell, ROOT); return *this; }
     };
 };
 
@@ -427,6 +433,7 @@ AN_MK_BINARY(operator/, div)
 
 #undef AN_MK_BINARY
 #undef AN_MK_BINARY_CORE
+
 
 inline scoped_anum root(scoped_anum const & a, unsigned k) {
     scoped_anum r(a.m());
@@ -489,4 +496,3 @@ inline std::ostream & operator<<(std::ostream & out, interval_pp const & n) {
     return out;
 }
 
-#endif

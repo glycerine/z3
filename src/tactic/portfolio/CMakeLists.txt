@@ -1,11 +1,10 @@
 z3_add_component(portfolio
   SOURCES
+    euf_completion_tactic.cpp
     default_tactic.cpp
-    enum2bv_solver.cpp
-    pb2bv_solver.cpp
-    bounded_int2bv_solver.cpp
-    fd_solver.cpp
     smt_strategic_solver.cpp
+    solver2lookahead.cpp
+    solver_subsumption_tactic.cpp
   COMPONENT_DEPENDENCIES
     aig_tactic
     fp
@@ -16,6 +15,11 @@ z3_add_component(portfolio
     smtlogic_tactics
     subpaving_tactic
     ufbv_tactic
+    fd_solver
+    simplifiers
   TACTIC_HEADERS
+    euf_completion_tactic.h
     default_tactic.h
+    solver_subsumption_tactic.h
+
 )

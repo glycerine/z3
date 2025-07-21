@@ -1,4 +1,5 @@
 add_subdirectory(fuzzing)
+add_subdirectory(lp)
 ################################################################################
 # z3-test executable
 ################################################################################
@@ -16,6 +17,7 @@ add_executable(test-z3
   arith_rewriter.cpp
   arith_simplifier_plugin.cpp
   ast.cpp
+  bdd.cpp
   bit_blaster.cpp
   bits.cpp
   bit_vector.cpp
@@ -23,23 +25,30 @@ add_executable(test-z3
   chashtable.cpp
   check_assumptions.cpp
   cnf_backbones.cpp
+  cube_clause.cpp
   datalog_parser.cpp
   ddnf.cpp
   diff_logic.cpp
+  distribution.cpp
   dl_context.cpp
   dl_product_relation.cpp
   dl_query.cpp
   dl_relation.cpp
   dl_table.cpp
   dl_util.cpp
-  doc.cpp
+  doc.cpp  
+  dlist.cpp
+  egraph.cpp
   escaped.cpp
+  euf_bv_plugin.cpp
+  euf_arith_plugin.cpp
   ex.cpp
   expr_rand.cpp
   expr_substitution.cpp
   ext_numeral.cpp
   f2n.cpp
   factor_rewriter.cpp
+  finder.cpp
   fixed_bit_vector.cpp
   for_each_file.cpp
   get_consequences.cpp
@@ -49,6 +58,7 @@ add_executable(test-z3
   heap.cpp
   heap_trie.cpp
   hilbert_basis.cpp
+  ho_matcher.cpp
   horn_subsume_model_converter.cpp
   hwf.cpp
   inf_rational.cpp
@@ -79,7 +89,8 @@ add_executable(test-z3
   optional.cpp
   parray.cpp
   pb2bv.cpp
-  pdr.cpp
+  pdd.cpp
+  pdd_solver.cpp
   permutation.cpp
   polynomial.cpp
   polynorm.cpp
@@ -92,13 +103,20 @@ add_executable(test-z3
   rational.cpp
   rcf.cpp
   region.cpp
+  sat_local_search.cpp
+  sat_lookahead.cpp
   sat_user_scope.cpp
+  scoped_timer.cpp
+  scoped_vector.cpp
   simple_parser.cpp
   simplex.cpp
   simplifier.cpp
+  sls_test.cpp
+  sls_seq_plugin.cpp
   small_object_allocator.cpp
   smt2print_parse.cpp
   smt_context.cpp
+  solver_pool.cpp
   sorting_network.cpp
   stack.cpp
   string_buffer.cpp
@@ -110,13 +128,18 @@ add_executable(test-z3
   theory_pb.cpp
   timeout.cpp
   total_order.cpp
+  totalizer.cpp
   trigo.cpp
   udoc_relation.cpp
   uint_set.cpp
   upolynomial.cpp
+  value_generator.cpp
+  value_sweep.cpp
   var_subst.cpp
   vector.cpp
-  lp.cpp
+  lp/lp.cpp
+  lp/nla_solver_test.cpp
+  zstring.cpp
   ${z3_test_extra_object_files}
 )
 z3_add_install_tactic_rule(${z3_test_deps})

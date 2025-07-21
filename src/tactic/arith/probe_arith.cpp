@@ -22,6 +22,8 @@ Revision History:
 #include "ast/arith_decl_plugin.h"
 #include "tactic/goal_util.h"
 
+namespace {
+
 class arith_degree_probe : public probe {
     struct proc {
         ast_manager &            m;
@@ -127,6 +129,44 @@ public:
     }
 };
 
+struct has_nlmul {
+    struct found : public std::exception {};
+    ast_manager& m;
+    arith_util   a;
+    has_nlmul(ast_manager& m):m(m), a(m) {}
+    
+    void throw_found(expr* e) {
+        TRACE(probe, tout << expr_ref(e, m) << ": " << sort_ref(e->get_sort(), m) << "\n";);
+        throw found();
+    }
+
+    void operator()(var *) { }
+
+    void operator()(quantifier *) { }
+
+    void operator()(app * n) {
+        family_id fid = n->get_family_id();
+        if (fid == a.get_family_id()) {
+            switch (n->get_decl_kind()) {
+            case OP_MUL:
+                if (n->get_num_args() != 2 || !a.is_numeral(n->get_arg(0)))
+                    throw_found(n);
+                break;
+            case OP_IDIV: case OP_DIV: case OP_REM: case OP_MOD:
+                if (!a.is_numeral(n->get_arg(1)))
+                    throw_found(n);
+                break;
+            case OP_POWER:
+                throw_found(n);
+            default:
+                break;
+            }
+        }
+    }
+};
+
+}
+
 probe * mk_arith_avg_degree_probe() {
     return alloc(arith_degree_probe, true);
 }
@@ -143,8 +183,9 @@ probe * mk_arith_max_bw_probe() {
     return alloc(arith_bw_probe, false);
 }
 
+namespace {
 struct is_non_qflira_functor {
-    struct found {};
+    struct found : public std::exception {};
     ast_manager & m;
     arith_util    u;
     bool          m_int;
@@ -199,7 +240,7 @@ struct is_non_qflira_functor {
 };
 
 struct is_non_qfauflira_functor {
-    struct found {};
+    struct found : public std::exception {};
     ast_manager & m;
     arith_util    m_arith_util;
     array_util    m_array_util;
@@ -315,7 +356,7 @@ static bool is_lp(goal const & g) {
         while (m.is_not(f, f))
             sign = !sign;
         if (m.is_eq(f) && !sign) {
-            if (m.get_sort(to_app(f)->get_arg(0))->get_family_id() != u.get_family_id())
+            if (to_app(f)->get_arg(0)->get_sort()->get_family_id() != u.get_family_id())
                 return false;
             continue;
         }
@@ -356,6 +397,8 @@ public:
     }
 };
 
+}
+
 probe * mk_is_qflia_probe() {
     return alloc(is_qflia_probe);
 }
@@ -381,8 +424,10 @@ probe * mk_is_mip_probe() {
 }
 
 
+namespace {
+
 struct is_non_nira_functor {
-    struct found {};
+    struct found : public std::exception {};
     ast_manager & m;
     arith_util    u;
     bool          m_int;
@@ -393,7 +438,7 @@ struct is_non_nira_functor {
     is_non_nira_functor(ast_manager & _m, bool _int, bool _real, bool _quant, bool linear):m(_m), u(m), m_int(_int), m_real(_real), m_quant(_quant), m_linear(linear) {}
 
     void throw_found(expr* e) {
-        TRACE("probe", tout << expr_ref(e, m) << ": " << sort_ref(m.get_sort(e), m) << "\n";);
+        TRACE(probe, tout << expr_ref(e, m) << ": " << sort_ref(e->get_sort(), m) << "\n";);
         throw found();
     }
 
@@ -429,6 +474,7 @@ struct is_non_nira_functor {
         if (!compatible_sort(n))
             throw_found(n);
         family_id fid = n->get_family_id();
+        rational r;
         if (fid == m.get_basic_family_id())
             return; 
         if (fid == u.get_family_id()) {
@@ -441,12 +487,18 @@ struct is_non_nira_functor {
                 if (m_linear) {
                     if (n->get_num_args() != 2)
                         throw_found(n);
-                    if (!u.is_numeral(n->get_arg(0)))
+                    if (!u.is_numeral(n->get_arg(0)) && !u.is_numeral(n->get_arg(1))) 
                         throw_found(n);
                 }
                 return;
             case OP_IDIV: case OP_DIV: case OP_REM: case OP_MOD:
                 if (m_linear && !u.is_numeral(n->get_arg(1)))
+                    throw_found(n); 
+                if (m_linear && u.is_numeral(n->get_arg(1), r) && r.is_zero())
+                    throw_found(n); 
+                if (m_linear && u.is_numeral(n->get_arg(1), r) && !r.is_zero())
+                    return;
+                if (!is_ground(n->get_arg(0)) || !is_ground(n->get_arg(1))) 
                     throw_found(n);
                 return;
             case OP_IS_INT:
@@ -459,6 +511,8 @@ struct is_non_nira_functor {
             case OP_POWER:
                 if (m_linear)
                     throw_found(n);
+                //if (!u.is_numeral(n->get_arg(0), r) || !r.is_unsigned() || r.is_zero())
+                //    throw_found(n);
                 return;
             case OP_IRRATIONAL_ALGEBRAIC_NUM:
                 if (m_linear || !m_real)
@@ -478,27 +532,27 @@ struct is_non_nira_functor {
 
 static bool is_qfnia(goal const & g) {
     is_non_nira_functor p(g.m(), true, false, false, false);
-    return !test(g, p);
+    return !test(g, p) && test<has_nlmul>(g);
 }
 
 static bool is_qfnra(goal const & g) {
     is_non_nira_functor p(g.m(), false, true, false, false);
-    return !test(g, p);
+    return !test(g, p) && test<has_nlmul>(g);
 }
 
 static bool is_nia(goal const & g) {
     is_non_nira_functor p(g.m(), true, false, true, false);
-    return !test(g, p);
+    return !test(g, p) && test<has_nlmul>(g);
 }
 
 static bool is_nra(goal const & g) {
     is_non_nira_functor p(g.m(), false, true, true, false);
-    return !test(g, p);
+    return !test(g, p) && test<has_nlmul>(g);
 }
 
 static bool is_nira(goal const & g) {
     is_non_nira_functor p(g.m(), true, true, true, false);
-    return !test(g, p);
+    return !test(g, p) && test<has_nlmul>(g);
 }
 
 static bool is_lra(goal const & g) {
@@ -518,7 +572,7 @@ static bool is_lira(goal const & g) {
 
 
 struct is_non_qfufnra_functor {
-    struct found {};
+    struct found : public std::exception {};
     ast_manager & m;
     arith_util    u;
     bool          m_has_nonlinear;
@@ -560,12 +614,16 @@ struct is_non_qfufnra_functor {
                 }
                 return;
             case OP_IDIV: case OP_DIV: case OP_REM: case OP_MOD:
-                if (!u.is_numeral(n->get_arg(1)))
+                if (!u.is_numeral(n->get_arg(1))) {
+                    TRACE(arith, tout << "non-linear " << expr_ref(n, m) << "\n";);
                     throw_found();
+                }
                 return;
             case OP_POWER: 
-                if (!u.is_numeral(n->get_arg(1)))
+                if (!u.is_numeral(n->get_arg(1))) {
+                    TRACE(arith, tout << "non-linear " << expr_ref(n, m) << "\n";);
                     throw_found();
+                }
                 m_has_nonlinear = true;
                 return;
             case OP_IS_INT:
@@ -574,6 +632,7 @@ struct is_non_qfufnra_functor {
                 throw_found();
                 return;
             default:
+                TRACE(arith, tout << "non-linear " << expr_ref(n, m) << "\n";);
                 throw_found();
             }
         } 
@@ -648,6 +707,8 @@ public:
         return is_qfufnra(g);
     }
 };
+
+}
 
 probe * mk_is_qfnia_probe() {
     return alloc(is_qfnia_probe);

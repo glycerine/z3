@@ -18,27 +18,22 @@ Author:
 Notes:
 
 --*/
-#ifndef TACTIC_H_
-#define TACTIC_H_
+#pragma once
 
-#include "tactic/goal.h"
 #include "util/params.h"
-#include "util/statistics.h"
-#include "tactic/model_converter.h"
-#include "tactic/proof_converter.h"
-#include "tactic/tactic_exception.h"
 #include "util/lbool.h"
+#include "util/statistics.h"
+#include "tactic/user_propagator_base.h"
+#include "tactic/goal.h"
+#include "tactic/tactic_exception.h"
 
 class progress_callback;
 
 typedef ptr_buffer<goal> goal_buffer;
 
-class tactic {
-    unsigned m_ref_count;
+class tactic : public user_propagator::core {
+    unsigned m_ref_count = 0;
 public:
-    tactic():m_ref_count(0) {}
-    virtual ~tactic() {}
-
     void inc_ref() { m_ref_count++; }
     void dec_ref() { SASSERT(m_ref_count > 0); m_ref_count--; if (m_ref_count == 0) dealloc(this); }
 
@@ -50,19 +45,7 @@ public:
        
        The list of resultant subgoals is stored in \c result.
        The content of \c in may be destroyed during the operation.
-       
-       The resultant model converter \c mc can be used to convert a model for one of the returned subgoals
-       into a model for \in. If mc == 0, then model construction is disabled or any model for a subgoal
-       of \c in is also a model for \c in.
-       If \c result is decided_sat (i.e., it contains a single empty subgoal), then
-       the model converter is just wrapping the model.
-
-       The resultant proof converter \c pc can be used to convert proofs for each subgoal in \c result
-       into a proof for \c in. If pc == 0, then one of the following conditions should hold:
-         1- proof construction is disabled, 
-         2- result contains a single subgoal, and any proof of unsatisfiability for this subgoal is a proof for \c in.
-         3- result is an decided_unsat (i.e., it contains a single unsat subgoal). The actual proof can be extracted from this goal.
-         
+                
        The output parameter \c core is used to accumulate the unsat core of closed subgoals.
        It must be 0 if dependency tracking is disabled, or the result is decided unsat, or 
        no tagged assertions were used to close any subgoal.
@@ -75,13 +58,9 @@ public:
        
        Therefore, in most cases, pc == 0 and core == 0 for non-branching tactics.
     */
-    virtual void operator()(/* in */  goal_ref const & in, 
-                            /* out */ goal_ref_buffer & result, 
-                            /* out */ model_converter_ref & mc, 
-                            /* out */ proof_converter_ref & pc,
-                            /* out */ expr_dependency_ref & core) = 0;
+    virtual void operator()(goal_ref const & in, goal_ref_buffer& result) = 0;
 
-    virtual void collect_statistics(statistics & st) const {}
+    virtual void collect_statistics(statistics& st) const {  }
     virtual void reset_statistics() {}
     virtual void cleanup() = 0;
     virtual void reset() { cleanup(); }
@@ -92,11 +71,28 @@ public:
 
     // translate tactic to the given manager
     virtual tactic * translate(ast_manager & m) = 0;
+
+    static void checkpoint(ast_manager& m);
+
+    void register_on_clause(void* ctx, user_propagator::on_clause_eh_t& on_clause) override {
+        throw default_exception("tactic does not support clause logging");
+    }
+
+    void user_propagate_init(
+        void* ctx,
+        user_propagator::push_eh_t& push_eh,
+        user_propagator::pop_eh_t& pop_eh,
+        user_propagator::fresh_eh_t& fresh_eh) override {
+        throw default_exception("tactic does not support user propagation");
+    }
+
+    void user_propagate_register_expr(expr* e) override { }
+    virtual char const* name() const = 0;
+
 protected:
     friend class nary_tactical;
     friend class binary_tactical;
     friend class unary_tactical;
-    friend class nl_purify_tactic;
 
 };
 
@@ -117,16 +113,29 @@ public:
 
 void report_tactic_progress(char const * id, unsigned val);
 
+class statistics_report {
+    tactic* m_tactic = nullptr;
+    std::function<void(statistics& st)> m_collector;
+public:
+    statistics_report(tactic& t):m_tactic(&t) {}
+    statistics_report(std::function<void(statistics&)>&& coll): m_collector(std::move(coll)) {}
+    ~statistics_report();
+};
+
 class skip_tactic : public tactic {
 public:
-    void operator()(goal_ref const & in, goal_ref_buffer & result, model_converter_ref & mc, proof_converter_ref & pc, expr_dependency_ref & core) override;
+    void operator()(goal_ref const & in, goal_ref_buffer& result) override;
     void cleanup() override {}
-    tactic * translate(ast_manager & m) override { return this; }
+    tactic * translate(ast_manager & m) override { return this; } 
+    char const* name() const override { return "skip"; }
+    void collect_statistics(statistics& st) const override {}
+    void user_propagate_initialize_value(expr* var, expr* value) override { }
 };
 
 tactic * mk_skip_tactic();
 tactic * mk_fail_tactic();
 tactic * mk_fail_if_undecided_tactic();
+tactic*  mk_lazy_tactic(ast_manager& m, params_ref const& p, std::function<tactic*(ast_manager& m, params_ref const& p)>);
 
 /*
   ADD_TACTIC("skip", "do nothing tactic.", "mk_skip_tactic()")
@@ -137,27 +146,12 @@ tactic * mk_fail_if_undecided_tactic();
 tactic * mk_report_verbose_tactic(char const * msg, unsigned lvl);
 tactic * mk_trace_tactic(char const * tag);
 
-class tactic_factory {
-public:
-    virtual ~tactic_factory() {}
-    virtual tactic * operator()(ast_manager & m, params_ref const & p) = 0;
-};
-
-#define MK_TACTIC_FACTORY(NAME, CODE)                                           \
-class NAME : public tactic_factory {                                            \
-public:                                                                         \
-    virtual ~NAME() {}                                                          \
-    virtual tactic * operator()(ast_manager & m, params_ref const & p) { CODE } \
-};
-
-#define MK_SIMPLE_TACTIC_FACTORY(NAME, ST)  MK_TACTIC_FACTORY(NAME, return ST;)
-
-void exec(tactic & t, goal_ref const & in, goal_ref_buffer & result, model_converter_ref & mc, proof_converter_ref & pc, expr_dependency_ref & core);
+void exec(tactic & t, goal_ref const & in, goal_ref_buffer & result);
 lbool check_sat(tactic & t, goal_ref & g, model_ref & md, labels_vec & labels, proof_ref & pr, expr_dependency_ref & core, std::string & reason_unknown);
 
 // Throws an exception if goal \c in requires proof generation.
 void fail_if_proof_generation(char const * tactic_name, goal_ref const & in);
 void fail_if_unsat_core_generation(char const * tactic_name, goal_ref const & in);
 void fail_if_model_generation(char const * tactic_name, goal_ref const & in);
+void fail_if_has_quantifiers(char const* tactic_name, goal_ref const& in);
 
-#endif

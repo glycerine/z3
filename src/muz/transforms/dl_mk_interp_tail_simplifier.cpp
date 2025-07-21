@@ -27,7 +27,7 @@ Revision History:
 #include "muz/transforms/dl_mk_interp_tail_simplifier.h"
 #include "ast/ast_util.h"
 
-#include "muz/base/fixedpoint_params.hpp"
+#include "muz/base/fp_params.hpp"
 namespace datalog {
 
     // -----------------------------------
@@ -46,7 +46,7 @@ namespace datalog {
     bool mk_interp_tail_simplifier::rule_substitution::unify(expr * e1, expr * e2) {
         SASSERT(m_rule);
 
-        //we need to apply the current substitution in order to ensure the unifier 
+        //we need to apply the current substitution in order to ensure the unifier
         //works in an incremental way
         expr_ref e1_s(m);
         expr_ref e2_s(m);
@@ -85,7 +85,7 @@ namespace datalog {
         mk_rule_inliner::remove_duplicate_tails(m_tail, m_neg);
 
         SASSERT(m_tail.size() == m_neg.size());
-        res = m_context.get_rule_manager().mk(m_head, m_tail.size(), m_tail.c_ptr(), m_neg.c_ptr(),m_rule->name());
+        res = m_context.get_rule_manager().mk(m_head, m_tail.size(), m_tail.data(), m_neg.data(),m_rule->name());
         res->set_accounting_parent_object(m_context, m_rule);
         res->norm_vars(res.get_manager());
     }
@@ -268,7 +268,7 @@ namespace datalog {
                     if (neq) {
                         have_pair = false;
                         v[prev_pair_idx] = neq;
-                        
+
                         read_idx++;
                         continue;
                     }
@@ -294,7 +294,7 @@ namespace datalog {
 
         //bool detect_same_variable_conj_pairs
 
-        br_status reduce_app(func_decl * f, unsigned num, expr * const * args, expr_ref & result, 
+        br_status reduce_app(func_decl * f, unsigned num, expr * const * args, expr_ref & result,
             proof_ref & result_pr)
         {
             if (m.is_not(f) && (m.is_and(args[0]) || m.is_or(args[0]))) {
@@ -307,15 +307,15 @@ namespace datalog {
                     m_app_args.push_back(tmp);
                 }
                 if (m.is_and(args[0])) {
-                    result = mk_or(m_app_args); 
+                    result = mk_or(m_app_args);
                 }
                 else {
-                    result = mk_and(m_app_args); 
+                    result = mk_and(m_app_args);
                 }
                 return BR_REWRITE2;
             }
-            if (!m.is_and(f) && !m.is_or(f)) { 
-                return BR_FAILED; 
+            if (!m.is_and(f) && !m.is_or(f)) {
+                return BR_FAILED;
             }
             if (num == 0) {
                 if (m.is_and(f)) {
@@ -334,7 +334,7 @@ namespace datalog {
             m_app_args.reset();
             m_app_args.append(num, args);
 
-            std::sort(m_app_args.c_ptr(), m_app_args.c_ptr()+m_app_args.size(), m_expr_cmp);
+            std::sort(m_app_args.data(), m_app_args.data()+m_app_args.size(), m_expr_cmp);
 
             remove_duplicates(m_app_args);
 
@@ -347,11 +347,11 @@ namespace datalog {
             }
             else {
                 if (m.is_and(f)) {
-                    result = m.mk_and(m_app_args.size(), m_app_args.c_ptr());
+                    result = m.mk_and(m_app_args.size(), m_app_args.data());
                 }
                 else {
                     SASSERT(m.is_or(f));
-                    result = m.mk_or(m_app_args.size(), m_app_args.c_ptr());
+                    result = m.mk_or(m_app_args.size(), m_app_args.data());
                 }
             }
 
@@ -375,7 +375,7 @@ namespace datalog {
               m_simp(ctx.get_rewriter()),
               a(m),
               m_rule_subst(ctx),
-              m_tail(m), 
+              m_tail(m),
               m_itail_members(m),
               m_conj(m) {
         m_cfg = alloc(normalizer_cfg, m);
@@ -386,7 +386,7 @@ namespace datalog {
         dealloc(m_rw);
         dealloc(m_cfg);
     }
-    
+
 
     void mk_interp_tail_simplifier::simplify_expr(app * a, expr_ref& res)
     {
@@ -474,12 +474,12 @@ namespace datalog {
         if (!found_something) {
             return false;
         }
-        TRACE("dl_interp_tail_simplifier_propagation_pre",
+        TRACE(dl_interp_tail_simplifier_propagation_pre,
                 tout << "will propagate rule:\n";
                 r->display(m_context, tout);
             );
         m_rule_subst.get_result(res);
-        TRACE("dl_interp_tail_simplifier_propagation",
+        TRACE(dl_interp_tail_simplifier_propagation,
                 tout << "propagated equivalences of:\n";
                 r->display(m_context, tout);
                 tout << "into:\n";
@@ -529,7 +529,7 @@ namespace datalog {
                 m_itail_members.push_back(r->get_tail(i));
                 SASSERT(!r->is_neg_tail(i));
             }
-            itail = m.mk_and(m_itail_members.size(), m_itail_members.c_ptr());
+            itail = m.mk_and(m_itail_members.size(), m_itail_members.data());
             modified = true;
         }
 
@@ -537,9 +537,9 @@ namespace datalog {
         simplify_expr(itail.get(), simp_res);
 
         modified |= itail.get() != simp_res.get();
-        
+
         if (m.is_false(simp_res)) {
-            TRACE("dl", r->display(m_context, tout << "rule is infeasible\n"););
+            TRACE(dl, r->display(m_context, tout << "rule is infeasible\n"););
             return false;
         }
         SASSERT(m.is_bool(simp_res));
@@ -559,7 +559,7 @@ namespace datalog {
             }
 
             SASSERT(m_tail.size() == m_tail_neg.size());
-            res = m_context.get_rule_manager().mk(head, m_tail.size(), m_tail.c_ptr(), m_tail_neg.c_ptr(), r->name());
+            res = m_context.get_rule_manager().mk(head, m_tail.size(), m_tail.data(), m_tail_neg.data(), r->name());
             res->set_accounting_parent_object(m_context, r);
         }
         else {
@@ -568,13 +568,13 @@ namespace datalog {
 
         rule_ref pro_var_eq_result(m_context.get_rule_manager());
         if (propagate_variable_equivalences(res, pro_var_eq_result)) {
-            SASSERT(rule_counter().get_max_rule_var(*r.get())==0 || 
+            SASSERT(rule_counter().get_max_rule_var(*r.get())==0 ||
                     rule_counter().get_max_rule_var(*r.get()) > rule_counter().get_max_rule_var(*pro_var_eq_result.get()));
             r = pro_var_eq_result;
             goto start;
         }
 
-        CTRACE("dl", (res != r0), r0->display(m_context, tout << "old:\n"); res->display(m_context, tout << "new:\n"););
+        CTRACE(dl, (res != r0), r0->display(m_context, tout << "old:\n"); res->display(m_context, tout << "new:\n"););
 
         return true;
     }
@@ -582,13 +582,11 @@ namespace datalog {
     bool mk_interp_tail_simplifier::transform_rules(const rule_set & orig, rule_set & tgt) {
         bool modified = false;
         rule_manager& rm = m_context.get_rule_manager();
-        rule_set::iterator rit = orig.begin();
-        rule_set::iterator rend = orig.end();
-        for (; rit!=rend; ++rit) {
+        for (rule * r : orig) {
             rule_ref new_rule(rm);
-            if (transform_rule(*rit, new_rule)) {
-                rm.mk_rule_rewrite_proof(**rit, *new_rule.get());
-                bool is_modified = *rit != new_rule;
+            if (transform_rule(r, new_rule)) {
+                rm.mk_rule_rewrite_proof(*r, *new_rule.get());
+                bool is_modified = r != new_rule;
                 modified |= is_modified;
                 tgt.add_rule(new_rule);
             }
@@ -604,18 +602,17 @@ namespace datalog {
             return nullptr;
         }
 
-        rule_set * res = alloc(rule_set, m_context);
+        scoped_ptr<rule_set> res = alloc(rule_set, m_context);
         if (transform_rules(source, *res)) {
             res->inherit_predicates(source);
-            TRACE("dl", 
-                  source.display(tout); 
+            TRACE(dl,
+                  source.display(tout);
                   res->display(tout););
-        } else {
-            dealloc(res);
+        } 
+        else {
             res = nullptr;
         }
-        return res;
+        return res.detach();
     }
-  
-};
 
+};

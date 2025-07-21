@@ -19,6 +19,7 @@ Revision History:
 
 #include "ast/pb_decl_plugin.h"
 #include "ast/ast_util.h"
+#include "ast/ast_pp.h"
 
 pb_decl_plugin::pb_decl_plugin():
     m_at_most_sym("at-most"),
@@ -32,11 +33,9 @@ func_decl * pb_decl_plugin::mk_func_decl(decl_kind k, unsigned num_parameters, p
                                          unsigned arity, sort * const * domain, sort * range) {
     SASSERT(m_manager);
     ast_manager& m = *m_manager;
-    for (unsigned i = 0; i < arity; ++i) {
-        if (!m.is_bool(domain[i])) {
-            m.raise_exception("invalid non-Boolean sort applied to 'at-most'");
-        }
-    }
+    for (unsigned i = 0; i < arity; ++i) 
+        if (!m.is_bool(domain[i])) 
+            m.raise_exception("invalid non-Boolean sort applied to Pseudo-Boolean relation");
     symbol sym;
     switch(k) {
     case OP_AT_LEAST_K: sym = m_at_least_sym; break;
@@ -49,12 +48,11 @@ func_decl * pb_decl_plugin::mk_func_decl(decl_kind k, unsigned num_parameters, p
     switch(k) {
     case OP_AT_LEAST_K:
     case OP_AT_MOST_K: {
-        if (num_parameters != 1 || !parameters[0].is_int() || parameters[0].get_int() < 0) {
+        if (num_parameters != 1 || !parameters[0].is_int() || parameters[0].get_int() < 0) 
             m.raise_exception("function expects one non-negative integer parameter");
-        }
         func_decl_info info(m_family_id, k, 1, parameters);
         return m.mk_func_decl(sym, arity, domain, m.mk_bool_sort(), info);
-    }
+    }      
     case OP_PB_GE:
     case OP_PB_LE: 
     case OP_PB_EQ: {
@@ -69,7 +67,7 @@ func_decl * pb_decl_plugin::mk_func_decl(decl_kind k, unsigned num_parameters, p
             }
             else if (p.is_rational()) {
                 // HACK: ast pretty printer does not work with rationals.
-                rational r = p.get_rational();
+                rational const& r = p.get_rational();
                 if (r.is_int32()) {
                     params.push_back(parameter(r.get_int32()));
                 }
@@ -81,7 +79,7 @@ func_decl * pb_decl_plugin::mk_func_decl(decl_kind k, unsigned num_parameters, p
                 m.raise_exception("functions 'pble/pbge/pbeq' expect arity+1 integer parameters");
             }
         }
-        func_decl_info info(m_family_id, k, num_parameters, params.c_ptr());
+        func_decl_info info(m_family_id, k, num_parameters, params.data());
         return m.mk_func_decl(sym, arity, domain, m.mk_bool_sort(), info);
     }
     default:
@@ -91,12 +89,12 @@ func_decl * pb_decl_plugin::mk_func_decl(decl_kind k, unsigned num_parameters, p
 }
 
 void pb_decl_plugin::get_op_names(svector<builtin_name> & op_names, symbol const & logic) {
-    if (logic == symbol::null || logic == "QF_FD" || logic == "ALL") {
-        op_names.push_back(builtin_name(m_at_most_sym.bare_str(), OP_AT_MOST_K));
-        op_names.push_back(builtin_name(m_at_least_sym.bare_str(), OP_AT_LEAST_K));
-        op_names.push_back(builtin_name(m_pble_sym.bare_str(), OP_PB_LE));
-        op_names.push_back(builtin_name(m_pbge_sym.bare_str(), OP_PB_GE));
-        op_names.push_back(builtin_name(m_pbeq_sym.bare_str(), OP_PB_EQ));
+    if (logic == symbol::null || logic == "QF_FD" || logic == "ALL" || logic == "HORN") {
+        op_names.push_back(builtin_name(m_at_most_sym.str(), OP_AT_MOST_K));
+        op_names.push_back(builtin_name(m_at_least_sym.str(), OP_AT_LEAST_K));
+        op_names.push_back(builtin_name(m_pble_sym.str(), OP_PB_LE));
+        op_names.push_back(builtin_name(m_pbge_sym.str(), OP_PB_GE));
+        op_names.push_back(builtin_name(m_pbeq_sym.str(), OP_PB_EQ));
     }
 }
 
@@ -128,20 +126,32 @@ app * pb_util::mk_le(unsigned num_args, rational const * coeffs, expr * const * 
     normalize(num_args, coeffs, k);
     m_params.reset();
     m_params.push_back(parameter(floor(m_k)));
+    bool all_ones = true;
     for (unsigned i = 0; i < num_args; ++i) {
+        all_ones &= m_coeffs[i].is_one();
         m_params.push_back(parameter(m_coeffs[i]));
     }
-    return m.mk_app(m_fid, OP_PB_LE, m_params.size(), m_params.c_ptr(), num_args, args, m.mk_bool_sort());
+    if (all_ones && k.is_unsigned() && floor(m_k).is_int32()) {
+        m_params[0] = parameter(floor(m_k).get_int32());
+        return m.mk_app(m_fid, OP_AT_MOST_K, 1, m_params.data(), num_args, args, m.mk_bool_sort());
+    }
+    return m.mk_app(m_fid, OP_PB_LE, m_params.size(), m_params.data(), num_args, args, m.mk_bool_sort());
 }
 
 app * pb_util::mk_ge(unsigned num_args, rational const * coeffs, expr * const * args, rational const& k) {
     normalize(num_args, coeffs, k);
     m_params.reset();
     m_params.push_back(parameter(ceil(m_k)));
+    bool all_ones = true;
     for (unsigned i = 0; i < num_args; ++i) {
+        all_ones &= m_coeffs[i].is_one();
         m_params.push_back(parameter(m_coeffs[i]));
     }
-    return m.mk_app(m_fid, OP_PB_GE, m_params.size(), m_params.c_ptr(), num_args, args, m.mk_bool_sort());
+    if (all_ones && k.is_unsigned()) {
+        m_params[0] = parameter(ceil(m_k).get_unsigned());
+        return m.mk_app(m_fid, OP_AT_LEAST_K, 1, m_params.data(), num_args, args, m.mk_bool_sort());
+    }
+    return m.mk_app(m_fid, OP_PB_GE, m_params.size(), m_params.data(), num_args, args, m.mk_bool_sort());
 }
 
 app * pb_util::mk_eq(unsigned num_args, rational const * coeffs, expr * const * args, rational const& k) {
@@ -149,12 +159,15 @@ app * pb_util::mk_eq(unsigned num_args, rational const * coeffs, expr * const * 
     if (!m_k.is_int()) {
         return m.mk_false();
     }
+    if (num_args == 0) {
+        return m_k.is_zero() ? m.mk_true() : m.mk_false();
+    }
     m_params.reset();
     m_params.push_back(parameter(m_k));
     for (unsigned i = 0; i < num_args; ++i) {
         m_params.push_back(parameter(m_coeffs[i]));
     }
-    return m.mk_app(m_fid, OP_PB_EQ, m_params.size(), m_params.c_ptr(), num_args, args, m.mk_bool_sort());
+    return m.mk_app(m_fid, OP_PB_EQ, m_params.size(), m_params.data(), num_args, args, m.mk_bool_sort());
 }
 
 // ax + by < k
@@ -174,7 +187,7 @@ app * pb_util::mk_lt(unsigned num_args, rational const * _coeffs, expr * const *
     for (unsigned i = 0; i < num_args; ++i) {
         m_k += m_coeffs[i];
     }
-    return mk_ge(num_args, m_coeffs.c_ptr(), args.c_ptr(), m_k);
+    return mk_ge(num_args, m_coeffs.data(), args.data(), m_k);
 }
 
 

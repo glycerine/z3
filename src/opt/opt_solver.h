@@ -18,8 +18,7 @@ Notes:
     Based directly on smt_solver.
    
 --*/
-#ifndef OPT_SOLVER_H_
-#define OPT_SOLVER_H_
+#pragma once
 
 #include "util/inf_rational.h"
 #include "util/inf_eps_rational.h"
@@ -27,10 +26,10 @@ Notes:
 #include "util/params.h"
 #include "solver/solver_na2as.h"
 #include "smt/smt_kernel.h"
-#include "smt/params/smt_params.h"
+#include "params/smt_params.h"
 #include "smt/smt_types.h"
 #include "smt/theory_opt.h"
-#include "tactic/filter_model_converter.h"
+#include "ast/converters/generic_model_converter.h"
 
 namespace opt {
 
@@ -49,6 +48,7 @@ namespace opt {
         void set_offset(rational const& o) { m_offset = o; }
         void set_negate(bool neg) { m_negate = neg; }
         rational const& get_offset() const { return m_offset; }
+        void add_offset(rational const& o) { if (m_negate) m_offset -= o; else m_offset += o; }
         bool get_negate() { return m_negate; }
         inf_eps operator()(inf_eps const& r) const {
             inf_eps result = r;
@@ -70,35 +70,33 @@ namespace opt {
         smt_params          m_params;
         smt::kernel         m_context;
         ast_manager&        m;
-        filter_model_converter& m_fm;
+        generic_model_converter& m_fm;
         progress_callback * m_callback;
         symbol              m_logic;
-        model_ref           m_model;
+        model_ref           m_last_model;
         svector<smt::theory_var>  m_objective_vars;
         vector<inf_eps>     m_objective_values;
         sref_vector<model>  m_models;
         expr_ref_vector     m_objective_terms;
-        svector<bool>       m_valid_objectives;
         bool                m_dump_benchmarks;
         static unsigned     m_dump_count;
         statistics          m_stats;
         bool                m_first;
         bool                m_was_unknown;
     public:
-        opt_solver(ast_manager & m, params_ref const & p, filter_model_converter& fm);
-        ~opt_solver() override;
+        opt_solver(ast_manager & m, params_ref const & p, generic_model_converter& fm);
 
         solver* translate(ast_manager& m, params_ref const& p) override;
         void updt_params(params_ref const& p) override;
         void collect_param_descrs(param_descrs & r) override;
         void collect_statistics(statistics & st) const override;
-        void assert_expr(expr * t) override;
+        void assert_expr_core(expr * t) override;
         void push_core() override;
         void pop_core(unsigned n) override;
-        lbool check_sat_core(unsigned num_assumptions, expr * const * assumptions) override;
-        void get_unsat_core(ptr_vector<expr> & r) override;
-        void get_model(model_ref & _m) override;
-        proof * get_proof() override;
+        lbool check_sat_core2(unsigned num_assumptions, expr * const * assumptions) override;
+        void get_unsat_core(expr_ref_vector & r) override;
+        void get_model_core(model_ref & _m) override;
+        proof * get_proof_core() override;
         std::string reason_unknown() const override;
         void set_reason_unknown(char const* msg) override;
         void get_labels(svector<symbol> & r) override;
@@ -108,18 +106,27 @@ namespace opt {
         ast_manager& get_manager() const override { return m; }
         lbool find_mutexes(expr_ref_vector const& vars, vector<expr_ref_vector>& mutexes) override;
         lbool preferred_sat(expr_ref_vector const& asms, vector<expr_ref_vector>& cores) override;
+        void get_levels(ptr_vector<expr> const& vars, unsigned_vector& depth) override; 
+        expr_ref_vector get_trail(unsigned max_level) override { return m_context.get_trail(max_level); }
+        expr_ref_vector cube(expr_ref_vector&, unsigned) override { return expr_ref_vector(m); }
+        expr* congruence_root(expr* e) override { return e; }
+        expr* congruence_next(expr* e) override { return e; }
+        expr_ref congruence_explain(expr* a, expr* b) override { return expr_ref(m.mk_eq(a, b), m); }
+        void set_phase(expr* e) override { m_context.set_phase(e); }
+        phase* get_phase() override { return m_context.get_phase(); }
+        void set_phase(phase* p) override { m_context.set_phase(p); }
+        void move_to_front(expr* e) override { m_context.move_to_front(e); }
+        void user_propagate_initialize_value(expr* var, expr* value) override { m_context.user_propagate_initialize_value(var, value); }
+
         void set_logic(symbol const& logic);
 
         smt::theory_var add_objective(app* term);
         void reset_objectives();
-        void maximize_objective(unsigned i, expr_ref& blocker);
-        void maximize_objectives(expr_ref_vector& blockers);
+        bool maximize_objective(unsigned i, expr_ref& blocker);
+        bool maximize_objectives1(expr_ref_vector& blockers);
         inf_eps const & saved_objective_value(unsigned obj_index);
         inf_eps current_objective_value(unsigned obj_index);
-        model* get_model(unsigned obj_index) { return m_models[obj_index]; }
-        bool objective_is_model_valid(unsigned obj_index) const {
-            return m_valid_objectives[obj_index];
-        }
+        model* get_model_idx(unsigned obj_index) { return m_models[obj_index]; }
 
         bool was_unknown() const { return m_was_unknown; }
 
@@ -140,10 +147,9 @@ namespace opt {
                                symbol const& logic = symbol::null, char const * status = "unknown", char const * attributes = "");
 
     private:
-        lbool decrement_value(unsigned i, inf_eps& val);
+        bool bound_value(unsigned i, inf_eps& val);
         void set_model(unsigned i);
         lbool adjust_result(lbool r);
     };
 }
 
-#endif

@@ -24,8 +24,7 @@ Author:
 Revision History:
 
 --*/
-#ifndef MPBQ_H_
-#define MPBQ_H_
+#pragma once
 
 #include "util/mpq.h"
 #include "util/rational.h"
@@ -41,10 +40,10 @@ public:
     mpbq(int v, unsigned k):m_num(v), m_k(k) {}
     mpz const & numerator() const { return m_num; }
     unsigned k() const { return m_k; }
-    void swap(mpbq & other) { m_num.swap(other.m_num); std::swap(m_k, other.m_k); }
+    void swap(mpbq & other) noexcept { m_num.swap(other.m_num); std::swap(m_k, other.m_k); }
 };
 
-inline void swap(mpbq & m1, mpbq & m2) { m1.swap(m2); }
+inline void swap(mpbq & m1, mpbq & m2) noexcept { m1.swap(m2); }
 
 typedef svector<mpbq> mpbq_vector;
 
@@ -73,7 +72,7 @@ public:
     mpbq_manager(unsynch_mpz_manager & m);
     ~mpbq_manager();
 
-    static void swap(mpbq & a, mpbq & b) { a.swap(b); }
+    static void swap(mpbq & a, mpbq & b) noexcept { a.swap(b); }
 
     void del(mpbq & a) { m_manager.del(a.m_num); }
     void reset(mpbq & a) { m_manager.reset(a.m_num); a.m_k = 0; }
@@ -259,17 +258,17 @@ public:
     void select_small_core(unsynch_mpq_manager & qm, mpq const & lower, mpq const & upper, mpbq & r);
 
 
-    void display(std::ostream & out, mpbq const & a);
-    void display_pp(std::ostream & out, mpbq const & a);
-    void display_decimal(std::ostream & out, mpbq const & a, unsigned prec = 8);
+    std::ostream& display(std::ostream & out, mpbq const & a);
+    std::ostream& display_pp(std::ostream & out, mpbq const & a);
+    std::ostream& display_decimal(std::ostream & out, mpbq const & a, unsigned prec = 8);
     /**
        \brief Display a in decimal while its digits match b digits.
        This function is useful when a and b are representing an interval [a,b] which
        contains an algebraic number
     */
-    void display_decimal(std::ostream & out, mpbq const & a, mpbq const & b, unsigned prec);
+    std::ostream& display_decimal(std::ostream & out, mpbq const & a, mpbq const & b, unsigned prec);
 
-    void display_smt2(std::ostream & out, mpbq const & a, bool decimal);
+    std::ostream& display_smt2(std::ostream & out, mpbq const & a, bool decimal);
 
     /**
        \brief Approximate n as b/2^k' s.t. k' <= k.
@@ -360,4 +359,3 @@ MPBQ_MK_BINARY(operator*, mul)
 #undef MPBQ_MK_BINARY
 #undef MPBQ_MK_BINARY_CORE
 
-#endif

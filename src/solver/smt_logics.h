@@ -16,12 +16,10 @@ Author:
 Revision History:
 
 --*/
-#ifndef SMT_LOGICS_H_
-#define SMT_LOGICS_H_
+#pragma once
 
 class smt_logics {
 public:
-    smt_logics() {}        
     static bool supported_logic(symbol const & s);
     static bool logic_has_reals_only(symbol const& l);       
     static bool logic_is_all(symbol const& s) { return s == "ALL"; }
@@ -37,6 +35,3 @@ public:
     static bool logic_has_fd(symbol const& s) { return s == "QF_FD"; }
     static bool logic_has_datatype(symbol const& s);
 };
-
-#endif /* SMT_LOGICS_H_ */
-

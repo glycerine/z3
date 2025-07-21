@@ -38,13 +38,15 @@ namespace nlsat {
         polynomial_ref_vector   m_ps;
         polynomial_ref_vector   m_ps2;
         polynomial_ref_vector   m_psc_tmp;
-        polynomial_ref_vector   m_factors;
+        polynomial_ref_vector   m_factors, m_factors_save;
         scoped_anum_vector      m_roots_tmp;
         bool                    m_simplify_cores;
         bool                    m_full_dimensional;
         bool                    m_minimize_cores;
         bool                    m_factor;
         bool                    m_signed_project;
+        bool                    m_cell_sample;
+
 
         struct todo_set {
             polynomial::cache  &    m_cache;
@@ -92,7 +94,7 @@ namespace nlsat {
                \brief Remove the maximal polynomials from the set and store
                them in max_polys. Return the maximal variable
              */
-            var remove_max_polys(polynomial_ref_vector & max_polys) {
+            var extract_max_polys(polynomial_ref_vector & max_polys) {
                 max_polys.reset();
                 var x = max_var();
                 pmanager & pm = m_set.m();
@@ -124,13 +126,13 @@ namespace nlsat {
         scoped_literal_vector   m_core2;
 
         // temporary fields for storing the result
-        scoped_literal_vector * m_result;
+        scoped_literal_vector * m_result = nullptr;
         svector<char>           m_already_added_literal;
 
         evaluator &             m_evaluator;
 
         imp(solver & s, assignment const & x2v, polynomial::cache & u, atom_vector const & atoms, atom_vector const & x2eq,
-            evaluator & ev):
+            evaluator & ev, bool is_sample):
             m_solver(s),
             m_assignment(x2v),
             m_atoms(atoms),
@@ -142,47 +144,38 @@ namespace nlsat {
             m_ps2(m_pm),
             m_psc_tmp(m_pm),
             m_factors(m_pm),
+            m_factors_save(m_pm),
             m_roots_tmp(m_am),
+            m_cell_sample(is_sample),
             m_todo(u),
             m_core1(s),
             m_core2(s),
-            m_result(nullptr),
             m_evaluator(ev) {
             m_simplify_cores   = false;
             m_full_dimensional = false;
             m_minimize_cores   = false;
             m_signed_project   = false;
         }
-        
-        ~imp() {
-        }
 
-        void display(std::ostream & out, polynomial_ref const & p) const {
+        std::ostream& display(std::ostream & out, polynomial_ref const & p) const {
             m_pm.display(out, p, m_solver.display_proc());
+            return out;
         }
         
-        void display(std::ostream & out, polynomial_ref_vector const & ps, char const * delim = "\n") const {
+        std::ostream& display(std::ostream & out, polynomial_ref_vector const & ps, char const * delim = "\n") const {
             for (unsigned i = 0; i < ps.size(); i++) {
                 if (i > 0)
                     out << delim;
                 m_pm.display(out, ps.get(i), m_solver.display_proc());
             }
+            return out;
         }
         
-        void display(std::ostream & out, literal l) const { m_solver.display(out, l); }
-        void display_var(std::ostream & out, var x) const { m_solver.display(out, x); }
-        void display(std::ostream & out, unsigned sz, literal const * ls) {
-            for (unsigned i = 0; i < sz; i++) {
-                display(out, ls[i]);
-                out << "\n";
-            }
-        }
-        void display(std::ostream & out, literal_vector const & ls) {
-            display(out, ls.size(), ls.c_ptr()); 
-        }
-        void display(std::ostream & out, scoped_literal_vector const & ls) {
-            display(out, ls.size(), ls.c_ptr()); 
-        }
+        std::ostream& display(std::ostream & out, literal l) const { return m_solver.display(out, l); }
+        std::ostream& display_var(std::ostream & out, var x) const { return m_solver.display(out, x); }
+        std::ostream& display(std::ostream & out, unsigned sz, literal const * ls) const { return m_solver.display(out, sz, ls); }
+        std::ostream& display(std::ostream & out, literal_vector const & ls) const { return display(out, ls.size(), ls.data()); }
+        std::ostream& display(std::ostream & out, scoped_literal_vector const & ls) const { return display(out, ls.size(), ls.data()); }
 
         /**
            \brief Add literal to the result vector.
@@ -195,7 +188,7 @@ namespace nlsat {
             unsigned lidx = l.index();
             if (m_already_added_literal.get(lidx, false))
                 return;
-            TRACE("nlsat_explain", tout << "adding literal: " << lidx << "\n"; m_solver.display(tout, l); tout << "\n";);
+            TRACE(nlsat_explain, tout << "adding literal: " << lidx << "\n"; m_solver.display(tout, l) << "\n";);
             m_already_added_literal.setx(lidx, true, false);
             m_result->push_back(l);
         }
@@ -204,10 +197,10 @@ namespace nlsat {
            \brief Reset m_already_added vector using m_result
          */
         void reset_already_added() {
-            SASSERT(m_result != 0);
-            unsigned sz = m_result->size();
-            for (unsigned i = 0; i < sz; i++) 
-                m_already_added_literal[(*m_result)[i].index()] = false;
+            SASSERT(m_result != nullptr);
+            for (literal lit : *m_result) 
+                m_already_added_literal[lit.index()] = false;
+            SASSERT(check_already_added());
         }
 
 
@@ -215,10 +208,11 @@ namespace nlsat {
            \brief evaluate the given polynomial in the current interpretation.
            max_var(p) must be assigned in the current interpretation.
         */
-        int sign(polynomial_ref const & p) {
-            TRACE("nlsat_explain", tout << "p: " << p << " var: " << max_var(p) << "\n";);
+        ::sign sign(polynomial_ref const & p) {
             SASSERT(max_var(p) == null_var || m_assignment.is_assigned(max_var(p)));
-            return m_am.eval_sign_at(p, m_assignment);
+            auto s = m_am.eval_sign_at(p, m_assignment);
+            TRACE(nlsat_explain, tout << "p: " << p << " var: " << max_var(p) << " sign: " << s << "\n";);
+            return s;
         }
         
         /**
@@ -226,7 +220,7 @@ namespace nlsat {
         */
         void factor(polynomial_ref & p, polynomial_ref_vector & fs) {
             // TODO: add params, caching
-            TRACE("nlsat_factor", tout << "factor\n" << p << "\n";);
+            TRACE(nlsat_factor, tout << "factor\n" << p << "\n";);
             fs.reset();
             m_cache.factor(p.get(), fs);
         }
@@ -264,28 +258,49 @@ namespace nlsat {
            \brief Add literal p != 0 into m_result.
         */
         ptr_vector<poly>  m_zero_fs;
-        svector<bool>     m_is_even;
-        void add_zero_assumption(polynomial_ref & p) {
+        bool_vector     m_is_even;
+        struct restore_factors {
+            polynomial_ref_vector&   m_factors, &m_factors_save;
+            unsigned num_saved = 0;
+            restore_factors(polynomial_ref_vector&f, polynomial_ref_vector& fs):
+                m_factors(f), m_factors_save(fs)
+            {
+                num_saved = m_factors_save.size();
+                m_factors_save.append(m_factors);
+            }
+
+            ~restore_factors() {
+                m_factors.reset();
+                m_factors.append(m_factors_save.size() - num_saved, m_factors_save.data() + num_saved);
+                m_factors_save.shrink(num_saved);
+            }
+            
+        };
+
+        void add_zero_assumption(polynomial_ref& p) {
             // If p is of the form p1^n1 * ... * pk^nk,
             // then only the factors that are zero in the current interpretation needed to be considered.
             // I don't want to create a nested conjunction in the clause. 
             // Then, I assert p_i1 * ... * p_im  != 0
-            factor(p, m_factors);
-            unsigned num_factors = m_factors.size();
-            m_zero_fs.reset();
-            m_is_even.reset();
-            polynomial_ref f(m_pm);
-            for (unsigned i = 0; i < num_factors; i++) {
-                f = m_factors.get(i);
-                if (sign(f) == 0) {
-                    m_zero_fs.push_back(m_factors.get(i));
-                    m_is_even.push_back(false);
-                } 
+            {
+                restore_factors _restore(m_factors, m_factors_save);
+                factor(p, m_factors);
+                unsigned num_factors = m_factors.size();
+                m_zero_fs.reset();
+                m_is_even.reset();
+                polynomial_ref f(m_pm);
+                for (unsigned i = 0; i < num_factors; i++) {
+                    f = m_factors.get(i);
+                    if (is_zero(sign(f))) {
+                        m_zero_fs.push_back(m_factors.get(i));
+                        m_is_even.push_back(false);
+                    }
+                }
             }
             SASSERT(!m_zero_fs.empty()); // one of the factors must be zero in the current interpretation, since p is zero in it.
-            literal l = m_solver.mk_ineq_literal(atom::EQ, m_zero_fs.size(), m_zero_fs.c_ptr(), m_is_even.c_ptr());
+            literal l = m_solver.mk_ineq_literal(atom::EQ, m_zero_fs.size(), m_zero_fs.data(), m_is_even.data());
             l.neg();
-            TRACE("nlsat_explain", tout << "adding (zero assumption) literal:\n"; display(tout, l); tout << "\n";);
+            TRACE(nlsat_explain, tout << "adding (zero assumption) literal:\n"; display(tout, l); tout << "\n";);
             add_literal(l);
         }
 
@@ -326,20 +341,31 @@ namespace nlsat {
                     SASSERT(x != null_var);
                     k = degree(p, x);
                 }
-                if (m_pm.nonzero_const_coeff(p, x, k))
+                if (m_pm.nonzero_const_coeff(p, x, k)) {
+                    TRACE(nlsat_explain, tout << "nonzero const x" << x << "\n";);
                     return; // lc is a nonzero constant
+                }
                 lc = m_pm.coeff(p, x, k, reduct);
+                TRACE(nlsat_explain, tout << "lc: " << lc << " reduct: " << reduct << "\n";);
                 if (!is_zero(lc)) {
-                    if (sign(lc) != 0)
+                    if (!::is_zero(sign(lc))) {
+                        TRACE(nlsat_explain, tout << "lc does no vaninsh\n";);
                         return;
+                    }
+                    TRACE(nlsat_explain, tout << "got a zero sign on lc\n";);
+
+
                     // lc is not the zero polynomial, but it vanished in the current interpretation.
                     // so we keep searching...
+                    TRACE(nlsat_explain, tout << "adding zero assumption for var:"; m_solver.display_var(tout, x); tout << ", degree k:" << k << ", p:" ; display(tout, p) << "\n";);
+
                     add_zero_assumption(lc);
                 }
                 if (k == 0) {
                     // all coefficients of p vanished in the current interpretation,
                     // and were added as assumptions.
                     p = m_pm.mk_zero();
+                    TRACE(nlsat_explain, tout << "all coefficients of p vanished\n";);
                     return;
                 }
                 k--;
@@ -429,7 +455,7 @@ namespace nlsat {
                             bool lit_val  = l.sign() ? !atom_val : atom_val;
                             return lit_val ? true_literal : false_literal;
                         }
-                        else if (s == -1 && a->is_odd(i)) {
+                        else if (s < 0 && a->is_odd(i)) {
                             atom_sign = -atom_sign;
                         }
                         normalized = true;
@@ -460,7 +486,7 @@ namespace nlsat {
                     atom::kind new_k = a->get_kind();
                     if (atom_sign < 0)
                         new_k = atom::flip(new_k);
-                    literal new_l = m_solver.mk_ineq_literal(new_k, ps.size(), ps.c_ptr(), is_even.c_ptr());
+                    literal new_l = m_solver.mk_ineq_literal(new_k, ps.size(), ps.data(), is_even.data());
                     if (l.sign())
                         new_l.neg();
                     return new_l;
@@ -574,14 +600,15 @@ namespace nlsat {
             if (is_const(p))
                 return;
             if (m_factor) {
-                TRACE("nlsat_explain", tout << "adding factors of\n"; display(tout, p); tout << "\n";);
+                restore_factors _restore(m_factors, m_factors_save);
                 factor(p, m_factors);
+                TRACE(nlsat_explain, display(tout << "adding factors of\n", p); tout << "\n" << m_factors << "\n";);
                 polynomial_ref f(m_pm);
                 for (unsigned i = 0; i < m_factors.size(); i++) {
                     f = m_factors.get(i);
                     elim_vanishing(f);
                     if (!is_const(f)) {
-                        TRACE("nlsat_explain", tout << "adding factor:\n"; display(tout, f); tout << "\n";);
+                        TRACE(nlsat_explain, tout << "adding factor:\n"; display(tout, f); tout << "\n";);
                         m_todo.insert(f);
                     }
                 }
@@ -590,33 +617,119 @@ namespace nlsat {
                 m_todo.insert(p);
             }
         }
-        
-        /**
-           \brief Add leading coefficients of the polynomials in ps.
 
-           \pre all polynomials in ps contain x
-           
-           Remark: the leading coefficients do not vanish in the current model,
-           since all polynomials in ps were pre-processed using elim_vanishing.
-        */
-        void add_lc(polynomial_ref_vector & ps, var x) {
+// The monomials have to be square free according to
+//"An improved projection operation for cylindrical algebraic decomposition of three-dimensional space", by McCallum, Scott
+            
+        bool is_square_free_at_sample(polynomial_ref_vector &ps, var x) {
             polynomial_ref p(m_pm);
-            polynomial_ref lc(m_pm);
-            unsigned sz = ps.size();
-            for (unsigned i = 0; i < sz; i++) {
+            polynomial_ref lc_poly(m_pm);
+            polynomial_ref disc_poly(m_pm); 
+
+            for (unsigned i = 0; i < ps.size(); i++) {
                 p = ps.get(i);
-                unsigned k = degree(p, x);
-                SASSERT(k > 0);
-                TRACE("nlsat_explain", tout << "add_lc, x: "; display_var(tout, x); tout << "\nk: " << k << "\n"; display(tout, p); tout << "\n";);
-                if (m_pm.nonzero_const_coeff(p, x, k)) {
-                    TRACE("nlsat_explain", tout << "constant coefficient, skipping...\n";);
+                unsigned k_deg = m_pm.degree(p, x); 
+                if (k_deg == 0)
                     continue;
+                // p depends on x
+                disc_poly = discriminant(p, x); // Use global helper
+                if (sign(disc_poly) == 0) { // Discriminant is zero
+                    TRACE(nlsat_explain, tout << "p is not square free:\n ";
+                          display(tout, p); tout << "\ndiscriminant: "; display(tout, disc_poly) << "\n";
+                          m_solver.display_assignment(tout) << '\n';
+                          m_solver.display_var(tout << "x:", x) << '\n';
+                        );
+
+                    return false;
                 }
-                lc = m_pm.coeff(p, x, k);
-                SASSERT(sign(lc) != 0);
-                SASSERT(!is_const(lc));
-                add_factors(lc);
             }
+            return true;
+        }
+        
+	// For each p in ps add the leading or all the coefficients of p to the projection,
+        // depending on the well-orientedness of ps.
+        void add_lcs(polynomial_ref_vector &ps, var x) {
+            polynomial_ref p(m_pm);
+            polynomial_ref coeff(m_pm);
+
+            bool sqf = is_square_free_at_sample(ps, x);
+            // Add coefficients based on well-orientedness
+            for (unsigned i = 0; i < ps.size(); i++) {
+                p = ps.get(i);
+                unsigned k_deg = m_pm.degree(p, x);
+                if (k_deg == 0) continue;
+                // p depends on x
+                TRACE(nlsat_explain, tout << "processing poly of degree " << k_deg << " w.r.t x" << x << ": "; display(tout, p); tout << (sqf ? " (sqf)" : " (!sqf)") << "\n";);
+                for (unsigned j_coeff_deg = k_deg; j_coeff_deg >= 1; j_coeff_deg--) { 
+                    coeff = m_pm.coeff(p, x, j_coeff_deg);
+                    TRACE(nlsat_explain, tout << "    coeff deg " << j_coeff_deg << ": "; display(tout, coeff) << "\n";);
+                    add_factors(coeff);
+                    if (sqf)
+                        break;
+                }
+                
+            }
+        }
+
+        void psc_resultant_sample(polynomial_ref_vector &ps, var x, polynomial_ref_vector & samples){
+            polynomial_ref p(m_pm);
+            polynomial_ref q(m_pm);
+            SASSERT(samples.size() <= 2);
+
+            for (unsigned i = 0; i < ps.size(); i++){
+                p = ps.get(i);
+                for (unsigned j = 0; j < samples.size(); j++){
+                    q = samples.get(j);
+                    if (!m_pm.eq(p, q)) {
+                        psc(p, q, x);
+                    }
+                }
+            }
+        }
+        
+        void add_zero_assumption_on_factor(polynomial_ref& f) {
+            display(std::cout << "zero factors \n", f); 
+        }
+        // this function also explains the value 0, if met
+        bool coeffs_are_zeroes(polynomial_ref &s) {
+            restore_factors _restore(m_factors, m_factors_save);
+            factor(s, m_factors);
+            unsigned num_factors = m_factors.size();
+            m_zero_fs.reset();
+            m_is_even.reset();
+            polynomial_ref f(m_pm);
+            bool have_zero = false;
+            for (unsigned i = 0; i < num_factors; i++) {
+                f = m_factors.get(i);
+                if (coeffs_are_zeroes_in_factor(f)) {
+                    have_zero = true;
+                    break;
+                } 
+            }
+            if (!have_zero)
+                return false;
+            var x = max_var(f);
+            unsigned n = degree(f, x);
+            auto c = polynomial_ref(this->m_pm);
+            for (unsigned j = 0; j <= n; j++) {
+                c = m_pm.coeff(s, x, j);
+                SASSERT(sign(c) == 0);
+                ensure_sign(c);
+            }
+            return true;
+        }
+    
+
+        bool coeffs_are_zeroes_in_factor(polynomial_ref & s) {
+            var x = max_var(s);
+            unsigned n = degree(s, x);
+            auto c = polynomial_ref(this->m_pm);
+            for (unsigned j = 0; j <= n; j++) {
+                c = m_pm.coeff(s, x, j);
+                if (sign(c) != 0)
+                    return false;
+            }
+            return true;
         }
 
         /**
@@ -625,27 +738,32 @@ namespace nlsat {
         void psc(polynomial_ref & p, polynomial_ref & q, var x) {
             polynomial_ref_vector & S = m_psc_tmp;
             polynomial_ref s(m_pm);
-            TRACE("nlsat_explain", tout << "computing psc of\n"; display(tout, p); tout << "\n"; display(tout, q); tout << "\n";);
 
             psc_chain(p, q, x, S);
             unsigned sz = S.size();
+            TRACE(nlsat_explain, tout << "computing psc of\n"; display(tout, p); tout << "\n"; display(tout, q); tout << "\n";
+                  for (unsigned i = 0; i < sz; ++i) {
+                      s = S.get(i);
+                      tout << "psc: " << s << "\n";
+                  });
+
             for (unsigned i = 0; i < sz; i++) {
                 s = S.get(i);
-                TRACE("nlsat_explain", tout << "processing psc(" << i << ")\n"; display(tout, s); tout << "\n";); 
+                TRACE(nlsat_explain, display(tout << "processing psc(" << i << ")\n", s) << "\n";); 
                 if (is_zero(s)) {
-                    TRACE("nlsat_explain", tout << "skipping psc is the zero polynomial\n";);
+                    TRACE(nlsat_explain, tout << "skipping psc is the zero polynomial\n";);
                     continue;
                 }
                 if (is_const(s)) {
-                    TRACE("nlsat_explain", tout << "done, psc is a constant\n";);
+                    TRACE(nlsat_explain, tout << "done, psc is a constant\n";);
                     return;
                 }
-                if (sign(s) == 0) {
-                    TRACE("nlsat_explain", tout << "psc vanished, adding zero assumption\n";);
+                if (is_zero(sign(s))) {
+                    TRACE(nlsat_explain, tout << "psc vanished, adding zero assumption\n";);
                     add_zero_assumption(s);
                     continue;
                 }
-                TRACE("nlsat_explain", 
+                TRACE(nlsat_explain, 
                       tout << "adding v-psc of\n";
                       display(tout, p);
                       tout << "\n";
@@ -708,18 +826,17 @@ namespace nlsat {
             m_result = nullptr;
         }
 
+        
         void add_root_literal(atom::kind k, var y, unsigned i, poly * p) {
             polynomial_ref pr(p, m_pm);
-            TRACE("nlsat_explain", 
+            TRACE(nlsat_explain, 
                   display(tout << "x" << y << " " << k << "[" << i << "](", pr); tout << ")\n";);
-
+            
             if (!mk_linear_root(k, y, i, p) &&
-                //!mk_plinear_root(k, y, i, p) &&
-                !mk_quadratic_root(k, y, i, p)&&
-                true) {                
+                !mk_quadratic_root(k, y, i, p)) {
                 bool_var b = m_solver.mk_root_atom(k, y, i, p);
                 literal l(b, true);
-                TRACE("nlsat_explain", tout << "adding literal\n"; display(tout, l); tout << "\n";);
+                TRACE(nlsat_explain, tout << "adding literal\n"; display(tout, l); tout << "\n";);
                 add_literal(l);
             }
         }
@@ -727,7 +844,7 @@ namespace nlsat {
         /**
          * literal can be expressed using a linear ineq_atom
          */
-        bool mk_linear_root(atom::kind k, var y, unsigned i, poly * p) {
+        bool mk_linear_root(atom::kind k, var y, unsigned i, poly * p) {            
             scoped_mpz c(m_pm.m());
             if (m_pm.degree(p, y) == 1 && m_pm.const_coeff(p, y, 1, c)) {
                 SASSERT(!m_pm.m().is_zero(c));
@@ -831,6 +948,7 @@ namespace nlsat {
 #else
             int s = sign(p);
             if (!is_const(p)) {
+                TRACE(nlsat_explain, tout << p << "\n";);
                 add_simple_assumption(s == 0 ? atom::EQ : (s < 0 ? atom::LT : atom::GT), p);
             }
             return s;
@@ -839,8 +957,14 @@ namespace nlsat {
 
         /**
            Auxiliary function to linear roots.
+           y > root[1](-2*y - z)
+           y > -z/2
+           y + z/2 > 0
+           2y + z > 0
+           
          */
         void mk_linear_root(atom::kind k, var y, unsigned i, poly * p, bool mk_neg) {
+            TRACE(nlsat_explain, display_var(tout, y); m_pm.display(tout << ": ", p, m_solver.display_proc()); tout << "\n");
             polynomial_ref p_prime(m_pm);
             p_prime = p;
             bool lsign = false;
@@ -858,6 +982,92 @@ namespace nlsat {
                 break;
             }
             add_simple_assumption(k, p, lsign);
+        }
+
+        void cac_add_cell_lits(polynomial_ref_vector & ps, var y, polynomial_ref_vector & res) {
+            res.reset();
+            SASSERT(m_assignment.is_assigned(y));
+            bool lower_inf = true;
+            bool upper_inf = true;
+            scoped_anum_vector & roots = m_roots_tmp;
+            scoped_anum lower(m_am);
+            scoped_anum upper(m_am);
+            anum const & y_val = m_assignment.value(y);
+            TRACE(nlsat_explain, tout << "adding literals for "; display_var(tout, y); tout << " -> ";
+                  m_am.display_decimal(tout, y_val); tout << "\n";);
+            polynomial_ref p_lower(m_pm);
+            unsigned i_lower = UINT_MAX;
+            polynomial_ref p_upper(m_pm);
+            unsigned i_upper = UINT_MAX;
+            polynomial_ref p(m_pm);
+            unsigned sz = ps.size();
+            for (unsigned k = 0; k < sz; k++) {
+                p = ps.get(k);
+                if (max_var(p) != y)
+                    continue;
+                roots.reset();
+                // Variable y is assigned in m_assignment. We must temporarily unassign it.
+                // Otherwise, the isolate_roots procedure will assume p is a constant polynomial.
+                m_am.isolate_roots(p, undef_var_assignment(m_assignment, y), roots);
+                unsigned num_roots = roots.size();
+                bool all_lt = true;
+                for (unsigned i = 0; i < num_roots; i++) {
+                    int s = m_am.compare(y_val, roots[i]);
+                    TRACE(nlsat_explain, 
+                        m_am.display_decimal(tout << "comparing root: ", roots[i]); tout << "\n";
+                        m_am.display_decimal(tout << "with y_val:", y_val); 
+                        tout << "\nsign " << s << "\n";
+                        tout << "poly: " << p << "\n";
+                        );
+                    if (s == 0) {
+                        // y_val == roots[i]
+                        // add literal
+                        // ! (y = root_i(p))
+                        add_root_literal(atom::ROOT_EQ, y, i+1, p);
+                        res.push_back(p);
+                        return;
+                    }
+                    else if (s < 0) {
+                        // y_val < roots[i]
+                        if (i > 0) {
+                            // y_val > roots[j]
+                            int j = i - 1;
+                            if (lower_inf || m_am.lt(lower, roots[j])) {
+                                lower_inf = false;
+                                m_am.set(lower, roots[j]);
+                                p_lower = p;
+                                i_lower = j + 1;
+                            }
+                        }
+                        if (upper_inf || m_am.lt(roots[i], upper)) {
+                            upper_inf = false;
+                            m_am.set(upper, roots[i]);
+                            p_upper = p;
+                            i_upper = i + 1;
+                        }
+                        all_lt = false;
+                        break;
+                    }
+                }
+                if (all_lt && num_roots > 0) {
+                    int j = num_roots - 1;
+                    if (lower_inf || m_am.lt(lower, roots[j])) {
+                        lower_inf = false;
+                        m_am.set(lower, roots[j]);
+                        p_lower = p;
+                        i_lower = j + 1;
+                    }
+                }
+            }
+
+            if (!lower_inf) {
+                res.push_back(p_lower);
+                add_root_literal(m_full_dimensional ? atom::ROOT_GE : atom::ROOT_GT, y, i_lower, p_lower);
+            }
+            if (!upper_inf) {
+                res.push_back(p_upper);
+                add_root_literal(m_full_dimensional ? atom::ROOT_LE : atom::ROOT_LT, y, i_upper, p_upper);
+            }
         }
 
         /**
@@ -886,12 +1096,12 @@ namespace nlsat {
             scoped_anum lower(m_am);
             scoped_anum upper(m_am);
             anum const & y_val = m_assignment.value(y);
-            TRACE("nlsat_explain", tout << "adding literals for "; display_var(tout, y); tout << " -> ";
+            TRACE(nlsat_explain, tout << "adding literals for "; display_var(tout, y); tout << " -> ";
                   m_am.display_decimal(tout, y_val); tout << "\n";);
             polynomial_ref p_lower(m_pm);
-            unsigned i_lower;
+            unsigned i_lower = UINT_MAX;
             polynomial_ref p_upper(m_pm);
-            unsigned i_upper;
+            unsigned i_upper = UINT_MAX;
             polynomial_ref p(m_pm);
             unsigned sz = ps.size();
             for (unsigned k = 0; k < sz; k++) {
@@ -903,9 +1113,15 @@ namespace nlsat {
                 // Otherwise, the isolate_roots procedure will assume p is a constant polynomial.
                 m_am.isolate_roots(p, undef_var_assignment(m_assignment, y), roots);
                 unsigned num_roots = roots.size();
+                bool all_lt = true;
                 for (unsigned i = 0; i < num_roots; i++) {
-                    TRACE("nlsat_explain", tout << "comparing root: "; m_am.display_decimal(tout, roots[i]); tout << "\n";);
                     int s = m_am.compare(y_val, roots[i]);
+                    TRACE(nlsat_explain, 
+                          m_am.display_decimal(tout << "comparing root: ", roots[i]); tout << "\n";
+                          m_am.display_decimal(tout << "with y_val:", y_val); 
+                          tout << "\nsign " << s << "\n";
+                          tout << "poly: " << p << "\n";
+                          );
                     if (s == 0) {
                         // y_val == roots[i]
                         // add literal
@@ -915,34 +1131,45 @@ namespace nlsat {
                     }
                     else if (s < 0) {
                         // y_val < roots[i]
-                        
-                        // check if roots[i] is a better upper bound
+                        if (i > 0) {
+                            // y_val > roots[j]
+                            int j = i - 1;
+                            if (lower_inf || m_am.lt(lower, roots[j])) {
+                                lower_inf = false;
+                                m_am.set(lower, roots[j]);
+                                p_lower = p;
+                                i_lower = j + 1;
+                            }
+                        }
                         if (upper_inf || m_am.lt(roots[i], upper)) {
                             upper_inf = false;
                             m_am.set(upper, roots[i]);
                             p_upper = p;
-                            i_upper = i+1;
+                            i_upper = i + 1;
                         }
+                        all_lt = false;
+                        break;
                     }
-                    else if (s > 0) {
-                        // roots[i] < y_val
-
-                        // check if roots[i] is a better lower bound
-                        if (lower_inf || m_am.lt(lower, roots[i])) {
-                            lower_inf = false;
-                            m_am.set(lower, roots[i]);
-                            p_lower = p;
-                            i_lower = i+1;
-                        }
+                }
+                if (all_lt && num_roots > 0) {
+                    int j = num_roots - 1;
+                    if (lower_inf || m_am.lt(lower, roots[j])) {
+                        lower_inf = false;
+                        m_am.set(lower, roots[j]);
+                        p_lower = p;
+                        i_lower = j + 1;
                     }
                 }
             }
-            
-            if (!lower_inf) 
+
+            if (!lower_inf) {
                 add_root_literal(m_full_dimensional ? atom::ROOT_GE : atom::ROOT_GT, y, i_lower, p_lower);
-            if (!upper_inf)
+            }
+            if (!upper_inf) {
                 add_root_literal(m_full_dimensional ? atom::ROOT_LE : atom::ROOT_LT, y, i_upper, p_upper);
+            }
         }
+
 
         /**
            \brief Return true if all polynomials in ps are univariate in x.
@@ -962,13 +1189,15 @@ namespace nlsat {
         /**
            \brief Apply model-based projection operation defined in our paper.
         */
-        void project(polynomial_ref_vector & ps, var max_x) {
+
+        void project_original(polynomial_ref_vector & ps, var max_x) {
             if (ps.empty())
                 return;
             m_todo.reset();
-            for (unsigned i = 0; i < ps.size(); i++) 
-                m_todo.insert(ps.get(i));
-            var x = m_todo.remove_max_polys(ps);
+            for (poly* p : ps) {
+                m_todo.insert(p);
+            }
+            var x = m_todo.extract_max_polys(ps);
             // Remark: after vanishing coefficients are eliminated, ps may not contain max_x anymore
             if (x < max_x)
                 add_cell_lits(ps, x);
@@ -977,21 +1206,75 @@ namespace nlsat {
                     m_todo.reset();
                     break;
                 }
-                TRACE("nlsat_explain", tout << "project loop, processing var "; display_var(tout, x); tout << "\npolynomials\n";
+                TRACE(nlsat_explain,  tout << "project loop, processing var "; display_var(tout, x);
+                      tout << "\npolynomials\n";
                       display(tout, ps); tout << "\n";);
-                add_lc(ps, x);
+                add_lcs(ps, x);
                 psc_discriminant(ps, x);
                 psc_resultant(ps, x);
                 if (m_todo.empty())
                     break;
-                x = m_todo.remove_max_polys(ps);
+                x = m_todo.extract_max_polys(ps);
                 add_cell_lits(ps, x);
             }
         }
 
+        /**
+         * Sample Projection
+         * Reference:
+         * Haokun Li and Bican Xia. 
+         * "Solving Satisfiability of Polynomial Formulas By Sample - Cell Projection"
+         * https://arxiv.org/abs/2003.00409 
+         */
+        void project_cdcac(polynomial_ref_vector & ps, var max_x) {
+            if (ps.empty())
+                return;
+
+            m_todo.reset();
+            for (poly* p : ps) {
+                m_todo.insert(p);
+            }
+            var x = m_todo.extract_max_polys(ps);
+            // Remark: after vanishing coefficients are eliminated, ps may not contain max_x anymore
+            
+            polynomial_ref_vector samples(m_pm);
+
+            
+            if (x < max_x){
+                cac_add_cell_lits(ps, x, samples);
+            }
+
+            while (true) {
+                if (all_univ(ps, x) && m_todo.empty()) {
+                    m_todo.reset();
+                    break;
+                }
+                TRACE(nlsat_explain, tout << "project loop, processing var "; display_var(tout, x); tout << "\npolynomials\n";
+                      display(tout, ps); tout << "\n";);
+                add_lcs(ps, x);
+                psc_discriminant(ps, x);
+                psc_resultant(ps, x);
+                
+                if (m_todo.empty())
+                    break;
+                x = m_todo.extract_max_polys(ps);
+                cac_add_cell_lits(ps, x, samples);
+            }
+        }
+
+        void project(polynomial_ref_vector & ps, var max_x) {
+            if (m_cell_sample) {
+                project_cdcac(ps, max_x);
+            }
+            else {
+                project_original(ps, max_x);
+            }
+        }
+
         bool check_already_added() const {
-            for (unsigned i = 0; i < m_already_added_literal.size(); i++) {
-                SASSERT(m_already_added_literal[i] == false);
+            for (bool b : m_already_added_literal) {
+                (void)b;
+                SASSERT(!b);
             }
             return true;
         }
@@ -1069,7 +1352,7 @@ namespace nlsat {
         void simplify(literal l, eq_info & info, var max, scoped_literal & new_lit) {
             bool_var b = l.var();
             atom * a   = m_atoms[b];
-            SASSERT(a != 0);
+            SASSERT(a);
             if (a->is_root_atom()) {
                 new_lit = l;
                 return;
@@ -1080,7 +1363,7 @@ namespace nlsat {
                 new_lit = l;
                 return;
             }
-            TRACE("nlsat_simplify_core", tout << "trying to simplify literal\n"; display(tout, l); tout << "\nusing equation\n";
+            TRACE(nlsat_simplify_core, display(tout << "trying to simplify literal\n", l) << "\nusing equation\n";
                   m_pm.display(tout, info.m_eq, m_solver.display_proc()); tout << "\n";);
             int  atom_sign = 1;
             bool modified_lit = false;
@@ -1098,19 +1381,24 @@ namespace nlsat {
                 modified_lit = true;
                 unsigned d;
                 m_pm.pseudo_remainder(f, info.m_eq, info.m_x, d, new_factor);
+                polynomial_ref        fact(f, m_pm), eq(const_cast<poly*>(info.m_eq), m_pm);
+                
+                TRACE(nlsat_simplify_core, tout << "d: " << d << " factor " << fact << " eq " << eq << " new factor " << new_factor << "\n";);
                 // adjust sign based on sign of lc of eq
-                if (d % 2 == 1 && // d is odd
-                    !is_even   && // degree of the factor is odd
-                    info.m_lc_sign < 0 // lc of the eq is negative 
-                    ) {
+                if (d % 2 == 1 &&         // d is odd
+                    !is_even   &&         // degree of the factor is odd
+                    info.m_lc_sign < 0) { // lc of the eq is negative 
                     atom_sign = -atom_sign; // flipped the sign of the current literal
+                    TRACE(nlsat_simplify_core, tout << "odd degree\n";);
                 }
                 if (is_const(new_factor)) {
-                    int s = sign(new_factor); 
-                    if (s == 0) {
+                    TRACE(nlsat_simplify_core, tout << "new factor is const\n";);
+                    auto s = sign(new_factor); 
+                    if (is_zero(s)) {
                         bool atom_val = a->get_kind() == atom::EQ;
                         bool lit_val  = l.sign() ? !atom_val : atom_val;
                         new_lit = lit_val ? true_literal : false_literal;
+                        TRACE(nlsat_simplify_core, tout << "zero sign: " << info.m_lc_const << "\n";);
                         if (!info.m_lc_const) {
                             // We have essentially shown the current factor must be zero If the leading coefficient is not zero.
                             // Note that, if the current factor is zero, then the whole polynomial is zero.
@@ -1122,19 +1410,18 @@ namespace nlsat {
                         return;
                     }
                     else {
+                        TRACE(nlsat_simplify_core, tout << "non-zero sign: " << info.m_lc_const << "\n";);
                         // We have shown the current factor is a constant MODULO the sign of the leading coefficient (of the equation used to rewrite the factor). 
                         if (!info.m_lc_const) {
                             // If the leading coefficient is not a constant, we must store this information as an extra assumption.
                             if (d % 2 == 0 || // d is even
                                 is_even ||  // rewriting a factor of even degree, sign flip doesn't matter
-                                _a->get_kind() == atom::EQ) {  // rewriting an equation, sign flip doesn't matter
+                                _a->get_kind() == atom::EQ)  // rewriting an equation, sign flip doesn't matter
                                 info.add_lc_diseq();
-                            }
-                            else {
+                            else
                                 info.add_lc_ineq();
-                            }
                         }
-                        if (s == -1 && !is_even) {
+                        if (s < 0 && !is_even) {
                             atom_sign = -atom_sign;
                         }
                     }
@@ -1145,12 +1432,10 @@ namespace nlsat {
                     if (!info.m_lc_const) {
                         if (d % 2 == 0 || // d is even
                             is_even ||  // rewriting a factor of even degree, sign flip doesn't matter
-                            _a->get_kind() == atom::EQ) {  // rewriting an equation, sign flip doesn't matter
+                            _a->get_kind() == atom::EQ)  // rewriting an equation, sign flip doesn't matter
                             info.add_lc_diseq();
-                        }
-                        else {
+                        else
                             info.add_lc_ineq();
-                        }
                     }
                 }
             }
@@ -1158,21 +1443,24 @@ namespace nlsat {
                 atom::kind new_k = _a->get_kind();
                 if (atom_sign < 0)
                     new_k = atom::flip(new_k);
-                new_lit = m_solver.mk_ineq_literal(new_k, new_factors.size(), new_factors.c_ptr(), new_factors_even.c_ptr());
+                new_lit = m_solver.mk_ineq_literal(new_k, new_factors.size(), new_factors.data(), new_factors_even.data());
                 if (l.sign())
                     new_lit.neg();
-                TRACE("nlsat_simplify_core", tout << "simplified literal:\n"; display(tout, new_lit); tout << "\n";);
+                TRACE(nlsat_simplify_core, tout << "simplified literal:\n"; display(tout, new_lit) << " " << m_solver.value(new_lit) << "\n";);
+                
                 if (max_var(new_lit) < max) {
-                    // The conflicting core may have redundant literals.
-                    // We should check whether new_lit is true in the current model, and discard it if that is the case
-                    VERIFY(m_solver.value(new_lit) != l_undef);
-                    if (m_solver.value(new_lit) == l_false)
+                    if (m_solver.value(new_lit) == l_true) {
+                        new_lit = l;
+                    }
+                    else {
                         add_literal(new_lit);
-                    new_lit = true_literal;
-                    return;
+                        new_lit = true_literal;
+                    }
                 }
-                new_lit = normalize(new_lit, max);
-                TRACE("nlsat_simplify_core", tout << "simplified literal after normalization:\n"; display(tout, new_lit); tout << "\n";);
+                else {
+                    new_lit = normalize(new_lit, max);
+                    TRACE(nlsat_simplify_core, tout << "simplified literal after normalization:\n"; display(tout, new_lit); tout << " " << m_solver.value(new_lit) << "\n";);
+                }
             }
             else {
                 new_lit = l;
@@ -1270,11 +1558,9 @@ namespace nlsat {
         var_vector m_select_tmp;
         ineq_atom * select_lower_stage_eq(scoped_literal_vector & C, var max) {
             var_vector & xs = m_select_tmp;
-            unsigned sz = C.size();
-            for (unsigned i = 0; i < sz; i++) {
-                literal l = C[i];
+            for (literal l : C) {
                 bool_var b = l.var();
-                atom * a   = m_atoms[b];
+                atom * a = m_atoms[b];
                 if (a->is_root_atom())
                     continue; // we don't rewrite root atoms
                 ineq_atom * _a = to_ineq_atom(a);
@@ -1283,9 +1569,7 @@ namespace nlsat {
                     poly * p = _a->p(j);
                     xs.reset();
                     m_pm.vars(p, xs);
-                    unsigned xs_sz = xs.size();
-                    for (unsigned k = 0; k < xs_sz; k++) {
-                        var y = xs[k];
+                    for (var y : xs) {
                         if (y >= max)
                             continue;
                         atom * eq = m_x2eq[y];
@@ -1317,7 +1601,7 @@ namespace nlsat {
                 poly * eq = select_eq(C, max);
                 if (eq == nullptr)
                     break;
-                TRACE("nlsat_simplify_core", tout << "using equality for simplifying core\n"; 
+                TRACE(nlsat_simplify_core, tout << "using equality for simplifying core\n"; 
                       m_pm.display(tout, eq, m_solver.display_proc()); tout << "\n";);
                 if (!simplify(C, eq, max))
                     break;
@@ -1332,6 +1616,7 @@ namespace nlsat {
                 poly * eq_p = eq->p(0);
                 VERIFY(simplify(C, eq_p, max));
                 // add equation as an assumption                
+                TRACE(nlsat_simpilfy_core, display(tout << "adding equality as assumption ", literal(eq->bvar(), true)); tout << "\n";);
                 add_literal(literal(eq->bvar(), true));
             }
         }
@@ -1344,9 +1629,11 @@ namespace nlsat {
                 return;
             collect_polys(num, ls, m_ps);
             var max_x = max_var(m_ps);
-            TRACE("nlsat_explain", tout << "polynomials in the conflict:\n"; display(tout, m_ps); tout << "\n";);
+            TRACE(nlsat_explain, tout << "polynomials in the conflict:\n"; display(tout, m_ps); tout << "\n";);
             elim_vanishing(m_ps);
+            TRACE(nlsat_explain, tout << "elim vanishing\n"; display(tout, m_ps); tout << "\n";);
             project(m_ps, max_x);
+            TRACE(nlsat_explain, tout << "after projection\n"; display(tout, m_ps); tout << "\n";);
         }
 
         void process2(unsigned num, literal const * ls) {
@@ -1356,10 +1643,10 @@ namespace nlsat {
                 var max = max_var(num, ls);
                 SASSERT(max != null_var);
                 normalize(m_core2, max);
-                TRACE("nlsat_explain", tout << "core after normalization\n"; display(tout, m_core2););
+                TRACE(nlsat_explain, display(tout << "core after normalization\n", m_core2) << "\n";);
                 simplify(m_core2, max);
-                TRACE("nlsat_explain", tout << "core after simplify\n"; display(tout, m_core2););
-                main(m_core2.size(), m_core2.c_ptr());
+                TRACE(nlsat_explain, display(tout << "core after simplify\n", m_core2) << "\n";);
+                main(m_core2.size(), m_core2.data());
                 m_core2.reset();
             }
             else {
@@ -1381,14 +1668,14 @@ namespace nlsat {
                 literal l = core[i];
                 atom * a  = m_atoms[l.var()];
                 SASSERT(a != 0);
-                interval_set_ref inf = m_evaluator.infeasible_intervals(a, l.sign());
+                interval_set_ref inf = m_evaluator.infeasible_intervals(a, l.sign(), nullptr);
                 r = ism.mk_union(inf, r);
                 if (ism.is_full(r)) {
                     // Done
                     return false;
                 }
             }
-            TRACE("nlsat_mininize", tout << "interval set after adding partial core:\n" << r << "\n";);
+            TRACE(nlsat_minimize, tout << "interval set after adding partial core:\n" << r << "\n";);
             if (todo.size() == 1) {
                 // Done
                 core.push_back(todo[0]);
@@ -1400,13 +1687,13 @@ namespace nlsat {
                 literal l = todo[i];
                 atom * a  = m_atoms[l.var()];
                 SASSERT(a != 0);
-                interval_set_ref inf = m_evaluator.infeasible_intervals(a, l.sign());
+                interval_set_ref inf = m_evaluator.infeasible_intervals(a, l.sign(), nullptr);
                 r = ism.mk_union(inf, r);
                 if (ism.is_full(r)) {
                     // literal l must be in the core
                     core.push_back(l);
                     new_todo.swap(todo);
-                    return true;
+                    return !todo.empty();
                 }
                 else {
                     new_todo.push_back(l);
@@ -1424,23 +1711,23 @@ namespace nlsat {
             todo.reset(); core.reset();
             todo.append(num, ls);
             while (true) {
-                TRACE("nlsat_mininize", tout << "core minimization:\n"; display(tout, todo); tout << "\nCORE:\n"; display(tout, core););
+                TRACE(nlsat_minimize, tout << "core minimization:\n"; display(tout, todo); tout << "\nCORE:\n"; display(tout, core) << "\n";);
                 if (!minimize_core(todo, core))
                     break;
                 std::reverse(todo.begin(), todo.end());
-                TRACE("nlsat_mininize", tout << "core minimization:\n"; display(tout, todo); tout << "\nCORE:\n"; display(tout, core););
+                TRACE(nlsat_minimize, tout << "core minimization:\n"; display(tout, todo); tout << "\nCORE:\n"; display(tout, core) << "\n";);
                 if (!minimize_core(todo, core))
                     break;
             }
-            TRACE("nlsat_mininize", tout << "core:\n"; display(tout, core););
-            r.append(core.size(), core.c_ptr());
+            TRACE(nlsat_minimize, tout << "core:\n"; display(tout, core););
+            r.append(core.size(), core.data());
         }
 
         void process(unsigned num, literal const * ls) {
             if (m_minimize_cores && num > 1) {
                 m_core1.reset();
                 minimize(num, ls, m_core1);
-                process2(m_core1.size(), m_core1.c_ptr());
+                process2(m_core1.size(), m_core1.data());
                 m_core1.reset();
             }
             else {
@@ -1451,30 +1738,37 @@ namespace nlsat {
         void operator()(unsigned num, literal const * ls, scoped_literal_vector & result) {
             SASSERT(check_already_added());
             SASSERT(num > 0);
-            TRACE("nlsat_explain", tout << "[explain] set of literals is infeasible in the current interpretation\n"; display(tout, num, ls););
-            // exit(0);
+            TRACE(nlsat_explain, 
+                  tout << "[explain] set of literals is infeasible in the current interpretation\n"; 
+                  display(tout, num, ls) << "\n";
+                  m_solver.display_assignment(tout);
+                  );
             m_result = &result;
             process(num, ls);
             reset_already_added();
             m_result = nullptr;
-            TRACE("nlsat_explain", tout << "[explain] result\n"; display(tout, result););
+            TRACE(nlsat_explain, display(tout << "[explain] result\n", result) << "\n";);
             CASSERT("nlsat", check_already_added());
         }
 
 
         void project(var x, unsigned num, literal const * ls, scoped_literal_vector & result) {
+            
             m_result = &result;
             svector<literal> lits;
-            TRACE("nlsat", tout << "project x" << x << "\n"; m_solver.display(tout););
+            TRACE(nlsat, tout << "project x" << x << "\n"; 
+                  m_solver.display(tout, num, ls);
+                  m_solver.display(tout););
                   
-            DEBUG_CODE(
-                for (unsigned i = 0; i < num; ++i) {
-                    SASSERT(m_solver.value(ls[i]) == l_true);
-                    atom* a = m_atoms[ls[i].var()];
-                    SASSERT(!a || m_evaluator.eval(a, ls[i].sign()));
-                });
+#ifdef Z3DEBUG
+            for (unsigned i = 0; i < num; ++i) {
+                SASSERT(m_solver.value(ls[i]) == l_true);
+                atom* a = m_atoms[ls[i].var()];
+                SASSERT(!a || m_evaluator.eval(a, ls[i].sign()));
+            }
+#endif   
             split_literals(x, num, ls, lits);
-            collect_polys(lits.size(), lits.c_ptr(), m_ps);
+            collect_polys(lits.size(), lits.data(), m_ps);
             var mx_var = max_var(m_ps);
             if (!m_ps.empty()) {                
                 svector<var> renaming;
@@ -1483,8 +1777,8 @@ namespace nlsat {
                         renaming.push_back(i);
                     }
                     std::swap(renaming[x], renaming[mx_var]);
-                    m_solver.reorder(renaming.size(), renaming.c_ptr());
-                    TRACE("qe", tout << "x: " << x << " max: " << mx_var << " num_vars: " << m_solver.num_vars() << "\n";
+                    m_solver.reorder(renaming.size(), renaming.data());
+                    TRACE(qe, tout << "x: " << x << " max: " << mx_var << " num_vars: " << m_solver.num_vars() << "\n";
                           m_solver.display(tout););
                 }
                 elim_vanishing(m_ps);
@@ -1507,11 +1801,13 @@ namespace nlsat {
             for (unsigned i = 0; i < result.size(); ++i) {
                 result.set(i, ~result[i]);
             }
-            DEBUG_CODE(
-                for (unsigned i = 0; i < result.size(); ++i) {
-                    SASSERT(l_true == m_solver.value(result[i]));
-                });
-
+#ifdef Z3DEBUG
+            TRACE(nlsat, m_solver.display(tout, result.size(), result.data()) << "\n"; );
+            for (literal l : result) {
+                CTRACE(nlsat, l_true != m_solver.value(l), m_solver.display(tout, l) << " " << m_solver.value(l) << "\n";);
+                SASSERT(l_true == m_solver.value(l));
+            }
+#endif                
         }
 
         void split_literals(var x, unsigned n, literal const* ls, svector<literal>& lits) {
@@ -1560,7 +1856,7 @@ namespace nlsat {
 
         void signed_project(polynomial_ref_vector& ps, var x) {
             
-            TRACE("nlsat_explain", tout << "Signed projection\n";);
+            TRACE(nlsat_explain, tout << "Signed projection\n";);
             polynomial_ref p(m_pm);
             unsigned eq_index = 0;
             bool eq_valid = false;
@@ -1605,7 +1901,16 @@ namespace nlsat {
                     solve_eq(x, eq_index, ps);
                 }
                 else {
-                    project_pairs(x, eq_index, ps);
+                    add_zero_assumption(p);
+
+                    for (unsigned j = 0; j < ps.size(); ++j) {
+                        if (j == eq_index)
+                            continue;
+                        p = ps.get(j);
+                        int s = sign(p);
+                        atom::kind k = (s == 0)?(atom::EQ):((s < 0)?(atom::LT):(atom::GT));
+                        add_simple_assumption(k, p, false);
+                    }
                 }
                 return;
             }
@@ -1614,35 +1919,32 @@ namespace nlsat {
             unsigned glb_index = 0, lub_index = 0;
             scoped_anum lub(m_am), glb(m_am), x_val(m_am);
             x_val = m_assignment.value(x);
+            bool glb_valid = false, lub_valid = false;
             for (unsigned i = 0; i < ps.size(); ++i) {
                 p = ps.get(i);
                 scoped_anum_vector & roots = m_roots_tmp;
                 roots.reset();
                 m_am.isolate_roots(p, undef_var_assignment(m_assignment, x), roots);
-                bool glb_valid = false, lub_valid = false;
-                for (unsigned j = 0; j < roots.size(); ++j) {
-                    int s = m_am.compare(x_val, roots[j]);
+                for (auto const& r : roots) {
+                    int s = m_am.compare(x_val, r);
                     SASSERT(s != 0);
-                    lub_valid |= s < 0;
-                    glb_valid |= s > 0;
 
-                    if (s < 0 && m_am.lt(roots[j], lub)) {
+                    if (s < 0 && (!lub_valid || m_am.lt(r, lub))) {
                         lub_index = i;
-                        m_am.set(lub, roots[j]);
+                        m_am.set(lub, r);
+                        lub_valid = true;
                     }
 
-                    if (s > 0 && m_am.lt(glb, roots[j])) {
+                    if (s > 0 && (!glb_valid || m_am.lt(glb, r))) {
                         glb_index = i;
-                        m_am.set(glb, roots[j]);                        
+                        m_am.set(glb, r);
+                        glb_valid = true;
                     }
-                }
-                if (glb_valid) {
-                    ++num_glb;
-                }
-                if (lub_valid) {
-                    ++num_lub;
+                    if (s < 0) ++num_lub;
+                    if (s > 0) ++num_glb;
                 }
             }
+            TRACE(nlsat_explain, tout << "glb: " << num_glb << " lub: " << num_lub << "\n" << lub_index << "\n" << glb_index << "\n" << ps << "\n";);
 
             if (num_lub == 0) {
                 project_plus_infinity(x, ps);
@@ -1668,7 +1970,7 @@ namespace nlsat {
                 unsigned d = degree(p, x);
                 lc = m_pm.coeff(p, x, d);
                 if (!is_const(lc)) {                    
-                    unsigned s = sign(p);
+                    int s = sign(p);
                     SASSERT(s != 0);
                     atom::kind k = (s > 0)?(atom::GT):(atom::LT);
                     add_simple_assumption(k, lc);
@@ -1683,7 +1985,8 @@ namespace nlsat {
                 unsigned d = degree(p, x);
                 lc = m_pm.coeff(p, x, d);
                 if (!is_const(lc)) {
-                    unsigned s = sign(p);
+                    int s = sign(p);
+                    TRACE(nlsat_explain, tout << "degree: " << d << " " << lc << " sign: " << s << "\n";);
                     SASSERT(s != 0);
                     atom::kind k;
                     if (s > 0) {
@@ -1698,6 +2001,7 @@ namespace nlsat {
         }
 
         void project_pairs(var x, unsigned idx, polynomial_ref_vector const& ps) {
+            TRACE(nlsat_explain, tout << "project pairs\n";);
             polynomial_ref p(m_pm);
             p = ps.get(idx);
             for (unsigned i = 0; i < ps.size(); ++i) {
@@ -1722,13 +2026,15 @@ namespace nlsat {
 
         void solve_eq(var x, unsigned idx, polynomial_ref_vector const& ps) {
             polynomial_ref p(m_pm), A(m_pm), B(m_pm), C(m_pm), D(m_pm), E(m_pm), q(m_pm), r(m_pm);
-            polynomial_ref_vector qs(m_pm);
+            polynomial_ref_vector As(m_pm), Bs(m_pm);
             p = ps.get(idx);
             SASSERT(degree(p, x) == 1);
             A = m_pm.coeff(p, x, 1);
             B = m_pm.coeff(p, x, 0);
+            As.push_back(m_pm.mk_const(rational(1)));
+            Bs.push_back(m_pm.mk_const(rational(1)));
             B = neg(B);
-            TRACE("nlsat_explain", tout << "p: " << p << " A: " << A << " B: " << B << "\n";);
+            TRACE(nlsat_explain, tout << "p: " << p << " A: " << A << " B: " << B << "\n";);
             // x = B/A
             for (unsigned i = 0; i < ps.size(); ++i) {
                 if (i != idx) {
@@ -1737,20 +2043,21 @@ namespace nlsat {
                     D = m_pm.mk_const(rational(1));
                     E = D;
                     r = m_pm.mk_zero();
-                    for (unsigned j = 0; j <= d; ++j) {                       
-                        qs.push_back(D);
-                        D = D*A;
+                    for (unsigned j = As.size(); j <= d; ++j) {
+                        D = As.back(); As.push_back(A * D);
+                        D = Bs.back(); Bs.push_back(B * D);
                     }
                     for (unsigned j = 0; j <= d; ++j) {
                         // A^d*p0 + A^{d-1}*B*p1 + ... + B^j*A^{d-j}*pj + ... + B^d*p_d
                         C = m_pm.coeff(q, x, j);
+                        TRACE(nlsat_explain, tout << "coeff: q" << j << ": " << C << "\n";);
                         if (!is_zero(C)) {
-                            D = qs.get(d-j);
+                            D = As.get(d - j);
+                            E = Bs.get(j);
                             r = r + D*E*C;
                         }
-                        E = E*B;
                     }
-                    TRACE("nlsat_explain", tout << "q: " << q << " r: " << r << "\n";);
+                    TRACE(nlsat_explain, tout << "p: " << p << " q: " << q << " r: " << r << "\n";);
                     ensure_sign(r);
                 }
                 else {
@@ -1764,7 +2071,7 @@ namespace nlsat {
             svector<literal> lits;
             polynomial_ref p(m_pm);
             split_literals(x, num, ls, lits);
-            collect_polys(lits.size(), lits.c_ptr(), m_ps);
+            collect_polys(lits.size(), lits.data(), m_ps);
             unbounded = true;
             scoped_anum x_val(m_am);
             x_val = m_assignment.value(x);
@@ -1786,8 +2093,8 @@ namespace nlsat {
     };
 
     explain::explain(solver & s, assignment const & x2v, polynomial::cache & u, 
-                     atom_vector const& atoms, atom_vector const& x2eq, evaluator & ev) {
-        m_imp = alloc(imp, s, x2v, u, atoms, x2eq, ev);
+                     atom_vector const& atoms, atom_vector const& x2eq, evaluator & ev, bool use_cell_sample) {
+        m_imp = alloc(imp, s, x2v, u, atoms, x2eq, ev, use_cell_sample);
     }
 
     explain::~explain() {
@@ -1819,7 +2126,7 @@ namespace nlsat {
         m_imp->m_signed_project = f;
     }
 
-    void explain::operator()(unsigned n, literal const * ls, scoped_literal_vector & result) {
+    void explain::main_operator(unsigned n, literal const * ls, scoped_literal_vector & result) {
         (*m_imp)(n, ls, result);
     }
 
@@ -1836,8 +2143,8 @@ namespace nlsat {
     }
 
 };
-
 #ifdef Z3DEBUG
+#include <iostream>
 void pp(nlsat::explain::imp & ex, unsigned num, nlsat::literal const * ls) {
     ex.display(std::cout, num, ls);
 }

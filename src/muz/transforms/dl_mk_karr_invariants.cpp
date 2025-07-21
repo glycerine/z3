@@ -58,14 +58,6 @@ namespace datalog {
             m_inner_ctx.updt_params(params);
     }
 
-    mk_karr_invariants::~mk_karr_invariants() { }
-
-    matrix& matrix::operator=(matrix const& other) {
-        reset();
-        append(other);
-        return *this;
-    }
-
     void matrix::display_row(
         std::ostream& out, vector<rational> const& row, rational const& b, bool is_eq) {
         for (unsigned j = 0; j < row.size(); ++j) {
@@ -111,14 +103,14 @@ namespace datalog {
         
         add_invariant_model_converter(ast_manager& m): m(m), a(m), m_funcs(m), m_invs(m) {}
 
-        ~add_invariant_model_converter() override { }
-
         void add(func_decl* p, expr* inv) {
             if (!m.is_true(inv)) {
                 m_funcs.push_back(p);
                 m_invs.push_back(inv);
             }
         }
+
+        void get_units(obj_map<expr, bool>& units) override {}
 
         void operator()(model_ref & mr) override {
             for (unsigned i = 0; i < m_funcs.size(); ++i) {
@@ -150,13 +142,17 @@ namespace datalog {
             return mc;
         }
 
+        void display(std::ostream& out) override { 
+            out << "(add-invariant-model-converter)\n"; 
+        }
+
     private:
         void mk_body(matrix const& M, expr_ref& body) {
             expr_ref_vector conj(m);
             for (unsigned i = 0; i < M.size(); ++i) {
                 mk_body(M.A[i], M.b[i], M.eq[i], conj);
             }
-            bool_rewriter(m).mk_and(conj.size(), conj.c_ptr(), body);
+            bool_rewriter(m).mk_and(conj.size(), conj.data(), body);
         }
 
         void mk_body(vector<rational> const& row, rational const& b, bool is_eq, expr_ref_vector& conj) {
@@ -179,7 +175,7 @@ namespace datalog {
             if (!b.is_zero()) {
                 sum.push_back(a.mk_numeral(b, true));
             }
-            lhs = a.mk_add(sum.size(), sum.c_ptr());
+            lhs = a.mk_add(sum.size(), sum.data());
             if (is_eq) {
                 conj.push_back(m.mk_eq(lhs, zero));
             }
@@ -204,11 +200,11 @@ namespace datalog {
         mk_backwards bwd(m_ctx);
 
         scoped_ptr<rule_set> src_loop = lc(source);
-        TRACE("dl", src_loop->display(tout << "source loop\n"););
+        TRACE(dl, src_loop->display(tout << "source loop\n"););
 
         get_invariants(*src_loop);
 
-        if (m.canceled()) {
+        if (!m.inc()) {
             return nullptr;
         }
 
@@ -218,7 +214,7 @@ namespace datalog {
         scoped_ptr<rule_set> src_annot = update_rules(*src_loop);
         rule_set* rules = lc.revert(*src_annot);
         rules->inherit_predicates(source);
-        TRACE("dl", rules->display(tout););
+        TRACE(dl, rules->display(tout););
         m_pinned.reset();
         m_fun2inv.reset();
         return rules;
@@ -240,7 +236,7 @@ namespace datalog {
         for (; dit != dend; ++dit) {
             heads.push_back(dit->m_key);
         }
-        m_inner_ctx.rel_query(heads.size(), heads.c_ptr());
+        m_inner_ctx.rel_query(heads.size(), heads.data());
 
         // retrieve invariants.
         dit = src.begin_grouped_rules();
@@ -306,7 +302,7 @@ namespace datalog {
         }
         rule* new_rule = &r;
         if (tail.size() != tsz) {
-            new_rule = rm.mk(r.get_head(), tail.size(), tail.c_ptr(), nullptr, r.name());
+            new_rule = rm.mk(r.get_head(), tail.size(), tail.data(), nullptr, r.name());
         }
         rules.add_rule(new_rule);
         rm.mk_rule_rewrite_proof(r, *new_rule); // should be weakening rule.        

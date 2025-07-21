@@ -16,8 +16,7 @@ Author:
 Revision History:
 
 --*/
-#ifndef MPFX_H_
-#define MPFX_H_
+#pragma once
 
 #include "util/id_gen.h"
 #include "util/util.h"
@@ -39,21 +38,26 @@ public:
         m_sig_idx(0) {
     }
     
-    void swap(mpfx & other) { 
+    void swap(mpfx & other) noexcept {
         unsigned sign    = m_sign;    m_sign    = other.m_sign;    other.m_sign = sign;
         unsigned sig_idx = m_sig_idx; m_sig_idx = other.m_sig_idx; other.m_sig_idx = sig_idx;
     }
 };
 
-inline void swap(mpfx & m1, mpfx & m2) { m1.swap(m2); }
+inline void swap(mpfx & m1, mpfx & m2) noexcept { m1.swap(m2); }
 
 class mpz;
 class mpq;
 template<bool SYNCH> class mpz_manager;
 template<bool SYNCH> class mpq_manager;
+#ifndef SINGLE_THREAD
 typedef mpz_manager<true>  synch_mpz_manager;
-typedef mpz_manager<false> unsynch_mpz_manager;
 typedef mpq_manager<true>  synch_mpq_manager;
+#else
+typedef mpz_manager<false>  synch_mpz_manager;
+typedef mpq_manager<false>  synch_mpq_manager;
+#endif
+typedef mpz_manager<false> unsynch_mpz_manager;
 typedef mpq_manager<false> unsynch_mpq_manager;
 
 class mpfx_manager {
@@ -77,16 +81,16 @@ class mpfx_manager {
     unsigned          m_int_part_sz;
     unsigned          m_frac_part_sz;
     unsigned          m_total_sz;       //!< == m_int_part_sz + m_frac_part_sz
-    unsigned_vector   m_words;          //!< Array containing all words
+    mutable unsigned_vector   m_words;          //!< Array containing all words
     unsigned          m_capacity;       //!< Number of mpfx numerals that can be stored in m_words.
     bool              m_to_plus_inf;    //!< If True, then round to plus infinity, otherwise to minus infinity
     id_gen            m_id_gen;
-    unsigned_vector   m_buffer0, m_buffer1, m_buffer2;
+    mutable unsigned_vector   m_buffer0, m_buffer1, m_buffer2;
     unsigned_vector   m_tmp_digits;
     mpfx              m_one;
     mpn_manager       m_mpn_manager;
 
-    unsigned * words(mpfx const & n) const { return m_words.c_ptr() + (n.m_sig_idx * m_total_sz); }
+    unsigned * words(mpfx const & n) const { return m_words.data() + (n.m_sig_idx * m_total_sz); }
     unsigned sz(unsigned * ws) const;
 
     void ensure_capacity(unsigned sig_idx) {
@@ -125,15 +129,15 @@ public:
     static bool field() { return true; }
 
     class exception : public z3_exception {
-        char const * msg() const override { return "multi-precision fixed point (mpfx) exception"; }
+        char const * what() const noexcept override { return "multi-precision fixed point (mpfx) exception"; }
     };
     
     class overflow_exception : public exception {
-        char const * msg() const override { return "multi-precision fixed point (mpfx) overflow"; }
+        char const * what() const noexcept override { return "multi-precision fixed point (mpfx) overflow"; }
     };
     
     class div0_exception : public exception {
-        char const * msg() const override { return "multi-precision fixed point (mpfx) division by zero"; }
+        char const * what() const noexcept override { return "multi-precision fixed point (mpfx) division by zero"; }
     };
 
     mpfx_manager(unsigned int_sz = 2, unsigned frac_sz = 1, unsigned initial_capacity = 1024);
@@ -224,7 +228,7 @@ public:
     */
     static void abs(mpfx & a) { a.m_sign = 0; }
 
-    static void swap(mpfx & a, mpfx & b) { a.swap(b); }
+    static void swap(mpfx & a, mpfx & b) noexcept { a.swap(b); }
 
     /**
        \brief c <- a + b
@@ -312,9 +316,11 @@ public:
     void set(mpfx & n, int64_t num, uint64_t den);
     void set(mpfx & n, mpfx const & v);
     void set(mpfx & n, unsynch_mpz_manager & m, mpz const & v);
-    void set(mpfx & n, synch_mpz_manager & m, mpz const & v); 
     void set(mpfx & n, unsynch_mpq_manager & m, mpq const & v);
+#ifndef SINGLE_THREAD
+    void set(mpfx & n, synch_mpz_manager & m, mpz const & v);
     void set(mpfx & n, synch_mpq_manager & m, mpq const & v);
+#endif
 
     /** 
         \brief Set n to the smallest representable numeral greater than zero.
@@ -359,22 +365,26 @@ public:
     */
     void to_mpz(mpfx const & n, unsynch_mpz_manager & m, mpz & t);
 
+#ifndef SINGLE_THREAD
     /**
        \brief Convert n into a mpz numeral.
        
        \pre is_int(n)
     */
     void to_mpz(mpfx const & n, synch_mpz_manager & m, mpz & t);
+#endif
 
     /**
        \brief Convert n into a mpq numeral.
     */
     void to_mpq(mpfx const & n, unsynch_mpq_manager & m, mpq & t);
 
+#ifndef SINGLE_THREAD
     /**
        \brief Convert n into a mpq numeral.
     */
     void to_mpq(mpfx const & n, synch_mpq_manager & m, mpq & t);
+#endif
 
     /**
        \brief Return the biggest k s.t. 2^k <= a.
@@ -398,4 +408,3 @@ public:
 typedef _scoped_numeral<mpfx_manager> scoped_mpfx;
 typedef _scoped_numeral_vector<mpfx_manager> scoped_mpfx_vector;
 
-#endif

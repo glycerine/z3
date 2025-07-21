@@ -41,7 +41,7 @@ Revision History:
 #include "ast/rewriter/expr_replacer.h"
 #include "ast/rewriter/bool_rewriter.h"
 #include "ast/rewriter/expr_safe_replace.h"
-#include "tactic/filter_model_converter.h"
+#include "ast/converters/generic_model_converter.h"
 #include "ast/scoped_proof.h"
 #include "ast/datatype_decl_plugin.h"
 #include "ast/ast_util.h"
@@ -57,7 +57,8 @@ namespace datalog {
           m_hnf(m),
           m_qe(m, params_ref(), false),
           m_rwr(m),
-          m_ufproc(m) {}
+          m_ufproc(m),
+          m_fd_proc(m) {}
 
     void rule_manager::inc_ref(rule * r) {
         if (r) {
@@ -152,7 +153,7 @@ namespace datalog {
         mk_rule_core(fml1, pr, rules, name);
     }
 
-    void rule_manager::mk_negations(app_ref_vector& body, svector<bool>& is_negated) {
+    void rule_manager::mk_negations(app_ref_vector& body, bool_vector& is_negated) {
         for (unsigned i = 0; i < body.size(); ++i) {
             expr* e = body[i].get(), *e1;
             if (m.is_not(e, e1) && m_ctx.is_predicate(e1)) {
@@ -177,7 +178,7 @@ namespace datalog {
             m_ctx.register_predicate(m_hnf.get_fresh_predicates()[i], false);
         }
         for (unsigned i = 0; i < fmls.size(); ++i) {
-            mk_horn_rule(fmls[i].get(), prs[i].get(), rules, name);
+            mk_horn_rule(fmls.get(i), prs.get(i), rules, name);
         }
     }
 
@@ -187,19 +188,17 @@ namespace datalog {
         m_neg.reset();
         unsigned index = extract_horn(fml, m_body, m_head);
         hoist_compound_predicates(index, m_head, m_body);
-        TRACE("dl_rule",
+        TRACE(dl_rule,
               tout << mk_pp(m_head, m) << " :- ";
-              for (unsigned i = 0; i < m_body.size(); ++i) {
-                  tout << mk_pp(m_body[i].get(), m) << " ";
-              }
+              for (expr* b : m_body) 
+                  tout << mk_pp(b, m) << " ";              
               tout << "\n";);
 
-
         mk_negations(m_body, m_neg);
-        check_valid_rule(m_head, m_body.size(), m_body.c_ptr());
+        check_valid_rule(m_head, m_body.size(), m_body.data());
 
         rule_ref r(*this);
-        r = mk(m_head.get(), m_body.size(), m_body.c_ptr(), m_neg.c_ptr(), name);
+        r = mk(m_head.get(), m_body.size(), m_body.data(), m_neg.data(), name);
 
         expr_ref fml1(m);
         if (p) {
@@ -240,9 +239,8 @@ namespace datalog {
             m_args.reset();
             head = ensure_app(e2);
             flatten_and(e1, m_args);
-            for (unsigned i = 0; i < m_args.size(); ++i) {
-                body.push_back(ensure_app(m_args[i].get()));
-            }
+            for (expr* a : m_args)
+                body.push_back(ensure_app(a));            
         }
         else {
             head = ensure_app(fml);
@@ -254,7 +252,7 @@ namespace datalog {
         unsigned sz = body.size();
         hoist_compound(index, head, body);
         for (unsigned i = 0; i < sz; ++i) {
-            app_ref b(body[i].get(), m);
+            app_ref b(body.get(i), m);
             hoist_compound(index, b, body);
             body[i] = b;
         }
@@ -262,7 +260,7 @@ namespace datalog {
 
 
     func_decl* rule_manager::mk_query(expr* query, rule_set& rules) {
-        TRACE("dl", tout << mk_pp(query, m) << "\n";);
+        TRACE(dl, tout << mk_pp(query, m) << "\n";);
 
         ptr_vector<sort> vars;
         svector<symbol> names;
@@ -277,7 +275,7 @@ namespace datalog {
         qh.pull_quantifier(false, q, nullptr, &names);
         // retrieve free variables.
         m_free_vars(q);
-        vars.append(m_free_vars.size(), m_free_vars.c_ptr());
+        vars.append(m_free_vars.size(), m_free_vars.data());
         if (vars.contains(static_cast<sort*>(nullptr))) {
             var_subst sub(m, false);
             expr_ref_vector args(m);
@@ -292,10 +290,10 @@ namespace datalog {
                     args.push_back(m.mk_var(0, m.mk_bool_sort()));
                 }
             }
-            sub(q, args.size(), args.c_ptr(), q);
+            q = sub(q, args.size(), args.data());
             vars.reset();
             m_free_vars(q);
-            vars.append(m_free_vars.size(), m_free_vars.c_ptr());
+            vars.append(m_free_vars.size(), m_free_vars.data());
         }
         SASSERT(!vars.contains(static_cast<sort*>(0)) && "Unused variables have been eliminated");
 
@@ -321,13 +319,13 @@ namespace datalog {
         }
         vars.reverse();
         names.reverse();
-        func_decl* qpred = m_ctx.mk_fresh_head_predicate(symbol("query"), symbol(), vars.size(), vars.c_ptr(), body_pred);
+        func_decl* qpred = m_ctx.mk_fresh_head_predicate(symbol("query"), symbol(), vars.size(), vars.data(), body_pred);
         m_ctx.register_predicate(qpred, false);
         rules.set_output_predicate(qpred);
 
         if (m_ctx.get_model_converter()) {
-            filter_model_converter* mc = alloc(filter_model_converter, m);
-            mc->insert(qpred);
+            generic_model_converter* mc = alloc(generic_model_converter, m, "dl_rule");
+            mc->hide(qpred);
             m_ctx.add_model_converter(mc);
         }
 
@@ -335,13 +333,13 @@ namespace datalog {
         for (unsigned i = 0; i < vars.size(); i++) {
             qhead_args.push_back(m.mk_var(vars.size()-i-1, vars[i]));
         }
-        app_ref qhead(m.mk_app(qpred, qhead_args.c_ptr()), m);
+        app_ref qhead(m.mk_app(qpred, qhead_args.data()), m);
         app_ref impl(m.mk_implies(q, qhead), m);
         expr_ref rule_expr(impl.get(), m);
         if (!vars.empty()) {
-            rule_expr = m.mk_forall(vars.size(), vars.c_ptr(), names.c_ptr(), impl);
+            rule_expr = m.mk_forall(vars.size(), vars.data(), names.data(), impl);
         }
-        TRACE("dl", tout << rule_expr << "\n";);
+        TRACE(dl, tout << rule_expr << "\n";);
 
         scoped_proof_mode _sc(m, m_ctx.generate_proof_trace()?PGM_ENABLED:PGM_DISABLED);
         proof_ref pr(m);
@@ -395,13 +393,13 @@ namespace datalog {
                 m_args.push_back(e);
             }
             else {
-                var* v = m.mk_var(num_bound++, m.get_sort(b));
+                var* v = m.mk_var(num_bound++, b->get_sort());
                 m_args.push_back(v);
                 body.push_back(m.mk_eq(v, b));
             }
         }
-        fml = m.mk_app(fml->get_decl(), m_args.size(), m_args.c_ptr());
-        TRACE("dl_rule", tout << mk_pp(fml.get(), m) << "\n";);
+        fml = m.mk_app(fml->get_decl(), m_args.size(), m_args.data());
+        TRACE(dl_rule, tout << mk_pp(fml.get(), m) << "\n";);
     }
 
     class contains_predicate_proc {
@@ -421,7 +419,7 @@ namespace datalog {
         try {
             quick_for_each_expr(proc, fml);
         }
-        catch (contains_predicate_proc::found) {
+        catch (const contains_predicate_proc::found &) {
             return true;
         }
         return false;
@@ -438,11 +436,7 @@ namespace datalog {
                 e = e2;
             }
         }
-        if (is_quantifier(e)) {
-            q = to_quantifier(e);
-            return q->is_forall();
-        }
-        return false;
+        return ::is_forall(e);
     }
 
 
@@ -494,12 +488,12 @@ namespace datalog {
             }
             app * tail_entry = TAG(app *, curr, is_neg);
             if (m_ctx.is_predicate(curr)) {
-                *uninterp_tail=tail_entry;
+                *uninterp_tail = tail_entry;
                 uninterp_tail++;
             }
             else {
                 interp_tail--;
-                *interp_tail=tail_entry;
+                *interp_tail = tail_entry;
             }
             m.inc_ref(curr);
         }
@@ -570,9 +564,10 @@ namespace datalog {
         switch (body.size()) {
         case 0:  break;
         case 1:  fml = m.mk_implies(body[0].get(), fml); break;
-        default: fml = m.mk_implies(m.mk_and(body.size(), body.c_ptr()), fml); break;
+        default: fml = m.mk_implies(m.mk_and(body.size(), body.data()), fml); break;
         }
 
+        m_free_vars.reset();        
         m_free_vars(fml);
         if (m_free_vars.empty()) {
             return;
@@ -589,14 +584,14 @@ namespace datalog {
                 std::stringstream _name;
                 _name << c;
                 if (j > 0) _name << j;
-                symbol name(_name.str().c_str());
+                symbol name(_name.str());
                 if (!us.contains(name)) {
                     names.push_back(name);
                     ++i;
                 }
             }
         }
-        fml = m.mk_forall(m_free_vars.size(), m_free_vars.c_ptr(), names.c_ptr(), fml);
+        fml = m.mk_forall(m_free_vars.size(), m_free_vars.data(), names.data(), fml);
     }
 
     std::ostream& rule_manager::display_smt2(rule const& r, std::ostream & out) {
@@ -631,7 +626,7 @@ namespace datalog {
         }
         if (change) {
             app_ref_vector tail(m);
-            svector<bool> tail_neg;
+            bool_vector tail_neg;
             for (unsigned i = 0; i < ut_len; ++i) {
                 tail.push_back(r->get_tail(i));
                 tail_neg.push_back(r->is_neg_tail(i));
@@ -640,8 +635,8 @@ namespace datalog {
                 tail.push_back(ensure_app(conjs[i].get()));
             }
             tail_neg.resize(tail.size(), false);
-            r = mk(r->get_head(), tail.size(), tail.c_ptr(), tail_neg.c_ptr(), r->name());
-            TRACE("dl", r->display(m_ctx, tout << "reduced rule\n"););
+            r = mk(r->get_head(), tail.size(), tail.data(), tail_neg.data(), r->name());
+            TRACE(dl, r->display(m_ctx, tout << "reduced rule\n"););
         }
     }
 
@@ -663,7 +658,7 @@ namespace datalog {
 
         var_counter vctr;
         app_ref_vector tail(m);
-        svector<bool> tail_neg;
+        bool_vector tail_neg;
         app_ref head(r->get_head(), m);
 
         vctr.count_vars(head);
@@ -705,7 +700,7 @@ namespace datalog {
             return;
         }
         expr_ref unbound_tail(m);
-        bool_rewriter(m).mk_and(tails_with_unbound.size(), tails_with_unbound.c_ptr(), unbound_tail);
+        bool_rewriter(m).mk_and(tails_with_unbound.size(), tails_with_unbound.data(), unbound_tail);
 
         unsigned q_var_cnt = unbound_vars.num_elems();
 
@@ -745,12 +740,12 @@ namespace datalog {
         expr_ref unbound_tail_pre_quant(m), fixed_tail(m), quant_tail(m);
 
         var_subst vs(m, false);
-        vs(unbound_tail, subst.size(), subst.c_ptr(), unbound_tail_pre_quant);
+        unbound_tail_pre_quant = vs(unbound_tail, subst.size(), subst.data());
 
-        quant_tail = m.mk_exists(q_var_cnt, qsorts.c_ptr(), qnames.c_ptr(), unbound_tail_pre_quant);
+        quant_tail = m.mk_exists(q_var_cnt, qsorts.data(), qnames.data(), unbound_tail_pre_quant);
 
         if (try_quantifier_elimination) {
-            TRACE("dl_rule_unbound_fix_pre_qe",
+            TRACE(dl_rule_unbound_fix_pre_qe,
                 tout<<"rule: ";
                 r->display(m_ctx, tout);
                 tout<<"tail with unbound vars: "<<mk_pp(unbound_tail, m)<<"\n";
@@ -765,7 +760,7 @@ namespace datalog {
             fixed_tail = quant_tail;
         }
 
-        TRACE("dl_rule_unbound_fix",
+        TRACE(dl_rule_unbound_fix,
             tout<<"rule: ";
             r->display(m_ctx, tout);
             tout<<"tail with unbound vars: "<<mk_pp(unbound_tail, m)<<"\n";
@@ -783,9 +778,9 @@ namespace datalog {
             tail_neg.push_back(false);
         }
 
-        SASSERT(tail.size()==tail_neg.size());
+        SASSERT(tail.size() == tail_neg.size());
         rule_ref old_r = r;
-        r = mk(head, tail.size(), tail.c_ptr(), tail_neg.c_ptr(), old_r->name());
+        r = mk(head, tail.size(), tail.data(), tail_neg.data(), old_r->name());
         r->set_accounting_parent_object(m_ctx, old_r);
     }
 
@@ -814,16 +809,16 @@ namespace datalog {
         expr_ref tmp(m);
         app_ref  new_head(m);
         app_ref_vector new_tail(m);
-        svector<bool> tail_neg;
+        bool_vector tail_neg;
         var_subst vs(m, false);
-        vs(r->get_head(), sz, es, tmp);
+        tmp = vs(r->get_head(), sz, es);
         new_head = to_app(tmp);
         for (unsigned i = 0; i < r->get_tail_size(); ++i) {
-            vs(r->get_tail(i), sz, es, tmp);
+            tmp = vs(r->get_tail(i), sz, es);
             new_tail.push_back(to_app(tmp));
             tail_neg.push_back(r->is_neg_tail(i));
         }
-        r = mk(new_head.get(), new_tail.size(), new_tail.c_ptr(), tail_neg.c_ptr(), r->name(), false);
+        r = mk(new_head.get(), new_tail.size(), new_tail.data(), tail_neg.data(), r->name(), false);
 
         // keep old variable indices around so we can compose with substitutions.
         // r->norm_vars(*this);
@@ -915,7 +910,7 @@ namespace datalog {
     // Quantifiers may appear only in the interpreted tail, it is therefore
     // sufficient only to check the interpreted tail.
     //
-    void rule_manager::has_quantifiers(rule const& r, bool& existential, bool& universal) const {
+    void rule_manager::has_quantifiers(rule const& r, bool& existential, bool& universal, bool& lam) const {
         unsigned sz = r.get_tail_size();
         m_qproc.reset();
         m_visited.reset();
@@ -924,16 +919,35 @@ namespace datalog {
         }
         existential = m_qproc.m_exist;
         universal = m_qproc.m_univ;
+        lam = m_qproc.m_lambda;
     }
 
     bool rule_manager::has_quantifiers(rule const& r) const {
-        bool exist, univ;
-        has_quantifiers(r, exist, univ);
-        return exist || univ;
+        bool exist, univ, lam;
+        has_quantifiers(r, exist, univ, lam);
+        return exist || univ || lam;
+    }
+
+    bool rule_manager::is_finite_domain(rule const& r) const {
+        m_visited.reset();
+        m_fd_proc.reset();
+        for (unsigned i = r.get_uninterpreted_tail_size(); i < r.get_tail_size(); ++i) {
+            for_each_expr_core<fd_finder_proc,expr_sparse_mark, true, false>(m_fd_proc, m_visited, r.get_tail(i));
+        }        
+        for (unsigned i = 0; i < r.get_uninterpreted_tail_size(); ++i) {
+            for (expr* arg : *r.get_tail(i)) {
+                for_each_expr_core<fd_finder_proc,expr_sparse_mark, true, false>(m_fd_proc, m_visited, arg);
+            }
+        }
+        for (expr* arg : *r.get_head()) {
+            for_each_expr_core<fd_finder_proc,expr_sparse_mark, true, false>(m_fd_proc, m_visited, arg);
+        }
+        return m_fd_proc.is_fd();
     }
 
     bool rule::has_negation() const {
-        for (unsigned i = 0; i < get_uninterpreted_tail_size(); ++i) {
+        unsigned sz = get_uninterpreted_tail_size();
+        for (unsigned i = 0; i < sz; ++i) {
             if (is_neg_tail(i)) {
                 return true;
             }
@@ -984,47 +998,46 @@ namespace datalog {
 
         var_subst vs(m, false);
 
-        expr_ref new_head_e(m);
-        vs(m_head, subst_vals.size(), subst_vals.c_ptr(), new_head_e);
-
-        m.inc_ref(new_head_e);
+        app_ref new_head_a = rm.ensure_app(vs(m_head, subst_vals.size(), subst_vals.data()));
+        m.inc_ref(new_head_a);
         m.dec_ref(m_head);
-        m_head = to_app(new_head_e);
+        m_head = new_head_a;
 
         for (unsigned i = 0; i < m_tail_size; i++) {
             app * old_tail = get_tail(i);
-            expr_ref new_tail_e(m);
-            vs(old_tail, subst_vals.size(), subst_vals.c_ptr(), new_tail_e);
+            app_ref new_tail_a = rm.ensure_app(vs(old_tail, subst_vals.size(), subst_vals.data()));
             bool  sign     = is_neg_tail(i);
-            m.inc_ref(new_tail_e);
+            m.inc_ref(new_tail_a);
             m.dec_ref(old_tail);
-            m_tail[i] = TAG(app *, to_app(new_tail_e), sign);
+            m_tail[i] = TAG(app *, new_tail_a.get(), sign);
         }
     }
 
-    void rule::display(context & ctx, std::ostream & out) const {
+    void rule::display(context & ctx, std::ostream & out, bool compact) const {
         ast_manager & m = ctx.get_manager();
-        out << m_name.str () << ":\n";
-        //out << mk_pp(m_head, m);
+        if (!compact)
+            out << m_name.str () << ":\n";
         output_predicate(ctx, m_head, out);
         if (m_tail_size == 0) {
-            out << ".\n";
+            out << ".";
+            if (!compact)
+                out << "\n";
             return;
         }
         out << " :- ";
         for (unsigned i = 0; i < m_tail_size; i++) {
             if (i > 0)
                 out << ",";
-            out << "\n ";
+            if (!compact)
+                out << "\n";
+            out << " ";
             if (is_neg_tail(i))
                 out << "not ";
             app * t = get_tail(i);
-            if (ctx.is_predicate(t)) {
+            if (ctx.is_predicate(t)) 
                 output_predicate(ctx, t, out);
-            }
-            else {
+            else 
                 out << mk_pp(t, m);
-            }
         }
         out << '.';
         if (ctx.output_profile()) {
@@ -1032,10 +1045,10 @@ namespace datalog {
             output_profile(out);
             out << '}';
         }
-        out << '\n';
-        if (m_proof) {
+        if (!compact)
+            out << '\n';
+        if (m_proof) 
             out << mk_pp(m_proof, m) << '\n';
-        }
     }
 
 

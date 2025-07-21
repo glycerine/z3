@@ -23,6 +23,7 @@ Revision History:
 #define check_bool(B1,B2) if (B1 != B2) return !B1 && B2
 #define check_ptr(P1,P2) if (!P1 && P2) return true; if (P1 && !P2) return false
 #define check_ast(T1,T2) if (T1 != T2) { n1 = T1; n2 = T2; goto start; }
+#define check_zstring(S1, S2) if (S1 != S2) return S1 < S2
 
 #define check_parameter(p1, p2) {                               \
     check_value(p1.get_kind(), p2.get_kind());                  \
@@ -45,6 +46,9 @@ Revision History:
     case parameter::PARAM_EXTERNAL:                             \
         check_value(p1.get_ext_id(), p2.get_ext_id());          \
         break;                                                  \
+    case parameter::PARAM_ZSTRING:                              \
+        check_zstring(p1.get_zstring(), p2.get_zstring());      \
+        break;                                                  \
     default:                                                    \
         UNREACHABLE();                                          \
         break;                                                  \
@@ -64,8 +68,8 @@ bool lt(ast * n1, ast * n2) {
         num = to_sort(n1)->get_num_parameters();
         SASSERT(num > 0);
         for (unsigned i = 0; i < num; i++) {
-            parameter p1 = to_sort(n1)->get_parameter(i);
-            parameter p2 = to_sort(n2)->get_parameter(i);
+            const parameter &p1 = to_sort(n1)->get_parameter(i);
+            const parameter &p2 = to_sort(n2)->get_parameter(i);
             check_parameter(p1, p2);
         }
         UNREACHABLE();
@@ -76,8 +80,8 @@ bool lt(ast * n1, ast * n2) {
         check_value(to_func_decl(n1)->get_num_parameters(), to_func_decl(n2)->get_num_parameters());
         num = to_func_decl(n1)->get_num_parameters();
         for (unsigned i = 0; i < num; i++) {
-            parameter p1 = to_func_decl(n1)->get_parameter(i);
-            parameter p2 = to_func_decl(n2)->get_parameter(i);
+            const parameter &p1 = to_func_decl(n1)->get_parameter(i);
+            const parameter &p2 = to_func_decl(n2)->get_parameter(i);
             check_parameter(p1, p2);
         }
         num = to_func_decl(n1)->get_arity();
@@ -102,7 +106,7 @@ bool lt(ast * n1, ast * n2) {
         UNREACHABLE();
         return false;
     case AST_QUANTIFIER:
-        check_bool(to_quantifier(n1)->is_forall(), to_quantifier(n2)->is_forall());
+        check_value(to_quantifier(n1)->get_kind(), to_quantifier(n2)->get_kind());
         check_value(to_quantifier(n1)->get_num_decls(), to_quantifier(n2)->get_num_decls());
         check_value(to_quantifier(n1)->get_num_patterns(), to_quantifier(n2)->get_num_patterns());
         check_value(to_quantifier(n1)->get_num_no_patterns(), to_quantifier(n2)->get_num_no_patterns());

@@ -17,21 +17,22 @@ Notes:
 
 --*/
 #include "tactic/tactical.h"
-#include "tactic/core/simplify_tactic.h"
-#include "tactic/bv/bit_blaster_tactic.h"
-#include "sat/tactic/sat_tactic.h"
 #include "tactic/fpa/fpa2bv_tactic.h"
-#include "smt/tactic/smt_tactic.h"
+#include "tactic/core/simplify_tactic.h"
 #include "tactic/core/propagate_values_tactic.h"
-#include "ackermannization/ackermannize_bv_tactic.h"
 #include "tactic/arith/probe_arith.h"
+#include "tactic/bv/bit_blaster_tactic.h"
 #include "tactic/smtlogics/qfnra_tactic.h"
+#include "sat/tactic/sat_tactic.h"
+#include "sat/sat_solver/inc_sat_solver.h"
+#include "tactic/smtlogics/smt_tactic.h"
+#include "ackermannization/ackermannize_bv_tactic.h"
 
 #include "tactic/fpa/qffp_tactic.h"
 
 
 struct is_non_fp_qfnra_predicate {
-    struct found {};
+    struct found : public std::exception {};
     ast_manager & m;
     bv_util       bu;
     fpa_util      fu;
@@ -47,7 +48,7 @@ struct is_non_fp_qfnra_predicate {
         if (fid != null_family_id && fid != fu.get_family_id())
             throw found();
 
-        sort * s = get_sort(n);
+        sort * s = n->get_sort();
         if (fid == fu.get_family_id()) {
             if (!fu.is_float(s) && !fu.is_rm(s) &&
                 to_app(n)->get_decl_kind() != OP_FPA_TO_REAL)
@@ -69,7 +70,6 @@ public:
     result operator()(goal const & g) override {
         return !test<is_non_fp_qfnra_predicate>(g);
     }
-    ~is_fp_qfnra_probe() override {}
 };
 
 probe * mk_is_fp_qfnra_probe() {
@@ -94,11 +94,11 @@ tactic * mk_qffp_tactic(ast_manager & m, params_ref const & p) {
                            using_params(mk_simplify_tactic(m, p), simp_p),
                            cond(mk_is_propositional_probe(),
                                 cond(mk_produce_proofs_probe(),
-                                     mk_smt_tactic(p), // `sat' does not support proofs.
-                                     mk_sat_tactic(m, p)),
+                                     mk_smt_tactic(m, p), // `sat' does not support proofs.
+                                     mk_psat_tactic(m, p)),
                                 cond(mk_is_fp_qfnra_probe(),
                                      mk_qfnra_tactic(m, p),
-                                     mk_smt_tactic(p))));
+                                     mk_smt_tactic(m, p))));
 
     st->updt_params(p);
     return st;
@@ -122,7 +122,7 @@ struct is_non_qffp_predicate {
     void operator()(quantifier *) { throw found(); }
 
     void operator()(app * n) {
-        sort * s = get_sort(n);
+        sort * s = n->get_sort();
         if (!m.is_bool(s) && !fu.is_float(s) && !fu.is_rm(s) && !bu.is_bv_sort(s) && !au.is_real(s))
             throw found();
         family_id fid = n->get_family_id();
@@ -144,8 +144,6 @@ public:
     result operator()(goal const & g) override {
         return !test<is_non_qffp_predicate>(g);
     }
-
-    ~is_qffp_probe() override {}
 };
 
 probe * mk_is_qffp_probe() {

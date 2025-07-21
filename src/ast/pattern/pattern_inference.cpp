@@ -31,7 +31,7 @@ Revision History:
 void smaller_pattern::save(expr * p1, expr * p2) {
     expr_pair e(p1, p2);
     if (!m_cache.contains(e)) {
-        TRACE("smaller_pattern_proc", tout << "saving: " << p1->get_id() << " " << p2->get_id() << "\n";);
+        TRACE(smaller_pattern_proc, tout << "saving: " << p1->get_id() << " " << p2->get_id() << "\n";);
         m_cache.insert(e);
         m_todo.push_back(e);
     }
@@ -101,14 +101,15 @@ static void dump_app_vector(std::ostream & out, ptr_vector<app> const & v, ast_m
 #include "ast/pattern/database.h"
 
 
-pattern_inference_cfg::pattern_inference_cfg(ast_manager & m, pattern_inference_params & params):
+pattern_inference_cfg::pattern_inference_cfg(ast_manager & m, pattern_inference_params const & params):
     m(m),
     m_params(params),
     m_bfid(m.get_basic_family_id()),
     m_afid(m.mk_family_id("arith")),
-    m_le(m),
+    m_le(),
     m_nested_arith_only(true),
     m_block_loop_patterns(params.m_pi_block_loop_patterns),
+    m_decompose_patterns(params.m_pi_decompose_patterns),
     m_candidates(m),
     m_pattern_weight_lt(m_candidates_info),
     m_collect(m, *this),
@@ -128,8 +129,8 @@ void pattern_inference_cfg::collect::operator()(expr * n, unsigned num_bindings)
         entry & e      = m_todo.back();
         n              = e.m_node;
         unsigned delta = e.m_delta;
-        TRACE("collect", tout << "processing: " << n->get_id() << " " << delta << " kind: " << n->get_kind() << "\n";);
-        TRACE("collect_info", tout << mk_pp(n, m) << "\n";);
+        TRACE(collect, tout << "processing: " << n->get_id() << " " << delta << " kind: " << n->get_kind() << "\n";);
+        TRACE(collect_info, tout << mk_pp(n, m) << "\n";);
         if (visit_children(n, delta)) {
             m_todo.pop_back();
             save_candidate(n, delta);
@@ -232,7 +233,7 @@ void pattern_inference_cfg::collect::save_candidate(expr * n, unsigned delta) {
 
         app * new_node = nullptr;
         if (changed)
-            new_node = m.mk_app(decl, buffer.size(), buffer.c_ptr());
+            new_node = m.mk_app(decl, buffer.size(), buffer.data());
         else
             new_node = to_app(n);
         save(n, delta, alloc(info, m, new_node, free_vars, size));
@@ -248,7 +249,7 @@ void pattern_inference_cfg::collect::save_candidate(expr * n, unsigned delta) {
         decl_kind k   = c->get_decl_kind();
         if (!free_vars.empty() &&            
             (fid != m_afid || (fid == m_afid && !m_owner.m_nested_arith_only && (k == OP_DIV || k == OP_IDIV || k == OP_MOD || k == OP_REM || k == OP_MUL)))) {
-            TRACE("pattern_inference", tout << "potential candidate: \n" << mk_pp(new_node, m) << "\n";);
+            TRACE(pattern_inference, tout << "potential candidate: \n" << mk_pp(new_node, m) << "\n";);
             m_owner.add_candidate(new_node, free_vars, size);
         }
         return;
@@ -351,7 +352,7 @@ bool pattern_inference_cfg::contains_subpattern::operator()(expr * n) {
                     uint_set const & s2 = e->get_data().m_value.m_free_vars;
                     SASSERT(s2.subset_of(s1));
                     if (s1 == s2) {
-                        TRACE("pattern_inference", tout << mk_pp(n, m_owner.m) << "\nis bigger than\n" << mk_pp(to_app(curr), m_owner.m) << "\n";);
+                        TRACE(pattern_inference, tout << mk_pp(n, m_owner.m) << "\nis bigger than\n" << mk_pp(to_app(curr), m_owner.m) << "\n";);
                         return true;
                     }
                 }
@@ -405,6 +406,47 @@ bool pattern_inference_cfg::pattern_weight_lt::operator()(expr * n1, expr * n2) 
     return num_free_vars1 > num_free_vars2 || (num_free_vars1 == num_free_vars2 && i1.m_size < i2.m_size);
 }
 
+
+app* pattern_inference_cfg::mk_pattern(app* candidate) {
+    if (!m_decompose_patterns)
+      return m.mk_pattern(candidate);
+
+    auto has_var_arg = [&](expr* e) {
+        if (!is_app(e))
+            return false;
+        for (expr* arg : *to_app(e))
+            if (is_var(arg))
+                return true;
+        return false;
+    };
+    if (has_var_arg(candidate))
+        return m.mk_pattern(candidate);
+    m_args.reset();
+    for (expr* arg : *candidate) {
+        if (!is_app(arg))
+            return m.mk_pattern(candidate);
+        m_args.push_back(to_app(arg));
+    }
+    for (unsigned i = 0; i < m_args.size(); ++i) {
+        app* arg = m_args[i];
+        if (has_var_arg(arg))
+            continue;
+        m_args[i] = m_args.back();
+        --i;
+        m_args.pop_back();
+
+        if (is_ground(arg))
+            continue;
+
+        for (expr* e : *to_app(arg)) {
+            if (!is_app(e))
+                return m.mk_pattern(candidate);
+            m_args.push_back(to_app(e));
+        }
+    }
+    return m.mk_pattern(m_args.size(), m_args.data());
+}
+
 /**
    \brief Create unary patterns (single expressions that contain all
    bound variables).  If a candidate does not contain all bound
@@ -418,7 +460,7 @@ void pattern_inference_cfg::candidates2unary_patterns(ptr_vector<app> const & ca
         expr2info::obj_map_entry * e = m_candidates_info.find_core(candidate);
         info const & i = e->get_data().m_value;
         if (i.m_free_vars.num_elems() == m_num_bindings) {
-            app * new_pattern = m.mk_pattern(candidate);
+            app * new_pattern = mk_pattern(candidate);
             result.push_back(new_pattern);
         }
         else {
@@ -442,7 +484,7 @@ void pattern_inference_cfg::candidates2multi_patterns(unsigned max_num_patterns,
     for (unsigned j = 0; j < m_pre_patterns.size(); j++) {
         pre_pattern * curr = m_pre_patterns[j];
         if (curr->m_free_vars.num_elems() == m_num_bindings) {
-            app * new_pattern = m.mk_pattern(curr->m_exprs.size(), curr->m_exprs.c_ptr());
+            app * new_pattern = m.mk_pattern(curr->m_exprs.size(), curr->m_exprs.data());
             result.push_back(new_pattern);
             if (result.size() >= max_num_patterns)
                 return;
@@ -471,7 +513,7 @@ void pattern_inference_cfg::candidates2multi_patterns(unsigned max_num_patterns,
                 m_pre_patterns.push_back(curr);
             }
         }
-        TRACE("pattern_inference", tout << "m_pre_patterns.size(): " << m_pre_patterns.size() <<
+        TRACE(pattern_inference, tout << "m_pre_patterns.size(): " << m_pre_patterns.size() <<
               "\nnum_splits: " << num_splits << "\n";);
     }
 }
@@ -490,7 +532,7 @@ bool pattern_inference_cfg::is_forbidden(app * n) const {
     // occur outside of the quantifier. That is, Z3 will never match this kind of
     // pattern.
     if (m_params.m_pi_avoid_skolems && decl->is_skolem()) {
-        CTRACE("pattern_inference_skolem", decl->is_skolem(), tout << "ignoring: " << mk_pp(n, m) << "\n";);
+        CTRACE(pattern_inference_skolem, decl->is_skolem(), tout << "ignoring: " << mk_pp(n, m) << "\n";);
         return true;
     }
     if (is_forbidden(decl))
@@ -507,7 +549,7 @@ bool pattern_inference_cfg::has_preferred_patterns(ptr_vector<app> & candidate_p
             expr2info::obj_map_entry * e = m_candidates_info.find_core(candidate);
             info const & i = e->get_data().m_value;
             if (i.m_free_vars.num_elems() == m_num_bindings) {
-                TRACE("pattern_inference", tout << "found preferred pattern:\n" << mk_pp(candidate, m) << "\n";);
+                TRACE(pattern_inference, tout << "found preferred pattern:\n" << mk_pp(candidate, m) << "\n";);
                 app * p = m.mk_pattern(candidate);
                 result.push_back(p);
                 found = true;
@@ -528,7 +570,7 @@ void pattern_inference_cfg::mk_patterns(unsigned num_bindings,
 
     m_collect(n, num_bindings);
 
-    TRACE("pattern_inference",
+    TRACE(pattern_inference,
           tout << mk_pp(n, m);
           tout << "\ncandidates:\n";
           unsigned num = m_candidates.size();
@@ -539,7 +581,7 @@ void pattern_inference_cfg::mk_patterns(unsigned num_bindings,
     if (!m_candidates.empty()) {
         m_tmp1.reset();
         filter_looping_patterns(m_tmp1);
-        TRACE("pattern_inference",
+        TRACE(pattern_inference,
               tout << "candidates after removing looping-patterns:\n";
               dump_app_vector(tout, m_tmp1, m););
         SASSERT(!m_tmp1.empty());
@@ -548,7 +590,7 @@ void pattern_inference_cfg::mk_patterns(unsigned num_bindings,
             m_tmp2.reset();
             filter_bigger_patterns(m_tmp1, m_tmp2);
             SASSERT(!m_tmp2.empty());
-            TRACE("pattern_inference",
+            TRACE(pattern_inference,
                   tout << "candidates after removing bigger patterns:\n";
                   dump_app_vector(tout, m_tmp2, m););
             m_tmp1.reset();
@@ -559,7 +601,7 @@ void pattern_inference_cfg::mk_patterns(unsigned num_bindings,
             if (num_extra_multi_patterns > 0 && !m_tmp1.empty()) {
                 // m_pattern_weight_lt is not a total order
                 std::stable_sort(m_tmp1.begin(), m_tmp1.end(), m_pattern_weight_lt);
-                TRACE("pattern_inference",
+                TRACE(pattern_inference,
                       tout << "candidates after sorting:\n";
                       dump_app_vector(tout, m_tmp1, m););
                 candidates2multi_patterns(num_extra_multi_patterns, m_tmp1, result);
@@ -581,10 +623,12 @@ bool pattern_inference_cfg::reduce_quantifier(
     expr_ref & result,
     proof_ref & result_pr) {
 
-    TRACE("pattern_inference", tout << "processing:\n" << mk_pp(q, m) << "\n";);
-    if (!q->is_forall()) {
+    TRACE(pattern_inference, tout << "processing:\n" << mk_pp(q, m) << "\n";);
+    if (!m_params.m_pi_enabled)
         return false;
-    }
+
+    if (!is_forall(q)) 
+        return false;
 
     int weight = q->get_weight();
 
@@ -594,27 +638,25 @@ bool pattern_inference_cfg::reduce_quantifier(
         unsigned new_weight;
         if (m_database.match_quantifier(q, new_patterns, new_weight)) {
             DEBUG_CODE(for (unsigned i = 0; i < new_patterns.size(); i++) { SASSERT(is_well_sorted(m, new_patterns.get(i))); });
-            quantifier_ref new_q(m);
             if (q->get_num_patterns() > 0) {
                 // just update the weight...
-                TRACE("pattern_inference", tout << "updating weight to: " << new_weight << "\n" << mk_pp(q, m) << "\n";);
+                TRACE(pattern_inference, tout << "updating weight to: " << new_weight << "\n" << mk_pp(q, m) << "\n";);
                 result = m.update_quantifier_weight(q, new_weight);
             }
             else {
                 quantifier_ref tmp(m);
-                tmp    = m.update_quantifier(q, new_patterns.size(), (expr**) new_patterns.c_ptr(), q->get_expr());
+                tmp    = m.update_quantifier(q, new_patterns.size(), (expr**) new_patterns.data(), q->get_expr());
                 result = m.update_quantifier_weight(tmp, new_weight);
-                TRACE("pattern_inference", tout << "found patterns in database, weight: " << new_weight << "\n" << mk_pp(new_q, m) << "\n";);
+                TRACE(pattern_inference, tout << "found patterns in database, weight: " << new_weight << "\n" << mk_pp(result, m) << "\n";);
             }
             if (m.proofs_enabled())
-                result_pr = m.mk_rewrite(q, new_q);
+                result_pr = m.mk_rewrite(q, result);
             return true;
         }
     }
 
-    if (q->get_num_patterns() > 0) {
+    if (q->get_num_patterns() > 0) 
         return false;
-    }
 
     if (m_params.m_pi_nopat_weight >= 0)
         weight = m_params.m_pi_nopat_weight;
@@ -632,7 +674,8 @@ bool pattern_inference_cfg::reduce_quantifier(
         if (new_patterns.empty()) {
             mk_patterns(q->get_num_decls(), new_body, 0, nullptr, new_patterns);
             if (m_params.m_pi_warnings && !new_patterns.empty()) {
-                warning_msg("ignoring nopats annotation because Z3 couldn't find any other pattern (quantifier id: %s)", q->get_qid().str().c_str());
+                auto str = q->get_qid().str();
+                warning_msg("ignoring nopats annotation because Z3 couldn't find any other pattern (quantifier id: %s)", str.c_str());
             }
         }
     }
@@ -645,8 +688,9 @@ bool pattern_inference_cfg::reduce_quantifier(
             if (!new_patterns.empty()) {
                 weight = std::max(weight, static_cast<int>(m_params.m_pi_arith_weight));
                 if (m_params.m_pi_warnings) {
+                    auto str = q->get_qid().str();
                     warning_msg("using arith. in pattern (quantifier id: %s), the weight was increased to %d (this value can be modified using PI_ARITH_WEIGHT=<val>).",
-                                q->get_qid().str().c_str(), weight);
+                                str.c_str(), weight);
                 }
             }
         }
@@ -660,19 +704,21 @@ bool pattern_inference_cfg::reduce_quantifier(
             if (!new_patterns.empty()) {
                 weight = std::max(weight, static_cast<int>(m_params.m_pi_non_nested_arith_weight));
                 if (m_params.m_pi_warnings) {
+                    auto str = q->get_qid().str();
                     warning_msg("using non nested arith. pattern (quantifier id: %s), the weight was increased to %d (this value can be modified using PI_NON_NESTED_ARITH_WEIGHT=<val>).",
-                                q->get_qid().str().c_str(), weight);
+                                str.c_str(), weight);
                 }
                 // verbose_stream() << mk_pp(q, m) << "\n";
             }
         }
     }
 
-    quantifier_ref new_q(m.update_quantifier(q, new_patterns.size(), (expr**) new_patterns.c_ptr(), new_body), m);
+    quantifier_ref new_q(m.update_quantifier(q, new_patterns.size(), (expr**) new_patterns.data(), new_body), m);
     if (weight != q->get_weight())
         new_q = m.update_quantifier_weight(new_q, weight);
     if (m.proofs_enabled()) {
         proof* new_body_pr = m.mk_reflexivity(new_body);
+        new_body_pr = m.mk_bind_proof(new_q, new_body_pr);
         result_pr = m.mk_quant_intro(q, new_q, new_body_pr);
     }
 
@@ -686,22 +732,24 @@ bool pattern_inference_cfg::reduce_quantifier(
             mk_patterns(result2->get_num_decls(), result2->get_expr(), 0, nullptr, new_patterns);
             if (!new_patterns.empty()) {
                 if (m_params.m_pi_warnings) {
-                    warning_msg("pulled nested quantifier to be able to find an useable pattern (quantifier id: %s)", q->get_qid().str().c_str());
+                    auto str = q->get_qid().str();
+                    warning_msg("pulled nested quantifier to be able to find an usable pattern (quantifier id: %s)", str.c_str());
                 }
-                new_q = m.update_quantifier(result2, new_patterns.size(), (expr**) new_patterns.c_ptr(), result2->get_expr());
+                new_q = m.update_quantifier(result2, new_patterns.size(), (expr**) new_patterns.data(), result2->get_expr());
                 if (m.proofs_enabled()) {
-                    result_pr = m.mk_transitivity(new_pr, m.mk_quant_intro(result2, new_q, m.mk_reflexivity(new_q->get_expr())));
+                    result_pr = m.mk_transitivity(new_pr, m.mk_quant_intro(result2, new_q, m.mk_bind_proof(new_q, m.mk_reflexivity(new_q->get_expr()))));
                 }
-                TRACE("pattern_inference", tout << "pulled quantifier:\n" << mk_pp(new_q, m) << "\n";);
+                TRACE(pattern_inference, tout << "pulled quantifier:\n" << mk_pp(new_q, m) << "\n";);
             }
         }
     }
 
     if (new_patterns.empty()) {
         if (m_params.m_pi_warnings) {
-            warning_msg("failed to find a pattern for quantifier (quantifier id: %s)", q->get_qid().str().c_str());
+            auto str = q->get_qid().str();
+            warning_msg("failed to find a pattern for quantifier (quantifier id: %s)", str.c_str());
         }
-        TRACE("pi_failed", tout << mk_pp(q, m) << "\n";);
+        TRACE(pi_failed, tout << mk_pp(q, m) << "\n";);
     }
 
     if (new_patterns.empty() && new_body == q->get_expr()) {
@@ -710,7 +758,7 @@ bool pattern_inference_cfg::reduce_quantifier(
 
     result = new_q;
 
-    IF_IVERBOSE(10,
+    IF_VERBOSE(10,
         verbose_stream() << "(smt.inferred-patterns :qid " << q->get_qid() << "\n";
         for (unsigned i = 0; i < new_patterns.size(); i++)
             verbose_stream() << "  " << mk_ismt2_pp(new_patterns[i], m, 2) << "\n";
@@ -719,7 +767,7 @@ bool pattern_inference_cfg::reduce_quantifier(
     return true;
 }
 
-pattern_inference_rw::pattern_inference_rw(ast_manager& m, pattern_inference_params & params):
+pattern_inference_rw::pattern_inference_rw(ast_manager& m, pattern_inference_params const & params):
     rewriter_tpl<pattern_inference_cfg>(m, m.proofs_enabled(), m_cfg),
     m_cfg(m, params)
 {}    

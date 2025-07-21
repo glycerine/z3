@@ -17,13 +17,59 @@ Notes:
 
 --*/
 #include "ast/rewriter/var_subst.h"
+#include "ast/rewriter/expr_safe_replace.h"
 #include "ast/ast_ll_pp.h"
 #include "ast/ast_pp.h"
 #include "ast/ast_smt2_pp.h"
 #include "ast/well_sorted.h"
 #include "ast/for_each_expr.h"
 
-void var_subst::operator()(expr * n, unsigned num_args, expr * const * args, expr_ref & result) {
+expr_ref var_subst::operator()(expr * n, unsigned num_args, expr * const * args) {
+    ast_manager& m = m_reducer.m();
+    expr_ref result(m);
+    if (is_ground(n) || num_args == 0) {
+        result = n;
+        //application does not have free variables or nested quantifiers.
+        //There is no need to print the bindings here?
+        SCTRACE(bindings, is_trace_enabled(TraceTag::coming_from_quant),
+                tout << "(ground)\n";
+                        for (unsigned i = 0; i < num_args; i++) {
+                            if (args[i]) {
+                                tout << i << ": " << mk_ismt2_pp(args[i], result.m()) << ";\n";
+                            }
+                        }
+                        tout.flush(););
+
+        return result;
+    }
+    if (has_quantifiers(n)) {
+        expr_safe_replace rep(m);
+        for (unsigned k = 0; k < num_args; ++k) {
+            expr* arg = args[k];
+            if (arg)
+                rep.insert(m.mk_var(m_std_order ? num_args - k - 1 : k, arg->get_sort()), arg);
+        }
+        rep(n, result);
+        return result;
+    }
+    if (is_app(n) && all_of(*to_app(n), [](expr* arg) { return is_ground(arg) || is_var(arg); })) {
+        ptr_buffer<expr> new_args;
+        for (auto arg : *to_app(n)) {
+            if (is_ground(arg))
+                new_args.push_back(arg);
+            else {
+                unsigned idx = to_var(arg)->get_idx();
+                expr* new_arg = nullptr;
+                if (idx < num_args)
+                    new_arg = m_std_order ? args[num_args - idx - 1] : args[idx];
+                if (!new_arg)
+                    new_arg = arg;
+                new_args.push_back(new_arg);
+            }
+        }
+        result = m.mk_app(to_app(n)->get_decl(), new_args.size(), new_args.data());
+        return result;
+    }
     SASSERT(is_well_sorted(result.m(), n));
     m_reducer.reset();
     if (m_std_order)
@@ -31,12 +77,13 @@ void var_subst::operator()(expr * n, unsigned num_args, expr * const * args, exp
     else
         m_reducer.set_bindings(num_args, args);
     m_reducer(n, result);
-    SASSERT(is_well_sorted(m_reducer.m(), result));
-    TRACE("var_subst_bug",
-          tout << "m_std_order: " << m_std_order << "\n" << mk_ismt2_pp(n, m_reducer.m()) << "\nusing\n";
-          for (unsigned i = 0; i < num_args; i++) tout << mk_ismt2_pp(args[i], m_reducer.m()) << "\n";
+    SASSERT(is_well_sorted(m, result));
+    TRACE(var_subst_bug,
+          tout << "m_std_order: " << m_std_order << "\n" << mk_ismt2_pp(n, m) << "\nusing\n";
+          for (unsigned i = 0; i < num_args; i++) tout << mk_ismt2_pp(args[i], m) << "\n";
           tout << "\n------>\n";
-          tout << mk_ismt2_pp(result, m_reducer.m()) << "\n";);
+          tout << result << "\n";);
+    return result;
 }
 
 unused_vars_eliminator::unused_vars_eliminator(ast_manager & m, params_ref const & params) :
@@ -45,18 +92,26 @@ unused_vars_eliminator::unused_vars_eliminator(ast_manager & m, params_ref const
     m_ignore_patterns_on_ground_qbody = m_params.get_bool("ignore_patterns_on_ground_qbody", true);
 }
 
-void unused_vars_eliminator::operator()(quantifier* q, expr_ref & result) {
+expr_ref unused_vars_eliminator::operator()(quantifier* q) {
+    expr_ref result(m);
     SASSERT(is_well_sorted(m, q));
+    TRACE(elim_unused_vars, tout << expr_ref(q, m) << "\n";);
+    if (is_lambda(q)) {
+        result = q;
+        return result;
+    }
     if (m_ignore_patterns_on_ground_qbody && is_ground(q->get_expr())) {
         // Ignore patterns if the body is a ground formula.
         result = q->get_expr();
-        return;
+        return result;
     }
     if (!q->may_have_unused_vars()) {
         result = q;
-        return;
+        return result;
     }
+    unsigned num_decls = q->get_num_decls();
     m_used.reset();
+    m_used.set_num_decls(num_decls);
     m_used.process(q->get_expr());
     unsigned num_patterns = q->get_num_patterns();
     for (unsigned i = 0; i < num_patterns; i++)
@@ -65,11 +120,11 @@ void unused_vars_eliminator::operator()(quantifier* q, expr_ref & result) {
     for (unsigned i = 0; i < num_no_patterns; i++)
         m_used.process(q->get_no_pattern(i));
 
-    unsigned num_decls = q->get_num_decls();
+    
     if (m_used.uses_all_vars(num_decls)) {
         q->set_no_unused_vars();
         result = q;
-        return;
+        return result;
     }
 
     ptr_buffer<sort>  used_decl_sorts;
@@ -107,67 +162,67 @@ void unused_vars_eliminator::operator()(quantifier* q, expr_ref & result) {
             var_mapping.push_back(nullptr);
     }
 
-
     // Remark:
     // (VAR 0) should be in the last position of var_mapping.
     // ...
     // (VAR (var_mapping.size() - 1)) should be in the first position.
-    std::reverse(var_mapping.c_ptr(), var_mapping.c_ptr() + var_mapping.size());
+    std::reverse(var_mapping.data(), var_mapping.data() + var_mapping.size());
 
     expr_ref  new_expr(m);
 
-    m_subst(q->get_expr(), var_mapping.size(), var_mapping.c_ptr(), new_expr);
+    new_expr = m_subst(q->get_expr(), var_mapping.size(), var_mapping.data());
 
     if (num_removed == num_decls) {
         result = new_expr;
-        return;
+        return result;
     }
 
-    expr_ref tmp(m);
     expr_ref_buffer new_patterns(m);
     expr_ref_buffer new_no_patterns(m);
 
     for (unsigned i = 0; i < num_patterns; i++) {
-        m_subst(q->get_pattern(i), var_mapping.size(), var_mapping.c_ptr(), tmp);
-        new_patterns.push_back(tmp);
+        new_patterns.push_back(m_subst(q->get_pattern(i), var_mapping.size(), var_mapping.data()));
     }
     for (unsigned i = 0; i < num_no_patterns; i++) {
-        m_subst(q->get_no_pattern(i), var_mapping.size(), var_mapping.c_ptr(), tmp);
-        new_no_patterns.push_back(tmp);
+        new_no_patterns.push_back(m_subst(q->get_no_pattern(i), var_mapping.size(), var_mapping.data()));
     }
 
-    result = m.mk_quantifier(q->is_forall(),
+    result = m.mk_quantifier(q->get_kind(),
                              used_decl_sorts.size(),
-                             used_decl_sorts.c_ptr(),
-                             used_decl_names.c_ptr(),
+                             used_decl_sorts.data(),
+                             used_decl_names.data(),
                              new_expr,
                              q->get_weight(),
                              q->get_qid(),
                              q->get_skid(),
                              num_patterns,
-                             new_patterns.c_ptr(),
+                             new_patterns.data(),
                              num_no_patterns,
-                             new_no_patterns.c_ptr());
+                             new_no_patterns.data());
     to_quantifier(result)->set_no_unused_vars();
     SASSERT(is_well_sorted(m, result));
+    return result;
 }
 
-void elim_unused_vars(ast_manager & m, quantifier * q, params_ref const & params, expr_ref & result) {
+expr_ref elim_unused_vars(ast_manager & m, quantifier * q, params_ref const & params) {
     unused_vars_eliminator el(m, params);
-    el(q, result);
+    expr_ref result = el(q);
+    TRACE(elim_unused_vars, tout << expr_ref(q, m) << " -> " << result << "\n";);
+    return result;
 }
 
-void instantiate(ast_manager & m, quantifier * q, expr * const * exprs, expr_ref & result) {
+expr_ref instantiate(ast_manager & m, quantifier * q, expr * const * exprs) {
     var_subst subst(m);
-    expr_ref new_expr(m);
-    subst(q->get_expr(), q->get_num_decls(), exprs, new_expr);
-    TRACE("var_subst", tout << mk_pp(q, m) << "\n" << mk_pp(new_expr, m) << "\n";);
+    expr_ref new_expr(m), result(m);
+    new_expr = subst(q->get_expr(), q->get_num_decls(), exprs);
+    TRACE(var_subst, tout << mk_pp(q, m) << "\n" << new_expr << "\n";);
     inv_var_shifter shift(m);
     shift(new_expr, q->get_num_decls(), result);
     SASSERT(is_well_sorted(m, result));
-    TRACE("instantiate_bug", tout << mk_ismt2_pp(q, m) << "\nusing\n";
+    TRACE(instantiate_bug, tout << mk_ismt2_pp(q, m) << "\nusing\n";
           for (unsigned i = 0; i < q->get_num_decls(); i++) tout << mk_ismt2_pp(exprs[i], m) << "\n";
           tout << "\n----->\n" << mk_ismt2_pp(result, m) << "\n";);
+    return result;
 }
 
 static void get_free_vars_offset(expr_sparse_mark& mark, ptr_vector<expr>& todo, unsigned offset, expr* e, ptr_vector<sort>& sorts) {
@@ -202,10 +257,8 @@ static void get_free_vars_offset(expr_sparse_mark& mark, ptr_vector<expr>& todo,
             break;
         }
         case AST_APP: {
-            app* a = to_app(e);
-            for (unsigned i = 0; i < a->get_num_args(); ++i) {
-                todo.push_back(a->get_arg(i));
-            }
+            for (expr* arg : *to_app(e))  
+                todo.push_back(arg);            
             break;
         }
         default:
